@@ -1,0 +1,111 @@
+{
+  "budgets": {
+    "max_attempts": 1,
+    "max_clean_pages": 32,
+    "max_images": 64,
+    "max_pages_per_parent": 4,
+    "max_parents": 1,
+    "max_payload_bytes": 268435456,
+    "max_retries": 0,
+    "max_total_score_pixels": 288000000,
+    "max_workers": 1
+  },
+  "capture": {
+    "mode": "none"
+  },
+  "families": [
+    {
+      "count": 1,
+      "family": "drumset",
+      "music": {
+        "densities": [
+          "medium"
+        ],
+        "measure_counts": [
+          8
+        ],
+        "measure_repeats": {
+          "blocks": [
+            {
+              "id": "kit_repeat",
+              "part_id": "part_1",
+              "repeat_count": 3,
+              "scope": "part",
+              "source_start_measure": 1,
+              "unit_measures": 1
+            }
+          ],
+          "policy_id": "previous-measure-repeat-v3"
+        },
+        "meters": [
+          [
+            4,
+            4
+          ]
+        ],
+        "page_counts": [
+          1
+        ],
+        "page_layout": {
+          "exact_breaks": [
+            [
+              2,
+              2,
+              2,
+              2
+            ]
+          ],
+          "length_mode": "fixed",
+          "page_format": "A4_portrait",
+          "policy_id": "printable-score-page-v1",
+          "profile": "standard",
+          "raster_scale": 40,
+          "repeat_display": {
+            "mode": "abbreviated",
+            "policy_id": "repeat-abbreviation-display-v1"
+          }
+        },
+        "percussion": {
+          "grace_plan": {
+            "occurrences": [
+              {
+                "kind": "flam",
+                "measure_index": 7,
+                "snare_attack_index": 0
+              }
+            ],
+            "policy_id": "unpitched-grace-plan-v1"
+          },
+          "measured_roll": false,
+          "phrase_distribution": {
+            "level": "detailed",
+            "policy_id": "role-aware-phrase-distribution-v1",
+            "variation_seed": 0
+          },
+          "phrase_response": "kit-rhythm-handoff-v1",
+          "policy_id": "phrase-aware-drum-grooves-v1",
+          "sticking": false,
+          "toms": true
+        },
+        "time_controls": [
+          {
+            "beat_dots": 0,
+            "beat_unit": 4,
+            "bpm": 96,
+            "kind": "tempo",
+            "measure_index": 1,
+            "text": "Moderato"
+          }
+        ]
+      }
+    }
+  ],
+  "fonts": {
+    "ids": [
+      "bravura"
+    ],
+    "mode": "one"
+  },
+  "root_seed": 261010301,
+  "schema_version": "sdg_generation_request"
+}

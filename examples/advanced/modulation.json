@@ -1,0 +1,384 @@
+{
+  "budgets": {
+    "max_attempts": 1,
+    "max_clean_pages": 2,
+    "max_images": 4,
+    "max_layout_attempts": 1,
+    "max_payload_bytes": 134217728,
+    "max_retries": 0,
+    "max_total_score_pixels": 36000000,
+    "max_worker_buffer_bytes": 2000000000,
+    "max_workers": 1
+  },
+  "capture": {
+    "children_per_clean": 1,
+    "matched_ladder_parents": 0,
+    "mode": "explicit_list",
+    "profile": "single-page-optics-v1",
+    "specs": [
+      {
+        "capture_id": "flat-control",
+        "preset": "flat_page",
+        "severity": "mild",
+        "stratum": "medium",
+        "view": "raw_camera"
+      }
+    ]
+  },
+  "families": [
+    {
+      "count": 1,
+      "family": "piano_grand_staff",
+      "music": {
+        "composition": {
+          "policy_id": "composable-music-v1"
+        },
+        "concert_fifths": [
+          -3
+        ],
+        "densities": [
+          "medium"
+        ],
+        "grammar": {
+          "beat_groups": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "continuity": {
+            "phrase_measures": 2,
+            "policy_id": "role-aware-phrase-continuity-v3",
+            "register_radius": 12
+          },
+          "key_changes": [
+            {
+              "concert_fifths": 0,
+              "measure_index": 4,
+              "minor_policy": "harmonic",
+              "mode": "minor"
+            }
+          ],
+          "meter_display": "numeric",
+          "meter_timeline": {
+            "changes": [],
+            "policy_id": "bar-meter-timeline-v2"
+          },
+          "midbar_clef": false,
+          "minor_policy": "harmonic",
+          "mode": "minor",
+          "pickup_duration": null,
+          "policy_id": "planned-tonal-rhythm-v1",
+          "rhythm_targets": [],
+          "style": "naturalistic",
+          "tonal_context": {
+            "modulations": [
+              {
+                "after_harmony": "h4",
+                "before_harmony": "h3",
+                "cadence": [
+                  "h4",
+                  "h5"
+                ],
+                "key_change_measure": 4,
+                "kind": "enharmonic_diminished_seventh",
+                "new_degree": 7,
+                "new_function": "viio7",
+                "old_degree": 7,
+                "old_function": "viio7",
+                "relation_id": "dim_reinterpret"
+              }
+            ],
+            "policy_id": "tonal-sections-v2"
+          }
+        },
+        "harmony": {
+          "display": true,
+          "events": [
+            {
+              "bass": {
+                "degree": 1,
+                "octave": 3
+              },
+              "duration": [
+                1,
+                1
+              ],
+              "event_id": "h1",
+              "measure_index": 1,
+              "onset": [
+                0,
+                1
+              ],
+              "recipe_ref": 0,
+              "root_alter": 0,
+              "root_degree": 1
+            },
+            {
+              "bass": {
+                "degree": 3,
+                "octave": 3
+              },
+              "duration": [
+                1,
+                1
+              ],
+              "event_id": "h2",
+              "measure_index": 2,
+              "onset": [
+                0,
+                1
+              ],
+              "recipe_ref": 0,
+              "root_alter": 0,
+              "root_degree": 1
+            },
+            {
+              "bass": {
+                "degree": 1,
+                "octave": 2
+              },
+              "duration": [
+                1,
+                1
+              ],
+              "event_id": "h3",
+              "measure_index": 3,
+              "onset": [
+                0,
+                1
+              ],
+              "recipe_ref": 1,
+              "root_alter": 0,
+              "root_degree": 7
+            },
+            {
+              "bass": {
+                "degree": 1,
+                "octave": 2
+              },
+              "duration": [
+                1,
+                1
+              ],
+              "event_id": "h4",
+              "measure_index": 4,
+              "onset": [
+                0,
+                1
+              ],
+              "recipe_ref": 1,
+              "root_alter": 0,
+              "root_degree": 7
+            },
+            {
+              "bass": {
+                "degree": 1,
+                "octave": 2
+              },
+              "duration": [
+                1,
+                1
+              ],
+              "event_id": "h5",
+              "measure_index": 5,
+              "onset": [
+                0,
+                1
+              ],
+              "recipe_ref": 0,
+              "root_alter": 0,
+              "root_degree": 1
+            },
+            {
+              "bass": {
+                "degree": 1,
+                "octave": 2
+              },
+              "duration": [
+                1,
+                1
+              ],
+              "event_id": "h6",
+              "measure_index": 6,
+              "onset": [
+                0,
+                1
+              ],
+              "recipe_ref": 0,
+              "root_alter": 0,
+              "root_degree": 1
+            },
+            {
+              "bass": {
+                "degree": 5,
+                "octave": 2
+              },
+              "duration": [
+                1,
+                1
+              ],
+              "event_id": "h7",
+              "measure_index": 7,
+              "onset": [
+                0,
+                1
+              ],
+              "recipe_ref": 2,
+              "root_alter": 0,
+              "root_degree": 5
+            },
+            {
+              "bass": {
+                "degree": 1,
+                "octave": 2
+              },
+              "duration": [
+                1,
+                1
+              ],
+              "event_id": "h8",
+              "measure_index": 8,
+              "onset": [
+                0,
+                1
+              ],
+              "recipe_ref": 0,
+              "root_alter": 0,
+              "root_degree": 1
+            }
+          ],
+          "policy_id": "structured-harmony-timeline-v1",
+          "slash_bass": false,
+          "suffix_convention": "letters",
+          "symbols": [
+            {
+              "degrees": [],
+              "kind": "chord",
+              "quality": "minor7"
+            },
+            {
+              "degrees": [],
+              "kind": "chord",
+              "quality": "diminished7"
+            },
+            {
+              "degrees": [],
+              "kind": "chord",
+              "quality": "dominant7"
+            }
+          ]
+        },
+        "measure_counts": [
+          8
+        ],
+        "meters": [
+          [
+            4,
+            4
+          ]
+        ],
+        "navigation": "none",
+        "page_counts": [
+          1
+        ],
+        "page_layout": {
+          "exact_breaks": [
+            [
+              2,
+              2,
+              2,
+              2
+            ]
+          ],
+          "length_mode": "fixed",
+          "margin_mm": 15,
+          "minimum_notehead_height_px": 3,
+          "minimum_staff_space_px": 5,
+          "page_format": "A4_portrait",
+          "policy_id": "printable-score-page-v1",
+          "profile": "standard",
+          "raster_scale": 40,
+          "text_lanes": {
+            "policy_id": "compact-tempo-harmony-v2"
+          }
+        },
+        "part_counts": [
+          1
+        ],
+        "polyphony": {
+          "chord_size": 4,
+          "patterns": [
+            "offbeat_chords"
+          ],
+          "piano_voice_count": 3,
+          "policy_id": "grouped-piano-accompaniment-v2"
+        },
+        "register_profiles": [
+          "normal"
+        ],
+        "rest_plan": "none",
+        "textures": [
+          "broken_chord_bass"
+        ],
+        "time_controls": [
+          {
+            "beat_dots": 0,
+            "beat_unit": 4,
+            "bpm": 96,
+            "kind": "tempo",
+            "measure_index": 1,
+            "onset": [
+              0,
+              1
+            ],
+            "part_id": null,
+            "placement": "above",
+            "scope": "global",
+            "text": "Moderato"
+          }
+        ],
+        "views": {
+          "compress_rests": false,
+          "page_count": 1,
+          "parent_count": null,
+          "part_indices": [],
+          "written_policy": "written"
+        },
+        "voicing": {
+          "degree_sets": [
+            [
+              1,
+              3,
+              5,
+              7
+            ],
+            [
+              1,
+              3,
+              5,
+              7
+            ],
+            [
+              1,
+              3,
+              5,
+              7
+            ]
+          ],
+          "placement": "close",
+          "policy_id": "spelled-four-note-voicing-v1",
+          "register_profile": "upper-staff-voicing-v1"
+        }
+      }
+    }
+  ],
+  "fonts": {
+    "ids": [
+      "bravura"
+    ],
+    "mode": "one"
+  },
+  "root_seed": 26101151,
+  "schema_version": "sdg_generation_request"
+}

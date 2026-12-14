@@ -1,0 +1,19 @@
+{
+  "body_measures": 8,
+  "budgets": {
+    "max_attempts": 1,
+    "max_clean_pages": 32,
+    "max_images": 64,
+    "max_pages_per_parent": 4,
+    "max_parents": 1,
+    "max_payload_bytes": 268435456,
+    "max_retries": 0,
+    "max_total_score_pixels": 288000000,
+    "max_workers": 1
+  },
+  "difficulty": "D3",
+  "family": "fretted_guitar",
+  "policy_id": "shared-music-request",
+  "primary_pages": 2,
+  "root_seed": 1806147027290337469
+}

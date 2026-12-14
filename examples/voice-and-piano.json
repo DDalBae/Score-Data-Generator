@@ -1,0 +1,47 @@
+{
+  "all_parts": false,
+  "beat_groups": [
+    1,
+    1,
+    1,
+    1
+  ],
+  "body_measures": 8,
+  "budgets": {
+    "max_attempts": 1,
+    "max_clean_pages": 32,
+    "max_images": 64,
+    "max_pages_per_parent": 4,
+    "max_parents": 1,
+    "max_payload_bytes": 268435456,
+    "max_retries": 0,
+    "max_total_score_pixels": 288000000,
+    "max_workers": 1
+  },
+  "composition_strategy": "section_sequence",
+  "concert_fifths": 0,
+  "difficulty": "D3",
+  "expression": true,
+  "family": "piano_vocal",
+  "meter": [
+    4,
+    4
+  ],
+  "meter_timeline": null,
+  "phrase_form": "binary",
+  "policy_id": "shared-music-request",
+  "presentation": {
+    "labels": "full",
+    "tempo": false
+  },
+  "primary_pages": 2,
+  "quarter_bpm": 96,
+  "root_seed": 26111641,
+  "section_strategy_pattern": [
+    "functional",
+    "line_first"
+  ],
+  "tempo_change": "none",
+  "tempo_word": "Moderato",
+  "tuplet": "none"
+}

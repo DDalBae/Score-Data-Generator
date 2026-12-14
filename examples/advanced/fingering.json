@@ -1,0 +1,329 @@
+{
+  "budgets": {
+    "max_attempts": 1,
+    "max_clean_pages": 3,
+    "max_image_pixels": 4500000,
+    "max_images": 6,
+    "max_layout_attempts": 4,
+    "max_pages_per_parent": 4,
+    "max_parents": 1,
+    "max_payload_bytes": 134217728,
+    "max_plan_metadata_bytes": 67108864,
+    "max_retries": 0,
+    "max_total_score_pixels": 18000000,
+    "max_worker_buffer_bytes": 2000000000,
+    "max_workers": 1,
+    "metadata_chunk_parents": 128
+  },
+  "capture": {
+    "children_per_clean": 1,
+    "matched_ladder_parents": 0,
+    "mode": "explicit_list",
+    "profile": "single-page-optics-v1",
+    "specs": [
+      {
+        "capture_id": "flat-control",
+        "optics": {
+          "appearance": {
+            "droplets": null,
+            "illumination": null,
+            "sleeve": null
+          },
+          "lens": null,
+          "policy_id": "single-page-optics-v1",
+          "sensor": null
+        },
+        "preset": "flat_page",
+        "profile": "single-page-optics-v1",
+        "severity": "mild",
+        "stratum": "medium",
+        "view": "raw_camera"
+      }
+    ]
+  },
+  "families": [
+    {
+      "count": 1,
+      "family": "piano_grand_staff",
+      "music": {
+        "composition": {
+          "policy_id": "composable-music-v1"
+        },
+        "concert_fifths": [
+          0
+        ],
+        "densities": [
+          "medium"
+        ],
+        "grammar": {
+          "mode": "major",
+          "policy_id": "planned-tonal-rhythm-v1",
+          "style": "naturalistic",
+          "tuplet_presentation": {
+            "beam_subdivision": 0,
+            "bracket": "visible",
+            "number_format": "ratio"
+          }
+        },
+        "harmony": {
+          "display": false,
+          "qualities": [
+            "major",
+            "minor",
+            "dominant7"
+          ],
+          "slash_bass": true
+        },
+        "measure_counts": [
+          8
+        ],
+        "meters": [
+          [
+            6,
+            8
+          ]
+        ],
+        "navigation": "none",
+        "page_counts": [
+          1
+        ],
+        "page_layout": {
+          "length_mode": "fixed",
+          "max_vertical_justification_per_mille": 80,
+          "page_format": "A4_portrait",
+          "policy_id": "printable-score-page-v1",
+          "profile": "standard",
+          "raster_scale": 60,
+          "systems_per_page": 5,
+          "piano_hands": {
+            "policy_id": "piano-hand-labels-v1",
+            "show": true,
+            "style": "full"
+          },
+          "fingering": {
+            "policy_id": "hand-fingering-display-v1",
+            "show": true,
+            "density": "detailed"
+          }
+        },
+        "polyphony": {
+          "policy_id": "sustained-piano-polyphony-v3"
+        },
+        "register_profiles": [
+          "normal"
+        ],
+        "rest_plan": "none",
+        "textures": [
+          "broken_chord_bass"
+        ],
+        "time_controls": [
+          {
+            "beat_dots": 0,
+            "beat_unit": 4,
+            "bpm": 96,
+            "kind": "tempo",
+            "measure_index": 1,
+            "text": "Moderato"
+          }
+        ],
+        "views": {
+          "compress_rests": false,
+          "page_count": 1,
+          "parent_count": null,
+          "part_indices": [],
+          "written_policy": "written"
+        },
+        "score_variation": {
+          "policy_id": "controlled-score-variation-v1",
+          "level": "detailed",
+          "variation_seed": 0,
+          "register_seed": 0
+        },
+        "piano_hand_plan": {
+          "policy_id": "piano-hand-plan-v1",
+          "coverage": "complete",
+          "part_id": "part_1",
+          "voice_defaults": [
+            {
+              "voice_id": "voice_1_melody",
+              "hand": "right"
+            },
+            {
+              "voice_id": "voice_1_arpeggio",
+              "hand": "right"
+            },
+            {
+              "voice_id": "voice_1_bass",
+              "hand": "left"
+            }
+          ],
+          "groups": [
+            {
+              "id": "cross_staff_range",
+              "hand": "left",
+              "voice_id": "voice_1_arpeggio",
+              "kind": "span",
+              "start": {
+                "measure_index": 4,
+                "onset": [
+                  0,
+                  1
+                ]
+              },
+              "end": {
+                "measure_index": 5,
+                "onset": [
+                  23,
+                  32
+                ]
+              },
+              "leaf_indices": "all",
+              "placement": "below"
+            }
+          ]
+        },
+        "fingering_plan": {
+          "policy_id": "hand-aware-fingering-plan-v1",
+          "coverage": "selected",
+          "part_id": "part_1",
+          "declared": [
+            {
+              "id": "cross_0",
+              "voice_id": "voice_1_arpeggio",
+              "at": {
+                "measure_index": 4,
+                "onset": [
+                  0,
+                  1
+                ]
+              },
+              "leaf_index": 0,
+              "hand": "left",
+              "digit": 5,
+              "placement": "below"
+            },
+            {
+              "id": "cross_1",
+              "voice_id": "voice_1_arpeggio",
+              "at": {
+                "measure_index": 4,
+                "onset": [
+                  1,
+                  32
+                ]
+              },
+              "leaf_index": 0,
+              "hand": "left",
+              "digit": 1,
+              "placement": "below"
+            },
+            {
+              "id": "cross_2",
+              "voice_id": "voice_1_arpeggio",
+              "at": {
+                "measure_index": 4,
+                "onset": [
+                  1,
+                  16
+                ]
+              },
+              "leaf_index": 0,
+              "hand": "left",
+              "digit": 3,
+              "placement": "below"
+            },
+            {
+              "id": "cross_3",
+              "voice_id": "voice_1_arpeggio",
+              "at": {
+                "measure_index": 4,
+                "onset": [
+                  3,
+                  32
+                ]
+              },
+              "leaf_index": 0,
+              "hand": "left",
+              "digit": 2,
+              "placement": "below"
+            },
+            {
+              "id": "cross_4",
+              "voice_id": "voice_1_arpeggio",
+              "at": {
+                "measure_index": 4,
+                "onset": [
+                  1,
+                  8
+                ]
+              },
+              "leaf_index": 0,
+              "hand": "left",
+              "digit": 5,
+              "placement": "below"
+            },
+            {
+              "id": "cross_5",
+              "voice_id": "voice_1_arpeggio",
+              "at": {
+                "measure_index": 4,
+                "onset": [
+                  5,
+                  32
+                ]
+              },
+              "leaf_index": 0,
+              "hand": "left",
+              "digit": 1,
+              "placement": "below"
+            },
+            {
+              "id": "cross_6",
+              "voice_id": "voice_1_arpeggio",
+              "at": {
+                "measure_index": 4,
+                "onset": [
+                  3,
+                  16
+                ]
+              },
+              "leaf_index": 0,
+              "hand": "left",
+              "digit": 3,
+              "placement": "below"
+            },
+            {
+              "id": "cross_7",
+              "voice_id": "voice_1_arpeggio",
+              "at": {
+                "measure_index": 4,
+                "onset": [
+                  7,
+                  32
+                ]
+              },
+              "leaf_index": 0,
+              "hand": "left",
+              "digit": 2,
+              "placement": "below"
+            }
+          ],
+          "windows": [],
+          "brackets": []
+        }
+      }
+    }
+  ],
+  "fonts": {
+    "ids": [
+      "bravura"
+    ],
+    "mode": "one",
+    "paired_count": 0
+  },
+  "root_seed": 26101222,
+  "schema_version": "sdg_generation_request",
+  "split": {
+    "validation_per_thousand": 200
+  }
+}

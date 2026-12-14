@@ -1,0 +1,116 @@
+{
+  "schema_version": "sdg_harmony_chart",
+  "score_id": "original_chart",
+  "measures": [
+    {
+      "measure_id": "bar_1",
+      "number": 1,
+      "duration": {
+        "numerator": 1,
+        "denominator": 1
+      }
+    },
+    {
+      "measure_id": "bar_2",
+      "number": 2,
+      "duration": {
+        "numerator": 1,
+        "denominator": 1
+      }
+    },
+    {
+      "measure_id": "bar_3",
+      "number": 3,
+      "duration": {
+        "numerator": 1,
+        "denominator": 1
+      }
+    },
+    {
+      "measure_id": "bar_4",
+      "number": 4,
+      "duration": {
+        "numerator": 1,
+        "denominator": 1
+      }
+    }
+  ],
+  "harmonies": [
+    {
+      "harmony_id": "h_1",
+      "anchor": {
+        "measure_index": 1,
+        "onset": {
+          "numerator": 0,
+          "denominator": 1
+        }
+      },
+      "duration": {
+        "numerator": 1,
+        "denominator": 1
+      },
+      "root_step": "c",
+      "root_alter": 0,
+      "quality": "major",
+      "bass_step": null,
+      "bass_alter": 0
+    },
+    {
+      "harmony_id": "h_2",
+      "anchor": {
+        "measure_index": 2,
+        "onset": {
+          "numerator": 0,
+          "denominator": 1
+        }
+      },
+      "duration": {
+        "numerator": 1,
+        "denominator": 1
+      },
+      "root_step": "f",
+      "root_alter": 0,
+      "quality": "major",
+      "bass_step": null,
+      "bass_alter": 0
+    },
+    {
+      "harmony_id": "h_3",
+      "anchor": {
+        "measure_index": 3,
+        "onset": {
+          "numerator": 0,
+          "denominator": 1
+        }
+      },
+      "duration": {
+        "numerator": 1,
+        "denominator": 1
+      },
+      "root_step": "g",
+      "root_alter": 0,
+      "quality": "dominant7",
+      "bass_step": null,
+      "bass_alter": 0
+    },
+    {
+      "harmony_id": "h_4",
+      "anchor": {
+        "measure_index": 4,
+        "onset": {
+          "numerator": 0,
+          "denominator": 1
+        }
+      },
+      "duration": {
+        "numerator": 1,
+        "denominator": 1
+      },
+      "root_step": "c",
+      "root_alter": 0,
+      "quality": "major",
+      "bass_step": null,
+      "bass_alter": 0
+    }
+  ]
+}

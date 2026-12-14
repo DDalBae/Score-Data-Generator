@@ -1,0 +1,47 @@
+# Example requests
+
+Start in the project root. Replace each output path with an unused directory outside this checkout. The launcher runs from this root, even if called from another working directory.
+
+## Select one piece
+
+| Automatic request | What to inspect |
+| --- | --- |
+| [Piano](piano.json) · [D4](piano-d4.json) | Same seed, 3/4, two difficulty levels |
+| [Trio](trio.json) | Flute, B-flat clarinet and cello, with changing pitch fields |
+| [Trio with parts](trio-parts.json) | Per-player projections from a shared clock |
+| [Guitar](guitar.json) | Standard score and TAB with shared sounding pitches |
+| [Solo](solo.json) · [Marimba](marimba.json) | Small requests with automatic musical decisions |
+| [String quartet](quartet.json) · [Wind quintet](woodwind-quintet.json) | Full score and original parts |
+| [Band](band.json) · [Chamber score](chamber.json) | Mixed instruments and independent roles |
+| [Voice and piano](voice-and-piano.json) · [SATB](satb.json) | Wordless vocal parts, grand staff and compact choir layout |
+| [Lead sheet](lead-sheet.json) | Melodic line with a timed harmonic context |
+
+All 14 requests use `shared-music-request`. Start with [solo.json](solo.json) for a small editable input. Keep `root_seed` as an exact integer in the range 0 through 2⁶³ − 1. Some JavaScript JSON editors round large integers. A new seed can lead to a different piece or an infeasible request. Use `support` to inspect which choices are locked before generating events.
+
+```sh
+python -B tools/source_python.py support --explain --request examples/solo.json
+python -B tools/source_python.py compose --request examples/solo.json --output ../solo-demo
+```
+
+## Compose with explicit layout and MIDI options
+
+```sh
+python -B tools/source_python.py compose --request examples/piano.json --options examples/options/two-pages.json --midi notes --output ../piano-demo
+python -B tools/source_python.py compose --request examples/piano-d4.json --options examples/options/two-pages.json --midi notes --output ../piano-d4
+python -B tools/source_python.py compose --request examples/trio.json --options examples/options/two-pages.json --midi ensemble --output ../trio-demo
+python -B tools/source_python.py compose --request examples/guitar.json --options examples/options/guitar.json --midi reference --output ../guitar-demo
+```
+
+[Two-page options](options/two-pages.json) set the primary layout candidates. [Guitar options](options/guitar.json) explicitly assign two pages to `tab_001` and supply the view-specific break candidates. The guitar files include `score.mei` and `views/tab_001/score.mei`. A native layout can select a later candidate. Use the final per-view MEI under the rendered folder to inspect that choice.
+
+The MIDI flag selects a specific performance scope. Omit it for notation alone. A refused MIDI scope does not authorize approximating an unresolved performance. See [the output guide](../README.md#output-files) for the files produced by each run.
+
+## Advanced inputs
+
+[Kit and rhythmic handoff](advanced/kit.json), [piano fingering](advanced/fingering.json), [modulation](advanced/modulation.json) and [instrument changes](advanced/instrument-change.json) use the explicit `sdg_generation_request` schema. Use `plan` for these files.
+
+```sh
+python -B tools/source_python.py plan --request examples/advanced/kit.json --output ../kit-plan.json
+```
+
+[Harmony chart](advanced/harmony-chart.json) is an eventless `sdg_harmony_chart`. Use `render-harmony-chart` with the [verified cache](../docs/RUNNING.md) on a matching locked host. A chord chart alone does not define note attacks or a complete MIDI performance.

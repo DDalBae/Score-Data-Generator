@@ -1,0 +1,8 @@
+# Same set as the render extra in pyproject.toml. Use CPython 3.13.
+verovio==6.2.1
+resvg-py==0.3.2
+numpy==2.3.4
+Pillow==11.3.0
+fonttools==4.60.1
+Brotli==1.2.0
+svgpathtools==1.7.2

@@ -1,0 +1,259 @@
+{
+  "budgets": {
+    "max_attempts": 1,
+    "max_clean_pages": 4,
+    "max_image_pixels": 4500000,
+    "max_images": 8,
+    "max_layout_attempts": 1,
+    "max_pages_per_parent": 4,
+    "max_parents": 1,
+    "max_payload_bytes": 134217728,
+    "max_plan_metadata_bytes": 67108864,
+    "max_retries": 0,
+    "max_total_score_pixels": 36000000,
+    "max_worker_buffer_bytes": 2000000000,
+    "max_workers": 1,
+    "metadata_chunk_parents": 128
+  },
+  "capture": {
+    "children_per_clean": 1,
+    "matched_ladder_parents": 0,
+    "mode": "explicit_list",
+    "profile": "single-page-optics-v1",
+    "specs": [
+      {
+        "capture_id": "flat-control",
+        "optics": {
+          "appearance": {
+            "droplets": null,
+            "illumination": null,
+            "sleeve": null
+          },
+          "lens": null,
+          "policy_id": "single-page-optics-v1",
+          "sensor": null
+        },
+        "preset": "flat_page",
+        "profile": "single-page-optics-v1",
+        "severity": "mild",
+        "stratum": "medium",
+        "view": "raw_camera"
+      }
+    ]
+  },
+  "families": [
+    {
+      "count": 1,
+      "family": "ensemble_score_bounded",
+      "music": {
+        "composition": {
+          "policy_id": "composable-music-v1"
+        },
+        "concert_fifths": [
+          0
+        ],
+        "densities": [
+          "medium"
+        ],
+        "ensemble_context": {
+          "players": [
+            {
+              "changes": [
+                {
+                  "instance_id": "inst_1_1",
+                  "measure_index": 1,
+                  "onset": [
+                    0,
+                    1
+                  ]
+                },
+                {
+                  "instance_id": "inst_1_2",
+                  "measure_index": 3,
+                  "onset": [
+                    0,
+                    1
+                  ]
+                },
+                {
+                  "instance_id": "inst_1_1",
+                  "measure_index": 7,
+                  "onset": [
+                    0,
+                    1
+                  ]
+                }
+              ],
+              "instruments": [
+                {
+                  "instance_id": "inst_1_1",
+                  "instrument_id": "flute"
+                },
+                {
+                  "instance_id": "inst_1_2",
+                  "instrument_id": "clarinet_bb"
+                }
+              ],
+              "kind": "individual",
+              "part_id": "part_1",
+              "player_id": "player_1",
+              "subgroups": []
+            },
+            {
+              "changes": [
+                {
+                  "instance_id": "inst_2_1",
+                  "measure_index": 1,
+                  "onset": [
+                    0,
+                    1
+                  ]
+                }
+              ],
+              "instruments": [
+                {
+                  "instance_id": "inst_2_1",
+                  "instrument_id": "flute"
+                }
+              ],
+              "kind": "individual",
+              "part_id": "part_2",
+              "player_id": "player_2",
+              "subgroups": []
+            }
+          ],
+          "policy_id": "player-instrument-context-v1",
+          "section_states": [],
+          "unison_windows": []
+        },
+        "grammar": {
+          "beat_groups": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "mode": "major",
+          "part_rhythm_plan": {
+            "policy_id": "part-rhythm-cells-v2",
+            "silence_windows": {
+              "policy_id": "part-silence-windows-v1",
+              "windows": [
+                {
+                  "end_measure": 2,
+                  "part_id": "part_1",
+                  "start_measure": 2
+                },
+                {
+                  "end_measure": 6,
+                  "part_id": "part_1",
+                  "start_measure": 6
+                }
+              ]
+            }
+          },
+          "phrase_variation": {
+            "form": "statement_contrast_return",
+            "policy_id": "phrase-variation-v1",
+            "variation_seed": 0
+          },
+          "policy_id": "planned-tonal-rhythm-v1",
+          "style": "naturalistic"
+        },
+        "harmony": {
+          "display": false,
+          "qualities": [
+            "major",
+            "minor",
+            "dominant7"
+          ],
+          "slash_bass": false
+        },
+        "instrumentation": {
+          "parts": [
+            {
+              "instrument_id": "flute",
+              "part_id": "part_1",
+              "role": "melody"
+            },
+            {
+              "instrument_id": "flute",
+              "part_id": "part_2",
+              "role": "melody"
+            }
+          ],
+          "policy_id": "declarative-instruments-v1",
+          "preset": "custom"
+        },
+        "measure_counts": [
+          8
+        ],
+        "meters": [
+          [
+            4,
+            4
+          ]
+        ],
+        "navigation": "none",
+        "page_counts": [
+          1
+        ],
+        "page_layout": {
+          "exact_breaks": [
+            [
+              2,
+              2,
+              2,
+              2
+            ]
+          ],
+          "length_mode": "fixed",
+          "page_format": "A4_portrait",
+          "policy_id": "printable-score-page-v1",
+          "profile": "standard",
+          "raster_scale": 40
+        },
+        "register_profiles": [
+          "normal"
+        ],
+        "rest_plan": "none",
+        "textures": [
+          "roles"
+        ],
+        "time_controls": [
+          {
+            "beat_dots": 0,
+            "beat_unit": 4,
+            "bpm": 96,
+            "kind": "tempo",
+            "measure_index": 1,
+            "text": "Moderato"
+          }
+        ],
+        "views": {
+          "bundle_policy": {
+            "policy_id": "instrumental-all-parts-v2"
+          },
+          "compress_rests": false,
+          "page_count": 1,
+          "part_indices": [
+            1,
+            2
+          ],
+          "written_policy": "written"
+        }
+      }
+    }
+  ],
+  "fonts": {
+    "ids": [
+      "bravura"
+    ],
+    "mode": "one"
+  },
+  "root_seed": 261015301,
+  "schema_version": "sdg_generation_request",
+  "split": {
+    "validation_per_thousand": 200
+  }
+}

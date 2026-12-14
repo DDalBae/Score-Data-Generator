@@ -1,0 +1,12 @@
+{
+  "schema_version": "public_asset_policy_1",
+  "selector": "verovio.resource:",
+  "allowed_class": "VERIFIED_REDISTRIBUTABLE",
+  "source": "verovio==6.2.1",
+  "companions": [
+    "license.verovio.lgpl3",
+    "source.verovio.fonts_readme",
+    "source.verovio.metadata"
+  ],
+  "binary_distribution": false
+}

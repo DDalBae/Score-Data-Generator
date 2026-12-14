@@ -1,0 +1,320 @@
+"""Public bar-anchored piano pattern policy, without producer dependencies."""
+from score_data_generator.notation.variation_context import form_graph
+from dataclasses import dataclass
+from fractions import Fraction
+
+POLICY = "piano-accompaniment-patterns-v1"
+ALGORITHM = "bar-anchored-piano-accompaniment-v1"
+METERED_POLICY = "metered-piano-accompaniment-v1"
+METERED_ALGORITHM = "metered-piano-accompaniment-v1"
+GROUPED_POLICY = "grouped-piano-accompaniment-v1"
+GROUPED_ALGORITHM = GROUPED_POLICY
+VOICED_POLICY = "grouped-piano-accompaniment-v2"
+TEXTURE_POLICY = 'planned-piano-textures-v1'
+TEXTURE_V2_POLICY = 'planned-piano-textures-v2'
+RULE_TEXTURE_POLICY = 'rule-planned-piano-textures-v1'
+from .phrase_texture import PIANO_POLICY as PHRASE_TEXTURE_POLICY
+from .difficulty import TEXTURE_POLICY as DIFFICULTY_TEXTURE_POLICY
+TEXTURE_POLICIES = (TEXTURE_POLICY, TEXTURE_V2_POLICY, DIFFICULTY_TEXTURE_POLICY, RULE_TEXTURE_POLICY, PHRASE_TEXTURE_POLICY)
+GROUPED_POLICIES = (GROUPED_POLICY, VOICED_POLICY, *TEXTURE_POLICIES)
+POLICIES = (POLICY, METERED_POLICY, *GROUPED_POLICIES)
+PATTERNS = ("broken_eighths", "offbeat_chords")
+
+
+@dataclass(frozen=True, slots=True)
+class GroupedCell:
+    durations: tuple[tuple[int, int], ...]
+    beam: bool = False
+    rest_indices: tuple[int, ...] = ()
+
+
+def metric_beaming_selected(selection):
+    """Group the finished ordinary events of a functional piano phrase."""
+    if not selection:
+        return False
+    sampling = selection.get('policy', selection).get('sampling', {})
+    return (sampling.get('logical_family') == 'grouped_piano'
+        and bool(sampling.get('variety', {}).get('phrase_interaction')))
+
+
+def local_texture_selected(selection):
+    from .selection_law import mode_for
+    from .phrase_texture import selected
+    from .musical_variety import options
+    return selected(selection) and mode_for(selection) is not None and options(selection)['accompaniment'] == 'auto'
+
+
+def interval_texture_choice(selection, meter, groups, measure, start, duration, intent_pattern):
+    """Choose only feasible existing cells before a harmonic interval is fixed.
+
+    Explicit accompaniment never enters this automatic local domain. A short
+    interval can use a complete chord while longer intervals still arpeggiate;
+    no chord tone is discarded or carried past its harmony by this decision.
+    """
+    if not local_texture_selected(selection):
+        return None
+    from .selection_law import mode_for, laws_for, draw
+    from .musical_variety import options
+    from .rule_sampling import address
+    owned = next((row for row in selection.get('development', {}).get('interactions', ())
+        if row['measure_index'] == measure and row['responder_role'] == 'broken_chord'), None)
+    if owned is not None:
+        if start != 0 or duration != Fraction(*meter):
+            raise ValueError('FUNCTIONAL_DIALOGUE_HARMONY_SPLIT')
+        law = laws_for(mode_for(selection), selection['policy']['root_seed'],
+            'phrase_dialogue', (owned['section_id'],))[0]
+        return dict(measure_index=measure, onset=start, duration=duration,
+            intent_pattern=intent_pattern, pattern='motivic_chords',
+            candidate_patterns=('motivic_chords',), selection_law=law)
+    candidates = []
+    for pattern in options(selection)['texture_palette']:
+        specs = grouped_cells(meter, groups, role='accompaniment', measure=measure,
+            start=start, duration=duration, pattern=pattern, texture_selected=True)
+        attacks = sum(len(c.durations)-len(c.rest_indices) for c in specs)
+        if attacks >= (3 if pattern == 'voiced_arpeggio' else 1):
+            candidates.append(pattern)
+    if not candidates:
+        raise ValueError('LOCAL_TEXTURE_NO_FEASIBLE_PATTERN')
+    policy = selection.get('policy', selection)
+    episode = (measure, str(start), str(duration))
+    law = laws_for(mode_for(selection), policy['root_seed'], 'accompaniment_interval', (episode,))[0]
+    pattern = draw(law, address(selection,'texture','interval',*episode), tuple(candidates),
+        costs=[0 if candidate == intent_pattern else 8 for candidate in candidates])
+    return dict(measure_index=measure,onset=start,duration=duration,intent_pattern=intent_pattern,
+        pattern=pattern,candidate_patterns=tuple(candidates),selection_law=law)
+
+
+def interval_pattern_at(intent_pattern, intervals, measure, onset):
+    def fraction(value):
+        return value if isinstance(value,Fraction) else Fraction(value['numerator'],value['denominator'])
+    selected = [row for row in intervals or () if row['measure_index'] == measure
+        and fraction(row['onset']) <= onset < fraction(row['onset'])+fraction(row['duration'])]
+    if len(selected) > 1:
+        raise ValueError('LOCAL_TEXTURE_OVERLAPPING_INTERVALS')
+    return selected[0]['pattern'] if selected else intent_pattern
+
+
+def group_intervals(meter, groups):
+    from .meter_timeline import normalize_groups
+    normalized = normalize_groups(meter, groups)
+    cursor, result = Fraction(0), []
+    for group in normalized:
+        end = cursor + Fraction(group, meter[1])
+        result.append((cursor, end))
+        cursor = end
+    return tuple(result)
+
+
+def grouped_cells(meter, groups, *, role, measure, start, duration, pattern=None, texture_selected=False, virtual=False,
+                  pickup_phase=None):
+    """Closed exact-time recipes; no pitches, randomness or completed events."""
+    intervals = group_intervals(meter, groups)
+    if pickup_phase is not None:
+        nominal = Fraction(*meter)
+        actual = nominal - pickup_phase if type(pickup_phase) is Fraction else None
+        if (tuple(meter) not in {(4, 4), (6, 8)} or actual not in
+                {Fraction(1, 8), Fraction(1, 4), Fraction(3, 8)} or pickup_phase <= 0
+                or type(measure) is not int or measure != 1 or type(start) is not Fraction
+                or type(duration) is not Fraction or duration <= 0
+                or start not in {max(a, pickup_phase) - pickup_phase for a, b in intervals if b > pickup_phase}
+                or start + duration not in {b - pickup_phase for a, b in intervals if b > pickup_phase}
+                or not 0 <= start < start + duration <= actual
+                or role == 'melody' and (start != 0 or duration != actual)):
+            raise ValueError('GROUPED_ACCOMPANIMENT_PICKUP_CONTEXT')
+        # Compile the same nominal pattern, then intersect its pre-event cells
+        # with the explicit pickup window. No source time is added or shifted.
+        nominal_cells = grouped_cells(meter, groups, role=role, measure=measure,
+            start=Fraction(0), duration=nominal, pattern=pattern,
+            texture_selected=texture_selected, virtual=virtual)
+        from .binary_rhythm import split_binary
+        first, last = pickup_phase + start, pickup_phase + start + duration
+        cursor, result = Fraction(0), []
+        for cell in nominal_cells:
+            values, rests = [], []
+            for index, (base, dots) in enumerate(cell.durations):
+                end = cursor + Fraction(2 ** (dots + 1) - 1, base * 2 ** dots)
+                left, right = max(cursor, first), min(end, last)
+                if left < right:
+                    selected = ((base, dots),) if (left, right) == (cursor, end) else tuple(
+                        (b, d) for b, d, _ in split_binary(right - left))
+                    if index in cell.rest_indices:
+                        rests.extend(range(len(values), len(values) + len(selected)))
+                    values.extend(selected)
+                cursor = end
+            if values:
+                result.append(GroupedCell(tuple(values), cell.beam and len(values) > 1
+                    and all(b >= 8 for b, _ in values), tuple(rests)))
+        if sum((Fraction(2 ** (d + 1) - 1, b * 2 ** d) for c in result for b, d in c.durations), Fraction(0)) != duration:
+            raise ValueError('GROUPED_ACCOMPANIMENT_PICKUP_CLOSURE')
+        return tuple(result)
+    if (type(measure) is not int or measure < 1 or type(start) is not Fraction
+            or type(duration) is not Fraction or duration <= 0
+            or start not in {a for a, _ in intervals}
+            or start + duration not in {b for _, b in intervals}
+            or role not in {"melody", "accompaniment"}
+            or role == "melody" and (start != 0 or duration != Fraction(*meter))
+            or role == "accompaniment" and pattern not in (PATTERNS + ('voiced_arpeggio', 'sustained_chords') if texture_selected else PATTERNS)):
+        raise ValueError("GROUPED_ACCOMPANIMENT_SPAN_CONTEXT")
+    result = []
+    if texture_selected and role == 'accompaniment' and pattern in {'voiced_arpeggio', 'sustained_chords'}:
+        if pattern == 'voiced_arpeggio' and not virtual:
+            count = duration * 8
+            if count.denominator != 1:
+                raise ValueError('PLANNED_TEXTURE_EIGHTH_GRID')
+            return tuple(GroupedCell(((8, 0),) * min(2, int(count)-i), min(2, int(count)-i) > 1)
+                for i in range(0, int(count), 2))
+        from .binary_rhythm import split_binary
+        return tuple(GroupedCell(((base, dots),)) for base, dots, ratio in split_binary(duration))
+    holds = {Fraction(1, 4): (4, 0), Fraction(3, 8): (4, 1), Fraction(1, 2): (2, 0)}
+    for index, (left, right) in enumerate(intervals):
+        if not start <= left < right <= start + duration:
+            continue
+        length = right - left
+        if role == "melody":
+            if (measure + index) % 2 == 0:
+                result.append(GroupedCell((holds[length],)))
+            elif length == Fraction(1, 4):
+                result.append(GroupedCell(((8, 0), (8, 0)), True))
+            elif length == Fraction(3, 8):
+                result.extend((GroupedCell(((4, 0),)), GroupedCell(((8, 0),))))
+            else:
+                result.extend((GroupedCell(((4, 0),)), GroupedCell(((8, 0), (8, 0)), True)))
+        elif pattern == "broken_eighths":
+            count = int(length * 8)
+            result.append(GroupedCell(((8, 0),) * count, count > 1))
+        else:
+            rest = (4, 0) if length == Fraction(1, 2) else (8, 0)
+            attack = (8, 0) if length == Fraction(1, 4) else (4, 0)
+            result.append(GroupedCell((rest, attack), False, (0,)))
+    return tuple(result)
+
+
+def grouped_offbeat_rest(meter, groups, onset, duration, *, pickup_phase=None):
+    """Exact prescribed rest immediately before this group's offbeat attack."""
+    if pickup_phase is not None:
+        if (type(pickup_phase) is not Fraction or pickup_phase <= 0
+                or tuple(meter) not in {(4, 4), (6, 8)}
+                or Fraction(*meter) - pickup_phase not in {Fraction(1, 8), Fraction(1, 4), Fraction(3, 8)}):
+            raise ValueError('GROUPED_ACCOMPANIMENT_PICKUP_CONTEXT')
+        onset += pickup_phase
+    for start, end in group_intervals(meter, groups):
+        rest = Fraction(1, 4) if end - start == Fraction(1, 2) else Fraction(1, 8)
+        if onset == start + rest and onset + duration == end:
+            return rest
+    return None
+
+
+def normalize_policy(value):
+    defaults = {"policy_id": POLICY, "piano_voice_count": 3,
+                "patterns": ["broken_eighths"], "chord_size": 3}
+    if type(value) is not dict or set(value) - set(defaults):
+        raise ValueError("ACCOMPANIMENT_POLICY_FIELDS")
+    row = {**defaults, **value}
+    if row.get('policy_id') in TEXTURE_POLICIES:
+        if (row['piano_voice_count'] not in ((3,4) if row['policy_id']==PHRASE_TEXTURE_POLICY else (3,)) or type(row['piano_voice_count']) is not int
+                or type(row['chord_size']) is not int or row['chord_size'] not in
+                    ((3,) if row['policy_id'] == RULE_TEXTURE_POLICY else (3, 4) if row['policy_id'] == DIFFICULTY_TEXTURE_POLICY else (4,))
+                or type(row['patterns']) is not list or not 8 <= len(row['patterns']) <= (64 if row['policy_id'] in (TEXTURE_V2_POLICY,PHRASE_TEXTURE_POLICY) else 32)
+                or any(type(p) is not str or p not in {'offbeat_chords','voiced_arpeggio','sustained_chords'} for p in row['patterns'])):
+            raise ValueError('PLANNED_TEXTURE_POLICY')
+        return {**row, 'patterns': list(row['patterns'])}
+    if (type(row["policy_id"]) is not str or row["policy_id"] not in POLICIES
+            or type(row["piano_voice_count"]) is not int
+            or row["piano_voice_count"] != 3 or type(row["chord_size"]) is not int
+            or row["chord_size"] != (4 if row['policy_id'] == VOICED_POLICY else 3) or type(row["patterns"]) is not list
+            or not 1 <= len(row["patterns"]) <= 2
+            or any(type(p) is not str or p not in PATTERNS for p in row["patterns"])
+            or len(set(row["patterns"])) != len(row["patterns"])):
+        raise ValueError("ACCOMPANIMENT_POLICY_VALUE")
+    if row['policy_id'] == VOICED_POLICY and row['patterns'] != ['offbeat_chords']:
+        raise ValueError('ACCOMPANIMENT_FOUR_NOTE_OFFBEAT_REQUIRED')
+    return {**row, "patterns": list(row["patterns"])}
+
+
+def pattern_for_measure(patterns, phrase_measures, measure, *, policy_id=None):
+    """Use the requested order and C1 block length; never restart at a span."""
+    if policy_id in TEXTURE_POLICIES:
+        if type(measure) is not int or not 1 <= measure <= len(patterns):
+            raise ValueError('PLANNED_TEXTURE_BAR')
+        return patterns[measure-1]
+    if (type(phrase_measures) is not int or phrase_measures not in {2, 4}
+            or type(measure) is not int or measure < 1
+            or type(patterns) not in {list, tuple} or not 1 <= len(patterns) <= 2
+            or any(type(p) is not str or p not in PATTERNS for p in patterns)
+            or len(set(patterns)) != len(patterns)):
+        raise ValueError("ACCOMPANIMENT_PATTERN_PHASE")
+    return patterns[((measure - 1) // phrase_measures) % len(patterns)]
+
+
+def supports_planned_piano(policy):
+    """Supported piano policies; the request owner checks their conjunctions."""
+    if type(policy) is not dict:
+        return False
+    if policy.get("policy_id") in POLICIES:
+        try:
+            return policy == normalize_policy(policy)
+        except ValueError:
+            return False
+    return (policy.get("policy_id") == "sustained-piano-polyphony-v1"
+            and policy.get("texture") == "melody_arpeggio_bass"
+            and policy.get("partial_ties") is False)
+
+
+def check_context(*, family, meter, grammar, register_profile, rest_plan, policy_id=POLICY, music_context=None):
+    metered = policy_id == METERED_POLICY
+    grouped = policy_id in GROUPED_POLICIES
+    if policy_id == PHRASE_TEXTURE_POLICY:
+        from .phrase_texture import selected
+        if not isinstance(music_context, dict) or not selected(music_context.get('score_variation')):
+            raise ValueError('PHRASE_TEXTURE_EXPLICIT_CONTEXT_REQUIRED')
+    if policy_id == RULE_TEXTURE_POLICY:
+        from .rule_sampling import selected
+        if (not isinstance(music_context, dict) or not selected(music_context.get('score_variation'))
+                or any(k in music_context for k in ('voicing', 'piano_layout'))):
+            raise ValueError('RULE_TEXTURE_EXPLICIT_SAMPLER_REQUIRED')
+    if policy_id in {VOICED_POLICY, *TEXTURE_POLICIES} - {RULE_TEXTURE_POLICY} and (type(music_context) is not dict
+            or 'voicing' not in music_context or 'piano_layout' in music_context):
+        raise ValueError('ACCOMPANIMENT_FOUR_NOTE_VOICING_REQUIRED')
+    if policy_id in TEXTURE_POLICIES and 'score_variation' not in music_context:
+        raise ValueError('PLANNED_TEXTURE_VARIATION_REQUIRED')
+    if policy_id == TEXTURE_V2_POLICY and not form_graph(music_context['score_variation']):
+        raise ValueError('PLANNED_TEXTURE_V2_CONTEXT')
+    from .variation_context import part_complexity
+    if policy_id == DIFFICULTY_TEXTURE_POLICY or policy_id == TEXTURE_V2_POLICY and part_complexity(music_context.get('score_variation')):
+        from .difficulty import selected, grade
+        selection = music_context.get('score_variation')
+        if not selected(selection):
+            raise ValueError('DIFFICULTY_TEXTURE_CONTEXT')
+        if grade(selection) <= 2 and any(len(slot.get('occurrences', ())) > 3
+                for slot in music_context['voicing'].get('slots', ())):
+            raise ValueError('DIFFICULTY_EXPLICIT_CHORD_CARDINALITY')
+    from .meter_timeline import GROUPED_METERS, selected
+    if (policy_id not in POLICIES or family != "piano_grand_staff"
+            or tuple(meter) not in (GROUPED_METERS if grouped else {(4, 4), (3, 4)} if metered else {(4, 4)})
+            or register_profile != "normal" or rest_plan != "none"):
+        raise ValueError("ACCOMPANIMENT_PIANO_FRAME_SCOPE")
+    if (type(grammar) is not dict or grammar.get("policy_id") != "planned-tonal-rhythm-v1"
+            or type(grammar.get("continuity")) is not dict
+            or type(grammar["continuity"].get("phrase_measures")) is not int
+            or grammar["continuity"]["phrase_measures"] not in {2, 4}):
+        raise ValueError("ACCOMPANIMENT_C1_PHRASE_REQUIRED")
+    if grouped and grammar.get('mode') == 'minor' and music_context is not None:
+        if 'tonal_context' in grammar:
+            from .tonal_context import check_context as check_tonal_context
+            check_tonal_context(family, music_context)
+        else:
+            from .composable_minor import check_context as check_minor_context
+            check_minor_context(family, music_context, grammar=grammar)
+        if ((music_context['meter_count'], music_context['meter_unit']) != tuple(meter)
+                or music_context['register_profile'] != register_profile or music_context['rest_plan'] != rest_plan
+                or music_context['polyphony']['policy_id'] != policy_id):
+            raise ValueError('COMPOSABLE_MINOR_CONTEXT_SCOPE')
+    if grouped and (grammar['continuity'].get('policy_id') != 'role-aware-phrase-continuity-v3'
+            or not selected(grammar) or grammar.get('mode') != 'major'
+                and (grammar.get('mode') != 'minor' or music_context is None)):
+        raise ValueError("GROUPED_ACCOMPANIMENT_COMBINATION_REQUIRED")
+    if metered and (grammar['continuity'].get('policy_id') != 'role-aware-phrase-continuity-v2'
+            or type(grammar.get('meter_timeline')) is not dict
+            or grammar['meter_timeline'].get('policy_id') != 'bar-meter-timeline-v1'
+            or grammar.get('mode') != 'major'):
+        raise ValueError("METERED_ACCOMPANIMENT_COMBINATION_REQUIRED")

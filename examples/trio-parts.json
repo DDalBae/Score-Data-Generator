@@ -1,0 +1,61 @@
+{
+  "all_parts": true,
+  "beat_groups": [
+    1,
+    1,
+    1,
+    1
+  ],
+  "body_measures": 8,
+  "budgets": {
+    "max_attempts": 1,
+    "max_clean_pages": 32,
+    "max_images": 64,
+    "max_pages_per_parent": 4,
+    "max_parents": 1,
+    "max_payload_bytes": 268435456,
+    "max_retries": 0,
+    "max_total_score_pixels": 288000000,
+    "max_workers": 1
+  },
+  "composition_strategy": "sonority_process_first",
+  "concert_fifths": 0,
+  "difficulty": "D3",
+  "expression": true,
+  "family": "wind_string_trio",
+  "meter": [
+    4,
+    4
+  ],
+  "meter_timeline": null,
+  "parts": [
+    {
+      "instrument_id": "flute",
+      "part_id": "part_001",
+      "role": "melody"
+    },
+    {
+      "instrument_id": "clarinet_bb",
+      "part_id": "part_002",
+      "role": "support"
+    },
+    {
+      "instrument_id": "cello",
+      "part_id": "part_003",
+      "role": "bass"
+    }
+  ],
+  "phrase_form": "binary",
+  "phrase_interaction": "held_answer",
+  "policy_id": "shared-music-request",
+  "presentation": {
+    "labels": "full",
+    "tempo": false
+  },
+  "primary_pages": 2,
+  "quarter_bpm": 96,
+  "root_seed": 26103182,
+  "tempo_change": "none",
+  "tempo_word": "Moderato",
+  "tuplet": "none"
+}

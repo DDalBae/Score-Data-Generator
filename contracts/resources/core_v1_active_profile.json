@@ -1,0 +1,48 @@
+{
+  "schema_version": "omr_active_resource_profile_v1",
+  "profile_version": "core-v1-existing-builtin-fonts-1",
+  "authority_scope": "Public score generation with verified Verovio resources",
+  "asset_lock_sha256": "9862c02a17db8c05b686d51f4c89c2fe19f734ccc18e661091ed3d8565e272ca",
+  "asset_decisions_sha256": "8cbc04f21f7f1962623cd8da8411fb6acc8513cb3e83dcd4d5bc629e28386d91",
+  "toolchain_lock_sha256": "c6bfd58ce874957d85dedb36a2bc52ba0bd173796bcd35696cfe1763b507d282",
+  "resource_selector": "verovio.resource:",
+  "resource_membership_sha256": "dc8ded7d2bd1f831d68dec8a334e9a9ecff070c6266bbfae93e2414333c58784",
+  "source_bundle_id": "bundle-sha256-9862c02a17db8c05b686d51f4c89c2fe19f734ccc18e661091ed3d8565e272ca",
+  "logical_entries": 2656,
+  "source_blobs": 2632,
+  "candidate_fonts": {
+    "gootville": {
+      "family": "Gootville",
+      "manifest_sha256": "fa06065115dd71d14609d66bae40536701a86230883e1a6cf7cfe04c6553bde6"
+    },
+    "bravura": {
+      "family": "Bravura",
+      "manifest_sha256": "6c02bda9e35ea73f0c969d56e16fd52fe4b112a061afd079bd314b6de00da350"
+    },
+    "leland": {
+      "family": "Leland",
+      "manifest_sha256": "4ff2d18c33e69d6073d19da66071ced9a3f55198c996b9752b6d7a21825c37e9"
+    }
+  },
+  "text_policy": {
+    "profile": "bundled-liberation-latin-outlines-v1",
+    "logical_path": "Liberation.css",
+    "sha256": "4e1c34e8bcb383ad3539bfa65ec6b62b967c55fb79f1d494b5c1b35e9b1f96d3",
+    "family": "Liberation Serif",
+    "native_alias": "Liberation",
+    "faces": [
+      "normal-normal",
+      "normal-italic",
+      "bold-normal",
+      "bold-italic"
+    ],
+    "characters": "Basic Latin U+0020-U+007E",
+    "max_characters_per_string": 128,
+    "shaping": "horizontal cmap+hmtx; no ligatures, kerning or complex shaping",
+    "system_fonts": "FORBID"
+  },
+  "qualification_policy": "scene-required glyph preflight plus actual selected-resource SVG audit; no blanket qualification",
+  "provider_policy": "selected resource only; reject unsupported or unresolved required glyphs",
+  "package_kind": "existing verified Verovio built-in outline resources; no new OTF or ZIP build",
+  "cas_mutation": "FORBID"
+}

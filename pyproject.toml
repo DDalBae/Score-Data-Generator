@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "score-data-generator"
+version = "0.1.0a1"
+description = "Generate music scores, MEI and aligned notation datasets"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = []
+
+[project.optional-dependencies]
+render = [
+  "resvg-py==0.3.2", "verovio==6.2.1", "svgpathtools==1.7.2",
+  "fonttools==4.60.1", "Brotli==1.2.0", "Pillow==11.3.0", "numpy==2.3.4",
+]
+test = ["pytest>=8,<10"]
+native = [
+  "resvg-py==0.3.2",
+  "verovio==6.2.1",
+]
+native-geometry = ["svgpathtools==1.7.2"]
+native-text = ["fonttools==4.60.1", "Brotli==1.2.0"]
+image = ["Pillow==11.3.0", "numpy>=2.3,<3"]
+
+[project.scripts]
+score-data-generator = "score_data_generator.cli.main:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+testpaths = ["tests"]

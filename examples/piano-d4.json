@@ -1,0 +1,51 @@
+{
+  "accompaniment": "auto",
+  "body_measures": 8,
+  "budgets": {
+    "max_attempts": 1,
+    "max_clean_pages": 8,
+    "max_images": 16,
+    "max_pages_per_parent": 4,
+    "max_parents": 1,
+    "max_payload_bytes": 134217728,
+    "max_retries": 0,
+    "max_total_score_pixels": 72000000,
+    "max_workers": 1
+  },
+  "composition_strategy": "functional",
+  "concert_fifths": 2,
+  "development": true,
+  "difficulty": "D4",
+  "expression": true,
+  "family": "grouped_piano",
+  "instrument": "piano",
+  "meter": [
+    3,
+    4
+  ],
+  "minor_policy": "natural",
+  "mode": "major",
+  "music_style": "tonal-instrumental-v1",
+  "phrase_form": "statement_response_return",
+  "phrase_interaction": "held_answer",
+  "piano_inner_voice": false,
+  "policy_id": "shared-music-request",
+  "presentation": {
+    "labels": false,
+    "tempo": false,
+    "adaptive_staff_gap": {
+      "policy_id": "adaptive-staff-gap-v1",
+      "beam_staff_policy": "source-owned-beam-and-dynamic-staff-v1"
+    }
+  },
+  "primary_pages": 2,
+  "quarter_bpm": 120,
+  "root_seed": 4663367124572134005,
+  "selection_mode": "free",
+  "tempo_change": "none",
+  "texture_palette": [
+    "offbeat_chords",
+    "voiced_arpeggio",
+    "sustained_chords"
+  ]
+}

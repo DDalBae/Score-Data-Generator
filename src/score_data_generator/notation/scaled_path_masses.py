@@ -1,0 +1,370 @@
+"""Exact complete-path sums with one integer scale per harmonic graph layer."""
+from collections import OrderedDict
+from contextlib import nullcontext
+from fractions import Fraction
+from hashlib import sha256
+import json
+from math import gcd
+from struct import calcsize
+from sys import getsizeof
+
+from score_data_generator.notation.path_sampling import (
+    ALGORITHM, MAX_EDGE_BITS, MAX_MASS_BITS, MAX_MASS_OPERATIONS, MAX_PACKED_RECEIPT_BITS,
+    MAX_MASS_STORAGE_BYTES, SamplingStep, _address_snapshot, _mass_integer,
+)
+
+
+REVISION = 'scaled-complete-path-integers-v1'
+# A scale is an internal integer representation. Each graph computes a tighter
+# bound from its own reduced weights and maximum number of suffix paths.
+# Canonical rationals use the limit selected by the caller's receipt policy.
+MAX_SCALED_BITS = 65_536
+CACHE_ENTRIES = 1024
+MAX_ROWS = 65_536
+MAX_LAYERS = 1024
+
+
+class _Work:
+    def __init__(self, initial, progress):
+        if type(initial) is not int or not 0 <= initial <= MAX_MASS_OPERATIONS:
+            raise ValueError('SCALED_GRAPH_WORK_BINDING')
+        self.total = initial
+        self.counts = {'graph': initial}
+        self.progress = progress
+        self.layer = None
+
+    def charge(self, kind, count=1):
+        if count > MAX_MASS_OPERATIONS - self.total:
+            raise ValueError('PATH_SAMPLING_MASS_OPERATIONS_LIMIT')
+        previous = self.total
+        self.total += count
+        self.counts[kind] = self.counts.get(kind, 0) + count
+        if self.total // 8192 != previous // 8192:
+            self.emit('work')
+
+    def emit(self, stage, **fields):
+        if self.progress is not None:
+            self.progress(dict(owner='scaled_path_masses', event='progress', stage=stage,
+                layer=self.layer, mass_operations=self.total, **fields))
+
+
+def _prepare(graph, terminal_size, work, graph_arithmetic_bytes):
+    if not 1 <= len(graph) <= MAX_LAYERS:
+        raise ValueError('SCALED_LAYER_COUNT')
+    sizes = tuple(layer.row_count for layer in graph) + (terminal_size,)
+    if (sizes[0] != 1 or sum(sizes[1:]) > 8_388_608
+            or any(type(n) is not int or not 1 <= n <= MAX_ROWS for n in sizes)):
+        raise ValueError('SCALED_STATE_SHAPE')
+    scales = [1] * len(sizes)
+    bits = [1] * len(sizes)
+    multipliers = [None] * len(graph)
+    path_bound = 1
+    max_degree = 0
+    q_bytes = 0
+    for i in range(len(graph)-1, -1, -1):
+        layer = graph[i]
+        work.layer = i
+        common = 1
+        for atom in layer.atoms:
+            weight = atom.weight
+            if type(weight) is not Fraction or not 0 < weight <= 1:
+                raise ValueError('SCALED_EDGE_WEIGHT')
+            if max(weight.numerator.bit_length(), weight.denominator.bit_length()) > MAX_EDGE_BITS:
+                raise ValueError('PATH_SAMPLING_MASS_BITS_LIMIT')
+            work.charge('scale_gcd_div_mul', 3)
+            common = (common // gcd(common,weight.denominator)) * weight.denominator
+            if common.bit_length() > MAX_SCALED_BITS:
+                raise ValueError('SCALED_INTEGER_REPRESENTATION_LIMIT')
+        # q <= common for every positive edge weight. Check the complete
+        # prospective tuple and integer capacity before building it.
+        prospective = getsizeof(()) + len(layer.atoms) * (calcsize('P') + getsizeof(common))
+        if graph_arithmetic_bytes + q_bytes + prospective + 65_536 > MAX_MASS_STORAGE_BYTES:
+            raise ValueError('PATH_SAMPLING_MASS_STORAGE_LIMIT')
+        work.charge('scale_coefficients', 2 * len(layer.atoms))
+        q = tuple((common // atom.weight.denominator) * atom.weight.numerator for atom in layer.atoms)
+        multipliers[i] = q
+        q_bytes += getsizeof(q) + sum(map(getsizeof,q))
+        degree = max(stop-start for start,stop in (layer.row_bounds(j) for j in range(layer.row_count)))
+        if not 1 <= degree <= 8_388_608:
+            raise ValueError('SCALED_CANDIDATE_BOUND')
+        max_degree = max(max_degree, degree)
+        # Every path has mass <=1. The product of remaining maximum row
+        # degrees bounds its layer's total path count, even with dead ends.
+        work.charge('scale_path_bounds', 3)
+        path_bound *= degree
+        scales[i] = common * scales[i+1]
+        bits[i] = (scales[i] * path_bound).bit_length()
+        if bits[i] > MAX_SCALED_BITS:
+            raise ValueError('SCALED_INTEGER_REPRESENTATION_LIMIT')
+    return sizes, tuple(scales), tuple(bits), tuple(multipliers), max_degree, q_bytes
+
+
+def _ram(pool, sizes, scales, bits, max_degree, q_bytes, graph_arithmetic_bytes):
+    if type(graph_arithmetic_bytes) is not int or not 0 <= graph_arithmetic_bytes <= MAX_MASS_STORAGE_BYTES:
+        raise ValueError('SCALED_GRAPH_ARITHMETIC_BINDING')
+    pointer = calcsize('P')
+    large = getsizeof((1 << max(bits)) - 1)
+    key = getsizeof(()) + max_degree * (pointer + getsizeof(2**32-1))
+    # Charge a full original-index key and a full-width contribution per
+    # direct LRU entry, including a transient insertion prior to eviction.
+    cache = (CACHE_ENTRIES + 1) * (512 + key + large)
+    # One row's grouping lists, positive CDF amplitudes and arithmetic
+    # temporaries. Scales/coefficients are charged independently of the spool.
+    row = (max_degree + 1) * (4 * large + 512)
+    trace = (len(sizes) + 1) * (12 * large + 1024)
+    overhead = q_bytes + sum(map(getsizeof,scales)) + 12 * large + 65_536
+    used = graph_arithmetic_bytes + pool.ram_bytes(sizes,bits) + cache + row + trace + overhead
+    if used > MAX_MASS_STORAGE_BYTES:
+        raise ValueError('PATH_SAMPLING_MASS_STORAGE_LIMIT')
+    return used
+
+
+def _quotient_bits(value, divisor):
+    if value == 0:
+        return 0
+    difference = value.bit_length() - divisor.bit_length()
+    return difference + int(value >= divisor << difference)
+
+
+class _Wire:
+    def __init__(self, diagnostic, limit):
+        self.diagnostic = diagnostic
+        self.limit = limit
+        self.suspect_states = 0
+        self.comparisons = 0
+        self.first = None
+        self.peak = 0
+
+    def observe(self, kind, layer, row, numerator, denominator, work):
+        raw_bits = max(numerator.bit_length(),denominator.bit_length())
+        if raw_bits <= self.limit and kind == 'state':
+            # N_i and D_i fit the proven bound for their layer. Reduction can
+            # only decrease their widths, so this state needs no additional GCD.
+            return
+        if self.diagnostic and self.first is not None and kind == 'state':
+            # One actual wide reduced state proves the old bound is
+            # insufficient. The root and chosen ratios are checked separately.
+            return
+        work.charge('wire_reduction_gcd')
+        common = gcd(numerator,denominator)
+        n, d = _quotient_bits(numerator,common), _quotient_bits(denominator,common)
+        self.comparisons += 2
+        self.peak = max(self.peak,n,d)
+        if kind == 'state':
+            self.suspect_states += 1
+        if max(n,d) > self.limit and self.first is None:
+            self.first = dict(kind=kind,layer=layer,row=row,numerator_bits=n,denominator_bits=d)
+            work.emit('canonical_width', violation=self.first)
+            if not self.diagnostic:
+                raise ValueError('PATH_SAMPLING_MASS_BITS_LIMIT')
+
+
+def _build(graph, flags, tx, sizes, scales, bits, multipliers, work, wire):
+    vectors = [None] * len(sizes)
+    vectors[-1] = tx.vector(len(graph))
+    for j, flag in enumerate(flags):
+        if type(flag) is not bool:
+            raise ValueError('PATH_SAMPLING_TERMINAL_RESULT_INVALID')
+        vectors[-1][j] = int(flag)
+    scans = groups = hits = 0
+    for i in range(len(graph)-1,-1,-1):
+        work.layer = i
+        layer = graph[i]
+        cache = OrderedDict()
+        values = vectors[i] = tx.vector(i)
+        following = vectors[i+1]
+        for row in range(layer.row_count):
+            portions = {}
+            start, stop = layer.row_bounds(row)
+            for _, successor, slot in layer.records(start,stop):
+                portions.setdefault(multipliers[i][slot],[]).append(successor)
+            scans += stop-start
+            groups += len(portions)
+            total = None
+            for q, successors in portions.items():
+                key = q, tuple(sorted(successors))
+                contribution = cache.get(key)
+                if contribution is None:
+                    subtotal = following[successors[0]]
+                    for at in successors[1:]:
+                        work.charge('group_sum')
+                        subtotal += following[at]
+                    if q == 1:
+                        contribution = subtotal
+                    else:
+                        work.charge('group_multiply')
+                        contribution = q * subtotal
+                    cache[key] = contribution
+                    if len(cache) > CACHE_ENTRIES:
+                        cache.popitem(last=False)
+                else:
+                    hits += 1
+                    cache.move_to_end(key)
+                if total is None:
+                    total = contribution
+                else:
+                    work.charge('row_sum')
+                    total += contribution
+            if total is None:
+                total = 0
+            if total < 0 or total.bit_length() > bits[i]:
+                raise ValueError('SCALED_NUMERATOR_BOUND')
+            wire.observe('state',i,row,total,scales[i],work)
+            values[row] = total
+        cache.clear()
+        work.emit('complete_layer',rows=layer.row_count,scanned_edges=scans,group_hits=hits)
+    return vectors, dict(scanned_edges=scans,groups=groups,group_hits=hits)
+
+
+def _fraction(numerator, denominator, work):
+    work.charge('ratio_gcd')
+    # Fraction's division by its gcd executes two integer quotients.
+    work.charge('ratio_quotients',2)
+    return Fraction(numerator,denominator)
+
+
+def _draw(graph, vectors, scales, bits, multipliers, laws, address, work, wire):
+    schedule_hash = sha256(json.dumps(laws,separators=(',',':')).encode('ascii')).hexdigest()
+    path, trace = [], []
+    state = cost = 0
+    path_mass = Fraction(1)
+    root = _fraction(vectors[0][0],scales[0],work)
+    if not root:
+        raise ValueError('PATH_SAMPLING_NO_PATH')
+    for i,layer in enumerate(graph):
+        work.layer = i
+        options = []
+        start,stop = layer.row_bounds(state)
+        common_terms = 0
+        checked_sum = 0
+        for candidate, successor, slot in layer.records(start,stop):
+            following = vectors[i+1][successor]
+            q = multipliers[i][slot]
+            if following == 0:
+                continue
+            if q == 1:
+                amplitude = following
+            else:
+                work.charge('cdf_amplitude_multiply')
+                amplitude = q * following
+            work.charge('cdf_amplitude_gcd')
+            common_terms = gcd(common_terms,amplitude)
+            if options:
+                work.charge('cdf_binding_add')
+                checked_sum += amplitude
+            else:
+                checked_sum = amplitude
+            options.append((candidate,successor,slot,amplitude,following))
+        current = vectors[i][state]
+        if not options or checked_sum != current:
+            raise ValueError('SCALED_CDF_NUMERATOR_BINDING')
+        work.charge('cdf_scale_gcd')
+        common = gcd(scales[i],common_terms)
+        work.charge('cdf_raw_quotients',2)
+        denominator = scales[i] // common
+        raw_total = current // common
+        # The preceding sampler checks its common denominator and raw integer
+        # total before its conditional cancellation. Both grow monotonically
+        # over positive branches. This reproduces those original limits.
+        cdf_limit = (min(wire.limit,bits[i]) if wire.limit == MAX_PACKED_RECEIPT_BITS
+            else wire.limit)
+        if max(denominator.bit_length(),raw_total.bit_length()) > cdf_limit:
+            if not wire.diagnostic:
+                raise ValueError('PATH_SAMPLING_MASS_BITS_LIMIT')
+            return dict(root=root,path=tuple(path),trace=tuple(trace),path_mass=path_mass,
+                total_cost=cost,draw_complete=False,cdf_stopper=dict(layer=i,
+                    denominator_bits=denominator.bit_length(),raw_total_bits=raw_total.bit_length()))
+        divisor = common_terms if raw_total > 1 << MAX_EDGE_BITS else common
+        work.charge('cdf_total_quotient')
+        upper = current // divisor
+        draw_address = [ALGORITHM,address,schedule_hash,'edge',i,path]
+        wide_work = lambda: work.charge('wide_draw_block')
+        if wire.limit == MAX_PACKED_RECEIPT_BITS:
+            draw = _mass_integer(draw_address,upper,work=wide_work,max_bits=cdf_limit)
+        else:
+            draw = _mass_integer(draw_address,upper,work=wide_work)
+        cursor = draw
+        for candidate, successor, slot, amplitude, following in options:
+            work.charge('cdf_weight_quotient')
+            width = amplitude // divisor
+            if cursor < width:
+                state_mass = _fraction(current,scales[i],work)
+                completion = _fraction(following,scales[i+1],work)
+                conditional = _fraction(amplitude,current,work)
+                weight = layer.atoms[slot].weight
+                wire.observe('conditional',i,state,conditional.numerator,conditional.denominator,work)
+                trace.append(SamplingStep(candidate,weight,completion,state_mass,conditional,draw,upper))
+                work.charge('path_weight')
+                path_mass *= weight
+                wire.observe('path_mass',i,state,path_mass.numerator,path_mass.denominator,work)
+                cost += layer.atoms[slot].cost
+                path.append(candidate)
+                state = successor
+                break
+            work.charge('cdf_cursor_subtract')
+            cursor -= width
+        else:
+            raise AssertionError('SCALED_PATH_CDF')
+        work.emit('draw',candidate=path[-1])
+    work.charge('path_probability')
+    probability = path_mass / root
+    wire.observe('probability',len(graph),state,probability.numerator,probability.denominator,work)
+    return dict(root=root,path=tuple(path),trace=tuple(trace),path_mass=path_mass,
+        total_cost=cost,draw_complete=True,probability=probability,cdf_stopper=None)
+
+
+def evaluate_scaled(graph, terminal_flags, *, pool, law_schedule, address,
+        graph_mass_operations, graph_arithmetic_bytes, progress=None, diagnostic=False,
+        max_receipt_bits=MAX_MASS_BITS):
+    """Use the supplied operation-local integer workspace and original CDF.
+
+    Diagnostic mode records wide canonical values while continuing the exact
+    recurrence. A CDF integer outside the original domain has no selected
+    continuation. Other modes reject the same wire violation immediately.
+    """
+    if type(diagnostic) is not bool or type(law_schedule) is not tuple or len(law_schedule) != len(graph):
+        raise ValueError('SCALED_SELECTION_BINDING')
+    if (type(max_receipt_bits) is not int
+            or max_receipt_bits not in (MAX_MASS_BITS,MAX_PACKED_RECEIPT_BITS)
+            or diagnostic and max_receipt_bits != MAX_MASS_BITS):
+        raise ValueError('SCALED_RECEIPT_LIMIT_BINDING')
+    if any(law not in ('free','context_weighted') for law in law_schedule):
+        raise ValueError('SCALED_LAYER_LAW')
+    address = _address_snapshot(address)
+    work = _Work(graph_mass_operations,progress)
+    if type(graph_arithmetic_bytes) is not int or not 0 <= graph_arithmetic_bytes <= MAX_MASS_STORAGE_BYTES:
+        raise ValueError('SCALED_GRAPH_ARITHMETIC_BINDING')
+    sizes, scales, bits, q, degree, q_bytes = _prepare(graph,len(terminal_flags),work,graph_arithmetic_bytes)
+    edges = sum(layer.size for layer in graph)
+    wire = _Wire(diagnostic,max_receipt_bits)
+    from .mass_spool import mass_spool_bounds
+    bounds = mass_spool_bounds(sizes,edges,bits)
+    if pool is None:
+        from .mass_spool import use_mass_spool
+        storage = use_mass_spool(write_bytes=2+bounds['maximum_payload_bytes'],
+            read_bytes=bounds['maximum_read_bytes'], max_operations=1)
+    else:
+        storage = nullcontext(pool)
+    with storage as workspace:
+        ram = _ram(workspace,sizes,scales,bits,degree,q_bytes,graph_arithmetic_bytes)
+        work.emit('storage_preflight',storage_preflight=dict(
+            **bounds, arithmetic_ram_reserved_bytes=ram, max_scaled_bits=max(bits),
+            max_common_denominator_bits=max(s.bit_length() for s in scales),
+            max_receipt_bits=max_receipt_bits, edges=edges, state_rows=sum(sizes),
+            layers=len(graph)))
+        with workspace.open(sizes,edges,bits) as tx:
+            vectors, stats = _build(graph,terminal_flags,tx,sizes,scales,bits,q,work,wire)
+            if stats['scanned_edges'] != edges:
+                raise ValueError('SCALED_EDGE_COUNT')
+            result = _draw(graph,vectors,scales,bits,q,law_schedule,address,work,wire)
+    result.update(storage_revision=REVISION, mass_operations=work.total, work=dict(work.counts),
+        arithmetic_ram_reserved_bytes=ram, max_scaled_bits=max(bits),
+        max_common_denominator_bits=max(d.bit_length() for d in scales),
+        root_numerator_bits=result['root'].numerator.bit_length(),
+        root_denominator_bits=result['root'].denominator.bit_length(),
+        max_receipt_bits=max_receipt_bits, wide_raw_states_checked=wire.suspect_states,
+        peak_reduced_bits_observed=wire.peak,
+        reduced_bit_comparisons=wire.comparisons, canonical_wire_first_violation=wire.first,
+        wire_scope='canonical state masses and chosen CDF/trace; scaled integer representation checked separately',
+        **stats)
+    return result

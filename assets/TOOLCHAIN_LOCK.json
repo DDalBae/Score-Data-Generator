@@ -1,0 +1,92 @@
+{
+  "accepted_lock_source_sha256": "92fbd08699264ae69d4f6d0548e1757a43a44d948a87272dd496ba46067f7591",
+  "ambient_host_dependencies": [
+    {
+      "classification": "LOCAL_ONLY_NO_REDISTRIBUTION",
+      "copied_to_asset_store": false,
+      "logical_role": "canonical Times regular",
+      "path": "C:\\Windows\\Fonts\\times.ttf",
+      "sha256": "931c5de5c70401d9324d5014c123802b4fb753000360ceb2f56c589403cd58c5",
+      "size_bytes": 1190736
+    },
+    {
+      "classification": "LOCAL_ONLY_NO_REDISTRIBUTION",
+      "copied_to_asset_store": false,
+      "logical_role": "canonical Times italic",
+      "path": "C:\\Windows\\Fonts\\timesi.ttf",
+      "sha256": "e7f7a88b65188328aea58670f955022e23c712f55679524729da1e4e03c49d88",
+      "size_bytes": 962864
+    }
+  ],
+  "pillow": {
+    "version": "11.3.0"
+  },
+  "portability_note": "Exact PNG/captured text-outline parity is host-bound until a redistributable text-font contract replaces ambient Times resolution.",
+  "python": {
+    "executable_identity": "cp313-win_amd64",
+    "implementation": "CPython",
+    "version": "3.13.9"
+  },
+  "resvg_py": {
+    "embedded_resvg_version": "0.46.0",
+    "runtime_files": [
+      {
+        "relative_path": "__init__.py",
+        "sha256": "ccb2c67bd2004dffd81719c3a9b6f61fb434adbed9d58706821feefdb7c27ca7",
+        "size_bytes": 115
+      },
+      {
+        "relative_path": "resvg_py.cp313-win_amd64.pyd",
+        "sha256": "10401301eeb77992ade1401c558d1afafdb7ab358084feafa7213fc6bab9c988",
+        "size_bytes": 1960448
+      }
+    ],
+    "version": "0.3.2"
+  },
+  "schema_version": "omr_factory_toolchain_lock_v1",
+  "selected_font": {
+    "builtin_resource_manifest_sha256": "35c4183c0662acb50f8512dcc5292bb2e7e127308c8b6b426aaddb63c293b798",
+    "family": "Gootville",
+    "font_id": "gootville",
+    "license": "OFL-1.1",
+    "source_otf_sha256": "43fac30a9607ad3d6bc7501c351c763fa9c0a9ed3f5a5fc5c3a09213c56263b0"
+  },
+  "selected_raster_backend": {
+    "dpi": 180,
+    "id": "resvg_py",
+    "opaque_white": true,
+    "version": "0.3.2"
+  },
+  "verovio": {
+    "resource_tree": {
+      "algorithm": "phase0-toolchain-tree-v1",
+      "asset_store_reconstructable": true,
+      "compatibility_manifest_sha256": "a68972b650f7fe3f393236fc627e4c28ab59a4cd598f112a1376f12cc924994f",
+      "file_count": 2656,
+      "sha256": "02ad294d745fec2b546c0315aceaddcdebf3ff2637619067963d81b611cb38b6"
+    },
+    "runtime_files": [
+      {
+        "relative_path": "__init__.py",
+        "sha256": "2aecd67c262086a6ae4106ba6c473d72ad4adcab3b89cb267052d909145f3223",
+        "size_bytes": 203
+      },
+      {
+        "relative_path": "_verovio.cp313-win_amd64.pyd",
+        "sha256": "8333ded69fd92539eb179c9a2c7afcdf485a685593374c2f9c4b372961aac4c3",
+        "size_bytes": 8869888
+      },
+      {
+        "relative_path": "setup.py",
+        "sha256": "b66ae242fcff2b6bcef9734921e584a2243ec684c7fca816f0e724a2c74552ce",
+        "size_bytes": 3158
+      },
+      {
+        "relative_path": "verovio.py",
+        "sha256": "1e4c045e0c021cf9fd938059ee5d8893d402cda2dbe5731ea908670d9aad94da",
+        "size_bytes": 19253
+      }
+    ],
+    "version": "6.2.1"
+  }
+}

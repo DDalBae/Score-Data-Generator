@@ -287,25 +287,18 @@ def resolve(source,selection):
     row=dict(policy=s,voicings=voicings,no_chord_harmony_ids=nc,diagrams=diagrams,finite_path_cost=cost,
         performance='EXPLICIT_EVENT_RHYTHM_REALIZATION' if rhythm_selected(s) else 'CHORD_VOICINGS_NOT_UNIQUE_RHYTHMIC_PERFORMANCE')
     if joint is not None:row['joint_allocation']=joint
-    from .guitar_surface import selected as surface_selected, rows_for_chart
-    if surface_selected(s):
-        row['surface_realizations']=rows_for_chart(source,s,
-            {h['harmony_id']:v for h,v in zip(harmonies,path,strict=True)})
-        row['performance']='PREPARED_SURFACE_EVENT_RHYTHM_REALIZATION'
+    from .guitar_surface import selected as surface_selected, rows_for_chart, allocate
     from .guitar_realization import selected as event_selected, rows_for_chart as event_rows
+    structural={h['harmony_id']:v for h,v in zip(harmonies,path,strict=True)}
+    surface=None
+    if surface_selected(s):
+        surface,_=allocate(source,s,structural)
+        row['surface_realizations']=rows_for_chart(source,surface)
+        row['performance']='PREPARED_SURFACE_EVENT_RHYTHM_REALIZATION'
     if event_selected(s):
-        structural={h['harmony_id']:v for h,v in zip(harmonies,path,strict=True)}
-        surface=None
-        if surface_selected(s):
-            from .guitar_surface import allocate
-            surface,_=allocate(source,s,structural)
-        row['event_realizations']=event_rows(source,s,structural,surface=surface)
-        row['performance']='PHRASE_EVENT_STRING_SUBSET_REALIZATION'
-        from .guitar_realization import selected_goal
-        if selected_goal(s):
-            from .guitar_goals import goal_plan
-            _,row['phrase_goals'],row['goal_allocation']=goal_plan(source,s,structural,surface=surface)
-            row['performance']='PHRASE_GOAL_EVENT_REALIZATION_FIXED_STRUCTURAL_PATH'
+        row['event_realizations'],row['phrase_goals'],row['goal_allocation']=event_rows(
+            source,s,structural,surface=surface,include_goals=True)
+        row['performance']='PHRASE_GOAL_EVENT_REALIZATION_FIXED_STRUCTURAL_PATH'
     return json.loads(json.dumps(row))
 
 
@@ -357,9 +350,17 @@ def realization_assignments(source,chart):
         if q(e['onset'])+q(e['duration'])>q(h['anchor']['onset'])+q(h['duration']):
             raise ValueError('GUITAR_CHART_REALIZATION_CROSSES_HARMONY')
         choices=sorted((pitch,i+1,v['string_frets'][i]) for i,pitch in enumerate(v['sounding_midi']) if pitch is not None)
-        notes=sorted(e['notes'],key=lambda n:(n['sounding_midi'],n['note_id']))
-        if [n['sounding_midi'] for n in notes]!=[p for p,_,_ in choices]:
-            raise ValueError('GUITAR_CHART_REALIZATION_PITCHES')
+        # A natural harmonic sounds above the stopped/open string. Its
+        # structural position remains the fundamental, including in chords.
+        from .harmonics import mapping_offset
+        def fundamental(note):
+            return note['sounding_midi'] - mapping_offset(source, note['note_id'])
+        notes=sorted(e['notes'],key=lambda n:(fundamental(n),n['note_id']))
+        if [fundamental(n) for n in notes]!=[p for p,_,_ in choices]:
+            error = ValueError('GUITAR_CHART_REALIZATION_PITCHES')
+            error.add_note(f"bar={e['measure_index']} at={q(e['onset'])} "
+                           f"fundamentals={[fundamental(n) for n in notes]} expected={choices}")
+            raise error
         positions={n['note_id']:(number,fret) for n,(_,number,fret) in zip(notes,choices,strict=True)}
         for n in e['notes']:
             number,fret=positions[n['note_id']]

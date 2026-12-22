@@ -36,13 +36,15 @@ def current_mass_spool():
     return _POOL.get()
 
 
-def mass_spool_bounds(sizes, edges, bits_by_layer):
+def mass_spool_bounds(sizes, edges, bits_by_layer, *, replay_reads=0):
     """Return finite reservations before creating a workspace or opening files."""
     ram = _Pool.ram_bytes(sizes, bits_by_layer)
     _require(type(edges) is int and edges > 0, 'PATH_SAMPLING_SPOOL_OPERATION_SCOPE')
     record_bytes = tuple(_LENGTH.size + (bits+7)//8 + _TAG_BYTES for bits in bits_by_layer)
     writes = sum(n * size for n,size in zip(sizes,record_bytes,strict=True))
-    lookups = 3 * edges + 2 * sum(sizes) + 3 * len(sizes) + 2
+    _require(type(replay_reads) is int and 0 <= replay_reads <= 8388608,
+             'PATH_SAMPLING_SPOOL_REPLAY_RESERVATION')
+    lookups = 3 * edges + 2 * sum(sizes) + 3 * len(sizes) + 2 + replay_reads
     reads = lookups * max(record_bytes) + writes
     return dict(ram_bytes=ram, maximum_payload_bytes=writes, maximum_row_reads=lookups, maximum_read_bytes=reads,
         graph_lock_bytes=1)
@@ -85,8 +87,8 @@ class _Pool:
             + 8 * integer + sum(1024 + getsizeof(array('Q')) + n * array('Q').itemsize for n in sizes))
 
     @contextmanager
-    def open(self, sizes, edges, bits_by_layer):
-        limits = mass_spool_bounds(sizes, edges, bits_by_layer)
+    def open(self, sizes, edges, bits_by_layer, *, replay_reads=0):
+        limits = mass_spool_bounds(sizes, edges, bits_by_layer, replay_reads=replay_reads)
         if limits['ram_bytes'] > _MAX_SPOOL_RAM:
             raise ValueError('PATH_SAMPLING_MASS_STORAGE_LIMIT')
         _require(_POOL.get() is self and self.owner == (os.getpid(),get_ident())

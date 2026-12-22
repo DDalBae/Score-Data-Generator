@@ -8,7 +8,8 @@ Score Data Generator is a rule-based Python toolkit for creating synthetic sheet
 
 A note tied across a barline illustrates why the distinction matters. A score reader needs both written notes, a MIDI player needs one attack, and an image dataset needs the position of each printed notehead. This project keeps those representations linked by ID.
 
-**Developer preview · 0.1.0a1 · CPython 3.13**  
+**Developer preview · 0.1.0a2 · CPython 3.13**
+
 Music engraving by [Verovio 6.2.1](https://book.verovio.org/introduction/licensing.html) (GNU LGPLv3), installed separately. [Third-party notices](THIRD_PARTY_NOTICES.md) · [Project rights](LICENSE.md)
 
 ## What you can do
@@ -99,6 +100,8 @@ python -B tools/source_python.py support --explain --request examples/solo.json
 | `difficulty` | A generation profile from D1 to D5 where supported. It shapes musical decisions before note generation. |
 | `composition_strategy` | Where planning starts. Available strategies include functional harmony, melodic lines, changing pitch collections and a sequence of sections. |
 | `selection_mode` | How eligible choices are sampled at decisions that use this setting. |
+| `phrase_form` | Set the form when supported. `"evolving"` lets eligible phrases refer to earlier material and vary their lengths. |
+| `development_scope` | On eligible routes, use `"independent"` for distinct voice activity or `"shared"` for coordinated development. |
 | `primary_pages`, `all_parts` | Main document length and whether to request individual parts. Separate layout options can specify breaks for each view. |
 
 **Randomness and constraints.** `context_weighted` applies musical preferences to eligible choices. `free` omits those preference costs for the applicable draw. `mixed` chooses between the two by episode. All three retain hard constraints such as range, duration and ties. A free draw does not imply a uniform distribution over complete scores.
@@ -106,6 +109,17 @@ python -B tools/source_python.py support --explain --request examples/solo.json
 **Reproducibility.** Save the request, layout options, code revision and resource profile. The resolved integer is in `resolved.json` under `request.root_seed`. Put that value into the original request before replaying an automatic seed. Separate invocations with `"auto"` can choose different seeds. Some JSON editors round integers above 2⁵³ − 1.
 
 ## Working with different instruments
+
+### Trace a phrase across voices
+
+Try the [16-bar piano request](examples/piano-evolving.json) to inspect an evolving form with a common-chord pivot. The [wind quintet request](examples/quintet-independent.json) uses independent voice development. Both examples expose their planning decisions before you commit to a full composition.
+
+```sh
+python -B tools/source_python.py support --explain --request examples/piano-evolving.json
+python -B tools/source_python.py support --explain --request examples/quintet-independent.json
+```
+
+To compare the parts after composition, group the events in `source.json` by `voice_id` and `measure_index`. Look for a rest at the start of one voice while a second voice sustains a note. Follow the tie relations before counting new attacks.
 
 ### Compare two piano settings
 
@@ -119,11 +133,11 @@ The [D3](examples/piano.json) and [D4](examples/piano-d4.json) inputs share a se
 
 ```sh
 python -B tools/source_python.py compose --request examples/trio.json --options examples/options/two-pages.json --midi ensemble --output ../trio-demo
-python -B tools/source_python.py compose --request examples/guitar.json --options examples/options/guitar.json --midi reference --output ../guitar-demo
+python -B tools/source_python.py compose --request examples/guitar.json --options examples/options/guitar.json --midi ensemble --output ../guitar-demo
 ```
 
 - **Trio** — The flute, B-flat clarinet and cello share a timeline. Compare `written_pitch` with `sounding_midi` on a clarinet note. This request asks for a full score. [`trio-parts.json`](examples/trio-parts.json) also requests the parts.
-- **Guitar** — Open `score.mei` and `views/tab_001/score.mei` from the guitar output. The [layout options](examples/options/guitar.json) let the two views break systems independently. Both describe one performance.
+- **Guitar** — Open `score.mei` and `views/tab_001/score.mei` from the guitar output. The [layout options](examples/options/guitar.json) let the two views break systems independently. Both describe one performance. Use `--midi ensemble` for this two-voice guitar example. This mode can play the timed notes of a single instrument and preserves the source timing across voices. It leaves ornaments unrealized.
 
 The [example index](examples/README.md) also covers string quartet, wind quintet, marimba, band, chamber ensemble, wordless voice with piano, SATB and lead sheet. The advanced requests use separate commands for explicit generation plans and harmony-only charts.
 
@@ -168,7 +182,7 @@ The [architecture guide](docs/ARCHITECTURE.md) maps each stage to the Python mod
 - **Portability.** Local verification used Windows x64 and CPython 3.13.9. The qualified dataset path checks exact binary and font digests. Other physical machines, Linux and macOS have not been independently verified for this release.
 - **Scope.** Current input and package contracts are supported. Earlier formats may be rejected. This project generates scores and ground truth. It does not read scanned scores, train models or measure recognition accuracy.
 
-For a sense of scale, one local Windows run of the eight-bar piano example took about **56 seconds to compose with MIDI** and **95 seconds for the subsequent two-page preview**. These were separate commands on one machine. Timings depend on the input, hardware and cache state.
+One Windows run of the eight-bar piano example took about **28 seconds to compose with MIDI** and **67 seconds to render the two-page preview**. These are separate measurements on one machine. Input, hardware and cache state affect the timings. See [local verification and limits](docs/PIPELINE_PROGRESS.md).
 
 ## Troubleshooting
 

@@ -19,6 +19,29 @@ PRODUCTIONS = ('applied_V', 'applied_V7', 'applied_vii_dim',
 NONCHORDS = ('appoggiatura', 'escape', 'pedal', 'retardation')
 MODULATIONS = ('none', 'common_chord_pivot', 'chromatic_pivot', 'direct',
     'enharmonic_diminished_seventh', 'enharmonic_dominant_augmented_sixth')
+MOVABLE_PRODUCTIONS = frozenset(('applied_V', 'applied_V7', 'borrowed_iv', 'borrowed_bVI'))
+PIVOT_FIFTHS = {'common_chord_pivot': 1, 'chromatic_pivot': -3}
+MOVABLE_PIVOTS = tuple(PIVOT_FIFTHS)
+
+
+def eligible_pivots(*, family, fifths, mode, productions, parts=None):
+    """Static domain before harmonic rhythm and the actual pivot are drawn.
+
+    The change belongs to concert time. Both keys must be spellable by each
+    actual player, including a substituted transposing wind in a trio.
+    """
+    from .capability_routing import policy_for, resolve
+    if (family not in ('grouped_piano', 'wind_string_trio', 'string_quartet')
+            or mode != 'major' or not set(productions) <= MOVABLE_PRODUCTIONS):
+        return ()
+    request = dict(policy_id=policy_for(family), logical_family=family)
+    if parts is not None:
+        request['parts'] = parts
+    players = resolve(request).parts
+    offsets = {0, *(7*p.chromatic_transposition - 12*p.diatonic_transposition for p in players)}
+    return tuple(kind for kind, delta in PIVOT_FIFTHS.items()
+                 if all(-7 <= key-offset <= 7 for key in (fifths, fifths+delta)
+                        for offset in offsets))
 
 
 def selected(value):
@@ -76,6 +99,67 @@ def surface_windows(selection, sections, voices):
     return result
 
 
+def _applied_root(production, target_degree):
+    distance = 4 if production in ('applied_V', 'applied_V7') else 6
+    return (target_degree + distance - 1) % 7 + 1
+
+
+def _production_edges(theory, production, reserved, used, adaptive, ordered_upper=False):
+    rows = theory['intervals']
+    legal = []
+    for i, (row, target) in enumerate(zip(rows, rows[1:])):
+        if row['harmony_ref'] in reserved or i in used or i+1 in used:
+            continue
+        if adaptive and i and (rows[i-1]['seventh'] or rows[i-1]['degree']==7):
+            # A chromatic turn must not redirect an earlier tendency tone.
+            continue
+        if production.startswith('applied_'):
+            if target['degree'] not in (2, 3, 4, 5, 6): continue
+            if (ordered_upper and i and production in ('applied_V', 'applied_V7')
+                    and rows[i-1]['degree'] == 5 and rows[i-1]['function'] == 'dominant'):
+                # A broken-chord V has a mandatory third. Its lane must reach
+                # the tonic letter at departure, not in the following chord.
+                # In an applied seventh the upper fifth is not played.
+                root = _applied_root(production, target['degree'])
+                if not any((root + d - 2) % 7 == 0 for d in _upper_triad(production == 'applied_V7')):
+                    continue
+            if production.startswith('applied_vii') and target['harmony_ref'] in {
+                    c['to_harmony'] for c in theory['cadences']}:continue
+        elif production in ('neapolitan6', 'italian_aug6', 'french_aug6', 'german_aug6'):
+            if target['degree'] != 5: continue
+            if production.endswith('aug6') and target['seventh']:continue
+        elif production.startswith('augmented_dominant') or production == 'dominant_flat9':
+            if target['degree'] != 1: continue
+        elif production in ('borrowed_iv', 'borrowed_bVI'):
+            if target['degree'] not in (1, 2, 5): continue
+        legal.append(i)
+    return legal
+
+
+def _fits_turns(domains, occupied):
+    """Can the remaining two-interval turns fit without sharing a target?
+
+    At most four movable productions. For each subset the earliest finish
+    dominates later finishes for feasibility only, never for musical choice.
+    """
+    from bisect import bisect_left
+    finish = {0: 0}
+    for mask in range(1 << len(domains)):
+        if mask not in finish:
+            continue
+        for j, edges in enumerate(domains):
+            if mask & (1 << j):
+                continue
+            index = bisect_left(edges, finish[mask])
+            while index < len(edges) and (edges[index] in occupied or edges[index]+1 in occupied):
+                index += 1
+            if index < len(edges):
+                child = mask | (1 << j)
+                end = edges[index]+2
+                finish[child] = min(finish.get(child, end), end)
+    return (1 << len(domains))-1 in finish
+
+
 def plan(selection, base, *, surface=()):
     """Expand eligible grammar edges, never alter an already emitted pitch.
 
@@ -88,11 +172,13 @@ def plan(selection, base, *, surface=()):
     result.update(policy_id=POLICY, style=selection['sampling']['music_style'])
     requested = options(selection)
     rows = result['intervals']
+    from .music_development import evolving
+    adaptive = evolving(selection)
     if requested['modal_collection']!='none':
         for row in rows:row['collection']=requested['modal_collection']
         for cadence in result['cadences']:cadence['kind']='modal_'+cadence['kind']
     if requested['modulation']!='none':
-        _modulation_intent(selection,result)
+        _modulation_intent(selection, result, adaptive=adaptive)
     reserved = {c[k] for c in result['cadences'] for k in ('from_harmony', 'to_harmony')}
     used = {i for i,r in enumerate(rows) if r.get('production','').startswith('modulation_')}
     for item in surface:
@@ -116,29 +202,29 @@ def plan(selection, base, *, surface=()):
             used.update((rows.index(a),rows.index(b)))
             result['suspensions'].append(dict(voice_id=item['voice_id'],from_measure=start,
                 from_harmony=a['harmony_ref'],to_harmony=b['harmony_ref'],kind='retardation'))
-    for production in requested['productions']:
-        legal = []
-        for i, (row, target) in enumerate(zip(rows, rows[1:])):
-            if row['harmony_ref'] in reserved or i in used or i+1 in used:
-                continue
-            if production.startswith('applied_'):
-                if target['degree'] not in (2, 3, 4, 5, 6): continue
-                if production.startswith('applied_vii') and target['harmony_ref'] in {
-                        c['to_harmony'] for c in result['cadences']}:continue
-            elif production in ('neapolitan6', 'italian_aug6', 'french_aug6', 'german_aug6'):
-                if target['degree'] != 5: continue
-                if production.endswith('aug6') and target['seventh']:continue
-            elif production.startswith('augmented_dominant') or production == 'dominant_flat9':
-                if target['degree'] != 1: continue
-            elif production in ('borrowed_iv', 'borrowed_bVI'):
-                if target['degree'] not in (1, 2, 5): continue
-            legal.append(i)
+    ordered_upper = selection['sampling'].get('logical_family') == 'grouped_piano'
+    for pos, production in enumerate(requested['productions']):
+        legal = _production_edges(result, production, reserved, used, adaptive, ordered_upper)
+        if adaptive and pos+1 < len(requested['productions']):
+            remaining = [_production_edges(result, p, reserved, used, True, ordered_upper)
+                         for p in requested['productions'][pos+1:]]
+            legal = [i for i in legal if _fits_turns(remaining, {i, i+1})]
         if not legal:
             raise ValueError('NO_FEASIBLE_DOMAIN:advanced_production_edge:'+production)
-        i = choose(address(selection, 'harmony', 'advanced_production', production), legal)
+        key = address(selection, 'harmony', 'advanced_production', production)
+        if adaptive:
+            from .selection_law import laws_for, mode_for, draw
+            law, = laws_for(mode_for(selection),selection['root_seed'],'chromatic_target',(production,))
+            # One vote per legal placement, regardless of voicing count.
+            # Prefer enough time to sound the defining tones and to resolve.
+            i = draw(law, key, legal, costs=[
+                3*sum(Fraction(*x['duration']) < Fraction(1,2) for x in rows[k:k+2])
+                + 2*int(rows[k+1]['seventh']) for k in legal])
+        else:
+            i = choose(key, legal)
         row, target = rows[i], rows[i+1]
         if production.startswith('applied_'):
-            degree = (target['degree'] + (4 if production in ('applied_V', 'applied_V7') else 6)-1)%7+1
+            degree = _applied_root(production, target['degree'])
             function = 'applied_dominant'
         elif production in ('neapolitan6',): degree, function = 2, 'chromatic_predominant'
         elif production.endswith('aug6'): degree, function = 6, 'augmented_sixth_predominant'
@@ -165,7 +251,7 @@ def held_measure(theory,voice,measure):
         for d in (theory or {}).get('pedals',()))
 
 
-def _modulation_intent(selection, theory):
+def _modulation_intent(selection, theory, *, adaptive=False):
     """One finite source-bound transition inside the whole-piece plan.
 
     The departure is a transition, not a falsely labelled authentic cadence.
@@ -179,8 +265,40 @@ def _modulation_intent(selection, theory):
         and count//3<=r['measure_index']<=2*count//3
         and rows[i-1]['measure_index']<r['measure_index']
         and (i<2 or _entry_degree_compatible(rows[i-2],departure_degree,kind.startswith('enharmonic')))]
-    if not legal:raise ValueError('NO_FEASIBLE_DOMAIN:advanced_modulation_window')
-    at=choose(address(selection,'harmony','modulation_boundary',kind),legal)
+    key = address(selection,'harmony','modulation_boundary',kind)
+    if adaptive:
+        from .selection_law import laws_for, mode_for, draw
+        # One pivot, one new-key dominant, one tonic. Reserve the final
+        # cadence and test every other requested turn before choosing a key
+        # change. Replaced interior cadences no longer claim their edges.
+        pairs = [{c['from_harmony'], c['to_harmony']} for c in theory['cadences']]
+        terminal = {r['harmony_ref'] for r in rows[-2:]}
+        candidates, costs = [], []
+        for i in legal:
+            window = rows[i-1:i+2]
+            refs = {r['harmony_ref'] for r in window}
+            if refs & terminal:
+                continue
+            preserved = [pair for pair in pairs if not refs & pair]
+            reserved = set().union(*preserved)
+            # The first possible following turn leaves the new tonic, even
+            # when the interval being replaced had an unresolved tendency.
+            ordered_upper = selection['sampling'].get('logical_family') == 'grouped_piano'
+            projected = list(rows)
+            if ordered_upper:
+                projected[i+1] = dict(rows[i+1], degree=1, seventh=False, function='tonic')
+            domains = [_production_edges(dict(theory, intervals=projected), p, reserved, set(), True, ordered_upper)
+                       for p in options(selection)['productions']]
+            if _fits_turns(domains, {i-1, i, i+1}):
+                candidates.append(i)
+                costs.append(4*(len(pairs)-len(preserved)) +
+                             sum(Fraction(*h['duration']) < Fraction(1, 2) for h in window))
+        if not candidates:raise ValueError('NO_FEASIBLE_DOMAIN:advanced_modulation_window')
+        law, = laws_for(mode_for(selection), selection['root_seed'], 'modulation_boundary', (kind,))
+        at = draw(law, key, candidates, costs=costs)
+    else:
+        if not legal:raise ValueError('NO_FEASIBLE_DOMAIN:advanced_modulation_window')
+        at=choose(key,legal)
     before,after,dominant,tonic=rows[at-1:at+3]
     resolution=None
     if kind=='enharmonic_diminished_seventh':
@@ -257,8 +375,7 @@ def key_context(theory, music):
             new_fifths,new_mode,new_minor=fifths+3,'minor','harmonic'
         else:
             if mode!='major':raise ValueError('ADVANCED_MODULATION_REQUIRES_MAJOR_CONTEXT')
-            if kind=='common_chord_pivot':new_fifths,new_mode,new_minor=fifths+1,'major','natural'
-            elif kind=='chromatic_pivot':new_fifths,new_mode,new_minor=fifths-3,'major','natural'
+            if kind in PIVOT_FIFTHS:new_fifths,new_mode,new_minor=fifths+PIVOT_FIFTHS[kind],'major','natural'
             elif kind=='direct':new_fifths,new_mode,new_minor=fifths-3,'minor','harmonic'
             else:new_fifths,new_mode,new_minor=fifths+5,'major','natural'
         if not -7<=new_fifths<=7:raise ValueError('ADVANCED_DESTINATION_KEY_BOUND')
@@ -376,6 +493,10 @@ def recipe(row, *, fifths, mode, minor):
     return dict(kind='chord',quality=quality,degrees=degrees),alteration-nominal[2],structural_bass_degree(row)
 
 
+def _upper_triad(seventh):
+    return (1, 3, 7 if seventh else 5)
+
+
 def upper_degrees(row, recipe_):
     """Three upper leaves plus actual bass must expose each defining tone."""
     from .structured_harmony import recipe_tones
@@ -392,7 +513,7 @@ def upper_degrees(row, recipe_):
     if kind == 'suspended4': return (1,4,5)
     if kind == 'added9': return (3,5,9)
     if kind in ('applied_vii_dim7','applied_vii_halfdim7'):return (3,5,7)
-    return (1,3,7 if 7 in tones else 5)
+    return _upper_triad(7 in tones)
 
 
 def tendency(previous, current, before, after):

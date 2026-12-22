@@ -133,6 +133,12 @@ def validate_source(source):
                     if held_measure(source.get('score_variation',{}).get('theory'),identity,metric.measure_index):
                         require(not windows and cursor==0,'TONAL_PEDAL_METRIC_OWNERSHIP')
                         end=metric.duration
+                    from score_data_generator.notation.phrase_flow import sustained
+                    if sustained(source.get('score_variation'), identity, metric.measure_index):
+                        require(not windows and not cursor and not metric.metric_phase and voice['role']=='support'
+                                and len(rows)==1 and len(rows[0]['notes'])==1,
+                                'PHRASE_SUPPORT_HOLD_OWNERSHIP')
+                        end=metric.duration
                     require(cursor + span == end, 'SECTION_FORM_GROUP_BOUNDARY')
                     tied = any(t['voice_id'] == identity and metric.measure_index in {t['from_measure'],t['from_measure']+1}
                         for t in policy['state_context']['ties'])

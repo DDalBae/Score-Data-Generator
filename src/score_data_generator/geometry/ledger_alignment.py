@@ -91,10 +91,12 @@ def _rest_support(obj, objects, surface, score, tolerance):
     # Whole rests hang below the stroke; half rests sit above it. Glyph boxes
     # are explicitly conservative, so preserve the geometric error tolerance.
     edge = box[1] if event.notated_duration.base == 1 else box[3]
-    coordinate = staff_coordinate(surface, (x, edge), stationary_endpoints_only=True)
+    # The ledger belongs to the staff. Its supporting rest has a padded
+    # glyph envelope, so compare its edge to the measured stroke below.
+    stroke_y = sum(point[1] for point in points) / len(points)
+    coordinate = staff_coordinate(surface, (x, stroke_y), stationary_endpoints_only=True)
     if coordinate.get("status") != "VALID":
         raise ValueError("REST_LEDGER_GLYPH_OUTSIDE_STAFF_DOMAIN:" + event_id)
-    stroke_y = sum(point[1] for point in points) / len(points)
     if abs(edge - stroke_y) / coordinate["local_spacing_px"] > tolerance:
         raise ValueError("REST_LEDGER_VERTICAL_SUPPORT_MISMATCH:" + event_id)
     return {"rest_event_id": event_id, "rest_visual_id": glyph["visual_id"], "notation_base": event.notated_duration.base,

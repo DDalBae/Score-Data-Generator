@@ -45,17 +45,46 @@ def selected(value):
         and s.get('sampling',s).get('advanced_harmony',{}).get('development') is True)
 
 
-def movable_phrases(selection):
+def compatible_flexible_harmony(sampling):
+    """Spelling changes with a local target need no fixed measure window.
+
+    Pivot and local chromatic edges share the placement owner. Pedals,
+    retardations and strict templates still require their fixed windows.
+    """
+    advanced = sampling.get('advanced_harmony')
+    if advanced is None:
+        return True
+    from .advanced_tonality import VOCABULARY, MOVABLE_PIVOTS, MOVABLE_PRODUCTIONS
+    return (sampling['logical_family'] in ('grouped_piano','string_quartet','wind_string_trio')
+            and sampling['variety']['phrase_form'] == 'evolving'
+            and sampling['music_style'] == 'chromatic-instrumental-v1'
+            and advanced.get('policy_id') == VOCABULARY
+            and advanced['development'] and advanced['modulation'] in ('none', *MOVABLE_PIVOTS)
+            and not advanced['nonchords'] and advanced['modal_collection'] == 'none'
+            and set(advanced['productions']) <= MOVABLE_PRODUCTIONS)
+
+
+def flexible_boundaries(selection):
     """Only move boundaries for automatic tonal plans without fixed windows."""
     if not sentence_selected(selection):
         return False
     sampling = selection.get('policy', selection)['sampling']
     variety = sampling['variety']
-    return (sampling['logical_family'] == 'grouped_piano'
+    return (sampling['logical_family'] in ('grouped_piano','fretted_guitar','wind_string_trio','string_quartet')
             and sampling.get('harmony_mode') == 'auto'
-            and not sampling.get('advanced_harmony')
+            and compatible_flexible_harmony(sampling)
             and not variety.get('repetition_windows')
             and variety.get('phrase_interaction') != 'ostinato')
+
+
+def movable_phrases(selection):
+    return (flexible_boundaries(selection)
+            and selection.get('policy', selection)['sampling']['logical_family'] == 'grouped_piano')
+
+
+def evolving(selection):
+    return (flexible_boundaries(selection)
+            and selection.get('policy', selection)['sampling']['variety']['phrase_form'] == 'evolving')
 
 
 def _phrase_lengths(selection, purposes, count):
@@ -63,18 +92,47 @@ def _phrase_lengths(selection, purposes, count):
     from .rule_sampling import address
     from .selection_law import draw, laws_for, mode_for
     law, = laws_for(mode_for(selection), selection['root_seed'], 'form', ('span',))
-    if 'contrast' in purposes and 'return' not in purposes and count >= 8:
+    sampling = selection['sampling']
+    named = sampling['variety']['phrase_form'] != 'evolving'
+    if named and 'contrast' in purposes and 'return' not in purposes and count >= 8:
         purposes.insert(-1, 'return')
     # Optional elaboration always precedes a structural goal. A fragment
     # needs a complete bar to speak and another for its cadence.
-    if len(purposes) < 16 and 2 * len(purposes) + 1 <= count:
+    short_close = movable_phrases(selection) and purposes[-1] == 'closure'
+    if named and len(purposes) < 16 and 2 * (len(purposes)+1) - int(short_close) <= count:
         at = next((i for i, p in enumerate(purposes) if p in ('return','climax')), len(purposes)-1)
         kind = draw(law, address(selection, 'structure', 'elaboration'),
                     (None, 'development', 'transition'), costs=(0, 1, 1))
         if kind:
             purposes.insert(at, kind)
     lengths = [2] * len(purposes)
-    lengths[-1] = 1
+    if short_close:
+        lengths[-1] = 1
+    # A two-measure minimum leaves a separate cadential approach on
+    # instrumental paths. The single-bar piano close has two metric groups.
+    if not sum(lengths) <= count <= len(purposes)*32:
+        raise ValueError('DEVELOPMENT_SECTION_CAPACITY')
+    if not named and law == 'free':
+        # Conditional on the chosen route, sample complete length vectors
+        # uniformly, respecting the one-bar piano close and 32-bar maximum.
+        # Each suffix count is exact and local to this partition.
+        from functools import lru_cache
+        from .rule_sampling import choose
+        minima = tuple(lengths)
+        @lru_cache(None)
+        def completions(i, left):
+            if i == len(minima):
+                return int(left == 0)
+            if left < sum(minima[i:]) or left > (len(minima)-i)*32:
+                return 0
+            return sum(completions(i+1, left-n) for n in range(minima[i], min(32,left)+1))
+        left = count
+        for i, minimum in enumerate(minima):
+            domain = tuple(range(minimum, min(32, left)+1))
+            lengths[i] = choose(address(selection,'structure','complete_partition',i), domain,
+                                weights=[completions(i+1,left-n) for n in domain])
+            left -= lengths[i]
+        return lengths
     for ordinal in range(count - sum(lengths)):
         domain = tuple(i for i, n in enumerate(lengths) if n < 32)
         at = draw(law, address(selection, 'structure', 'phrase_extension', ordinal), domain,
@@ -101,7 +159,7 @@ def sections(selection, count):
     if role_selected(selection):
         purposes = role_purposes(selection, count)
     lengths = (_phrase_lengths(selection, purposes, count)
-               if movable_phrases(selection) and count >= 8 else [2] * len(purposes))
+               if flexible_boundaries(selection) and count >= 8 else [2] * len(purposes))
     for ordinal in range(count-sum(lengths)):
         legal = [i for i, length in enumerate(lengths) if length < 32]
         at = choose(address(selection, 'structure', 'development_length', ordinal), legal,
@@ -117,47 +175,145 @@ def sections(selection, count):
     return rows, purposes
 
 
-def intent(selection, spans, voices):
+def _develop_idea(selection, spans, parents, exposition, purpose):
+    """Choose material ancestry and an ordered variation before realization.
+
+    An in-motion start and the following exposition share a latent theme.
+    A performed piano dialogue has one pending contour, so paired calls
+    retain that theme as donor. Other developments may quote older answers.
+    """
+    from .development_arc import earlier_source
+    from .functional_dialogue import requested
+    from .rule_sampling import address
+    from .selection_law import draw, laws_for, mode_for
+    i = len(parents)
+    token = spans[i]['section_id']
+    law, = laws_for(mode_for(selection), selection['root_seed'], 'material', (token,))
+    if purpose == 'exposition':
+        return None, 'm1', []
+    if purpose == 'introduction':
+        return None, 'm2', []
+    if purpose == 'contrast':
+        # A recurring countertheme develops from its last appearance,
+        # independently from the statement/answer chain.
+        parent = next((j for j in reversed(range(i))
+                       if spans[j]['function'] in ('contrast','introduction')), None)
+        if parent is None:
+            return None, 'm2', []
+    elif i == 0:
+        # The literal theme will appear later, without the opening variation.
+        parent = None
+    elif purpose == 'return' or (purpose == 'response' and movable_phrases(selection)
+                                and requested(selection) is not None):
+        parent = exposition
+    else:
+        parent = earlier_source(law, address(selection,'motive','origin',token),
+            tuple(s['measure_count'] for s in spans), parents,
+            can_start=False, home=exposition if exposition < i else 0, prefer_return=purpose=='closure')
+    material = 'm1' if parent is None else 'develop_'+spans[parent]['section_id']
+    if purpose == 'return':
+        return parent, material, []
+    if purpose == 'closure':
+        return parent, material, [dict(kind='fragment', value=2)]
+    # Non-final motifs always have at least three degrees. A sequence grows
+    # the same cell into a second leg in a different diatonic position.
+    shapes = ('inversion','retrograde','rotate','sequence','inverted_sequence')
+    costs = {'transition': (4,4,2,0,2), 'development': (1,4,3,0,0),
+             'climax': (3,4,5,1,0), 'response': (0,0,4,3,3), 'contrast': (0,3,1,1,2)}
+    shape = draw(law, address(selection,'motive','shape',token), shapes, costs=costs[purpose])
+    sequence = shape in ('sequence','inverted_sequence')
+    operations = []
+    if shape in ('inversion','inverted_sequence'):
+        operations.append(dict(kind='inversion',value=0))
+    elif shape == 'retrograde':
+        operations.append(dict(kind=shape))
+    elif shape == 'rotate':
+        operations.append(dict(kind=shape,value=1))
+    if sequence:
+        step = draw(law, address(selection,'motive','sequence_step',token),
+                    (-2,-1,1,2), costs=(4,2,0,1) if purpose=='climax' else (2,0,0,2))
+        operations.extend((dict(kind='fragment',value=3), dict(kind='sequence',value=step)))
+    return parent, material, operations
+
+
+def intent(selection, spans, voices, *, partition=None):
     from .rule_sampling import address, choose
-    actual,purposes=sections(selection,sum(s['measure_count'] for s in spans))
+    actual,purposes=partition or sections(selection,sum(s['measure_count'] for s in spans))
     if actual != spans: raise ValueError('DEVELOPMENT_SECTION_BINDING')
     moving=[v for v,role in voices if role not in ('bass','rhythm','broken_chord')]
     if not moving: raise ValueError('DEVELOPMENT_MELODIC_TOPOLOGY')
-    exposition=purposes.index('exposition'); first=spans[exposition]['section_id']
+    # A process-only form develops its opening material directly. Never
+    # attach a response to a future exposition in a delayed-reveal form.
+    exposition=purposes.index('exposition') if 'exposition' in purposes else 0
+    first=spans[exposition]['section_id']
     values=[]; previous=None
+    parents = []
+    variable = evolving(selection)
     for i,(sec,purpose) in enumerate(zip(spans,purposes,strict=True)):
         independent=purpose in ('introduction','exposition','contrast')
         reference=None if independent else first
-        if movable_phrases(selection) and purpose in ('transition','development','climax','closure'):
+        if not variable and flexible_boundaries(selection) and purpose in ('transition','development','climax','closure'):
             from .selection_law import draw, laws_for, mode_for
             law, = laws_for(mode_for(selection), selection['root_seed'], 'form', ('span',))
             sources = [s['section_id'] for s in spans[exposition:i]]
             reference = draw(law, address(selection, 'motive', 'earlier_phrase', sec['section_id']),
                              sources, costs=[int(j not in (0,len(sources)-1)) for j in range(len(sources))])
         operations=[]
-        if purpose=='response': operations=[dict(kind='retrograde')]
+        if variable:
+            parent, material, operations = _develop_idea(selection, spans, parents, exposition, purpose)
+            reference = spans[parent]['section_id'] if parent is not None else None
+            parents.append(parent)
+        elif purpose=='response': operations=[dict(kind='retrograde')]
         elif purpose=='development': operations=[dict(kind='inversion',value=0),dict(kind='fragment',value=3)]
         elif purpose=='climax': operations=[dict(kind='rotate',value=1),dict(kind='diatonic_shift',value=1)]
         elif purpose=='closure': operations=[dict(kind='fragment',value=2)]
         elif purpose=='transition': operations=[dict(kind='retrograde'),dict(kind='rotate',value=1)]
         from .musical_variety import selected as varied
-        if varied(selection) and purpose in ('development','climax','transition'):
+        if not variable and varied(selection) and purpose in ('development','climax','transition'):
             operations=choose(address(selection,'motive','development_operation',sec['section_id']),(
                 [dict(kind='inversion',value=0)], [dict(kind='retrograde')],
                 [dict(kind='rotate',value=1)], [dict(kind='diatonic_shift',value=1)],
                 [dict(kind='fragment',value=3)]))
-        lead=choose(address(selection,'activity','development_lead',sec['section_id']),
-            [v for v in moving if v!=previous] or moving)
+        if flexible_boundaries(selection):
+            from .selection_law import draw, laws_for, mode_for
+            variety = selection['sampling']['variety']
+            law, = laws_for(mode_for(selection), selection['root_seed'], 'leadership', (sec['section_id'],))
+            # Inner players may carry the next statement or retain it.
+            # A piano answer can have a chordal foreground even without
+            # an extra right-hand voice. The low anchor keeps its own duty.
+            candidates = list(moving)
+            if (movable_phrases(selection) and variety.get('accompaniment','auto') == 'auto'
+                    and purpose in ('response','contrast','development','transition','climax')):
+                candidates.extend(v for v,r in voices if r=='broken_chord')
+            if (variable and selection['sampling']['logical_family']=='fretted_guitar'
+                    and len(voices)==2 and purpose!='closure'):
+                candidates.extend(v for v,r in voices if r=='bass')
+            lead=draw(law,address(selection,'activity','foreground',purpose,sec['section_id']),
+                candidates, costs=[6*int(v==previous) + 3*int(purpose=='return' and v!=values[exposition]['lead_voice'])
+                                   for v in candidates])
+        else:
+            lead=choose(address(selection,'activity','development_lead',sec['section_id']),
+                [v for v in moving if v!=previous] or moving)
         previous=lead
         tension={'introduction':1,'exposition':2,'response':3,'development':4,
             'contrast':2,'climax':5,'transition':3,'return':2,'closure':1}[purpose]
         rhythm=('augment' if purpose in ('introduction','closure') else 'diminish'
             if purpose in ('development','climax') else 'identity')
-        if varied(selection) and purpose in ('development','climax','response','contrast'):
+        if variable and purpose not in ('closure','introduction'):
+            # A reprise can retain a motif while its rate changes. Each
+            # section owns one transform, shared by its performed lead.
+            rate_law, = laws_for(mode_for(selection), selection['root_seed'], 'motif_rate',
+                                 (sec['section_id'],))
+            transforms=('identity','augment','diminish')
+            preferred=('identity' if purpose in ('exposition','return') else rhythm)
+            rhythm=draw(rate_law, address(selection,'rhythm','development_transform',sec['section_id']),
+                        transforms, costs=[4*int(t!=preferred)
+                            + 2*int(bool(values) and t==values[-1]['rhythm_transform']) for t in transforms])
+        elif varied(selection) and purpose in ('development','climax','response','contrast'):
             rhythm=choose(address(selection,'rhythm','development_transform',sec['section_id']),
                 ('identity','augment','diminish'),weights=(3,1,2))
         dynamic = 'f' if tension>=4 else 'mf' if tension==3 else 'p'
-        if movable_phrases(selection):
+        if flexible_boundaries(selection):
             from .selection_law import draw, laws_for, mode_for
             laws = laws_for(mode_for(selection), selection['root_seed'], 'phrase_expression', (sec['section_id'],))
             levels = ('p','mf') if purpose == 'closure' else ('mf','f') if tension >= 4 else ('p','mf','f')
@@ -165,7 +321,7 @@ def intent(selection, spans, voices):
                 levels,costs=[3*int(level != dynamic) + 2*int(bool(values) and level == values[-1]['dynamic'])
                               for level in levels])
         values.append(dict(section_id=sec['section_id'],purpose=purpose,reference=reference,
-            material_ref='m'+str(1+i%2) if independent else 'develop_'+reference,
+            material_ref=material if variable else ('m'+str(1+i%2) if independent else 'develop_'+reference),
             operations=operations,rhythm_transform=rhythm,lead_voice=lead,
             harmonic_activity=tension,tension_proxy=tension*200,
             dynamic=dynamic))
@@ -236,6 +392,29 @@ def _phrase_materials(selection,spans,voices,rows,development,theory,preferences
     by_key={(r['voice_id'],r['measure_index']):r for r in rows}
     pedal_endpoints={(d['voice_id'],m) for d in theory.get('pedals',())
         for m in range(d['start_measure'],d['start_measure']+3)}
+    variable = evolving(selection)
+    approaches = cadence_approaches(theory) if variable else set()
+    destinations = {c['to_harmony'] for c in theory.get('cadences', ())}
+    arrival_bars = {h['measure_index'] for h in theory.get('intervals', ())
+                    if h['harmony_ref'] in destinations}
+    # At a short change the bass entry is the root and the melody may
+    # double it. One remaining bass attack cannot supply both missing
+    # members. Reserve one supporting voice before drawing whole-bar rests.
+    support = next((v for v,role in voices if role == 'support'), None)
+    brief = {h['measure_index'] for h in theory.get('intervals', ())
+             if Fraction(*h['duration']) <= Fraction(1,4)} if variable else set()
+    if policy['sampling']['logical_family'] == 'wind_string_trio':
+        brief.update(single_group_duties(theory))
+    inner = [v for v,role in voices if role == 'support']
+    quartet_duties = (single_group_duties(theory) if variable and
+                      policy['sampling']['logical_family'] == 'string_quartet' else {})
+    # A chromatic turn must be audible with its arrival. Keep the principal
+    # melodic and support lanes present throughout those harmonic edges.
+    resolutions = {h['advanced']['target_harmony'] for h in theory.get('intervals', ())
+                   if h.get('advanced')} if variable else set()
+    chromatic = {h['measure_index'] for h in theory.get('intervals', ())
+                 if h.get('advanced') or h['harmony_ref'] in resolutions
+                 or h.get('production','').startswith('modulation_')} if variable else set()
     phrases=[];by_section={}
     for voice,role in voices:
         for sec in spans:
@@ -258,9 +437,15 @@ def _phrase_materials(selection,spans,voices,rows,development,theory,preferences
                 domains=[]
                 for m in bars:
                     if m in held:domain=(by_key[voice,m]['activity'],)
-                    elif m==end:domain=('response',)
+                    elif (m==end and (not variable or m in arrival_bars)
+                          or role=='melody' and m in approaches):domain=('response',)
+                    elif m in chromatic:
+                        # Resolution requires a sounding part, not identical activity
+                        # in every part. Do not introduce rests across this edge.
+                        domain=('response','dense','sparse') if moving else ('response',)
                     else:domain=('sparse','dense','response','release')+(
                         ('silence',) if moving and m!=1 and not (lead and m==start)
+                        and not (voice == support and m in brief)
                         and (voice,m) not in pedal_endpoints else ())
                     domains.append(domain)
                 def advance(state,activity,index):
@@ -277,9 +462,22 @@ def _phrase_materials(selection,spans,voices,rows,development,theory,preferences
                     if previous=='silence' and activity!='response':cost+=3
                     if previous is not None and previous!=activity:cost+=1
                     return (activity,int(activity=='silence'),attacks),cost
-                result=sample_paths(tuple(domains),(None,0,0),advance,law=law,
-                    address=[SENTENCE_ALGORITHM,address(selection,'activity',identity)],
-                    terminal=lambda state:state[2]>=minimum)
+                def phrase_path(*suffix):
+                    return sample_paths(tuple(domains),(None,0,0),advance,law=law,
+                        address=[SENTENCE_ALGORITHM,address(selection,'activity',identity,*suffix)],
+                        terminal=lambda state:state[2]>=minimum)
+                result = phrase_path()
+                # The first support can rest. Condition the last support's
+                # complete phrase on covering all such short chords. Preserve
+                # an already legal draw. A conditional draw uses a separate
+                # address and the same transition costs, never a new seed.
+                if quartet_duties and inner and voice == inner[-1]:
+                    required = {j for j,m in enumerate(bars) if m in quartet_duties and
+                                all(by_key[v,m]['activity']=='silence' for v in inner[:-1])}
+                    if any(domains[j][result.path[j]] == 'silence' for j in required):
+                        domains = [tuple(a for a in d if a!='silence') if j in required else d
+                                   for j,d in enumerate(domains)]
+                        result = phrase_path('support')
                 for m,domain,index in zip(bars,domains,result.path,strict=True):
                     row=by_key[voice,m];row['activity']=domain[index]
                     row['development']['phrase_id']=identity
@@ -290,6 +488,37 @@ def _phrase_materials(selection,spans,voices,rows,development,theory,preferences
     development['phrases']=phrases
     development['phrase_algorithm']=SENTENCE_ALGORITHM
     bind_phrase_materials(rows,development)
+
+
+def single_group_duties(theory):
+    """Metric groups whose entire duration belongs to a single short harmony.
+
+    The current tonal grammar uses equal quarter or dotted-quarter groups.
+    Both the bass and the melody can sound the root. Reserve room for the
+    other two defining degrees before choosing the sole support's rhythm.
+    """
+    result = {}
+    for h in theory['intervals']:
+        length = Fraction(*h['duration'])
+        if length in (Fraction(1,4), Fraction(3,8)):
+            group = Fraction(*h['onset']) / length
+            if group.denominator == 1:
+                result.setdefault(h['measure_index'], set()).add(int(group))
+    return result
+
+
+def cadence_approaches(theory):
+    """A full-bar landing needs an attack in the previous bar as well."""
+    starts = {c['from_harmony'] for c in theory.get('cadences', ())}
+    return {h['measure_index'] for h in theory.get('intervals', ()) if h['harmony_ref'] in starts}
+
+
+def is_arrival_bar(plan, measure):
+    if not evolving(plan):
+        return any(measure == s['start_measure']+s['measure_count']-1 for s in plan['sections'])
+    theory = plan['theory']
+    refs = {c['to_harmony'] for c in theory['cadences']}
+    return any(h['measure_index']==measure and h['harmony_ref'] in refs for h in theory['intervals'])
 
 
 def bind_phrase_materials(rows,development):
@@ -333,11 +562,57 @@ def answering_dynamic(development):
             if s['section_id'] in replies and s['purpose'] != 'closure'), None))
 
 
+def section_arrival(theory, token):
+    """A pivot can also resolve inside a section, before its final gesture."""
+    final = next(h['harmony_ref'] for h in reversed(theory['intervals'])
+                 if h['section_ref'] == token)
+    return next((c['kind'] for c in theory['cadences'] if c['to_harmony'] == final), None)
+
+
+def _cadence_gesture(resolved, sec, intent):
+    """Shape a phrase using its actual chord clock and destination.
+
+    The cadence is a structural obligation. Shape/attack are optional
+    notational choices. A change of pace is counted in whole bars, not at
+    whichever notes the renderer happens to put at the end of a system.
+    """
+    from .rule_sampling import address
+    from .selection_law import draw, laws_for, mode_for
+    policy = resolved['policy']
+    token = sec['section_id']
+    theory = resolved['theory']
+    harmonies = [h for h in theory['intervals'] if h['section_ref'] == token]
+    goal = section_arrival(theory, token)
+    first, last = harmonies[0]['measure_index'], harmonies[-1]['measure_index']
+    change = sum((h['measure_index']==last) - (h['measure_index']==first) for h in harmonies)
+    unresolved = goal in ('HC','deceptive',None)
+    high = any(h['seventh'] for h in harmonies[-3:]) or intent['harmonic_activity'] >= 4
+    law, = laws_for(mode_for(policy), policy['root_seed'], 'phrase_gesture', (token,))
+    # Keep a quiet half close and a more emphatic resolution reachable.
+    pressure = (2 if unresolved else -2) + change + int(high)
+    direction = draw(law, address(policy, 'expression', 'arc', token),
+        ('cres','dim',None), costs=[-3*pressure, 3*pressure, 3*int(high)])
+    # A continuing phrase can swell but has no cadential attack to mark.
+    points, costs = [None, 'accent', 'tenuto'], [0, -5 if unresolved or change>0 else 7,
+                                              6 if unresolved else -5]
+    # A brief, unresolved arrival may release early. Sustained destinations
+    # keep the connected gestures; never manufacture another note for a mark.
+    if goal in ('HC', 'deceptive') and Fraction(*harmonies[-1]['duration']) <= Fraction(3,8):
+        points.append('staccato')
+        costs.append(-3 if high else 1)
+    point = None if goal is None else draw(law, address(policy, 'expression', 'arrival', token),
+                                           points, costs=costs)
+    return direction, point
+
+
 def expression_occurrences(resolved, voices, parts):
     """Bind section dynamics and bounded propulsion spans before allocation."""
     points=[];hairpins=[];part_by={v:parts[i]['part_id'] for i,(v,_) in enumerate(voices)} if parts else {}
     role_by=dict(voices)
     reply=answering_dynamic(resolved['development'])
+    shaped = evolving(resolved)
+    remaining = 16-len(resolved['sections'])
+    silent={(b['voice_id'],b['measure_index']) for b in resolved['bars'] if b['activity']=='silence'}
     for i,(sec,intent) in enumerate(zip(resolved['sections'],resolved['development']['sections'],strict=True)):
         voice=intent['lead_voice'];start=sec['start_measure'];end=start+sec['measure_count']-1
         def anchor(bar,position,target_voice=voice):
@@ -346,9 +621,38 @@ def expression_occurrences(resolved, voices, parts):
         dynamic_anchor = (anchor(reply['measure_index'], 'response_attack', reply['responder'])
             if reply and reply['section_id'] == sec['section_id'] else anchor(start,'first_pitched'))
         points.append(dict(id='dev_dynamic_'+str(i),target='dynamic:'+intent['dynamic'],anchor=dynamic_anchor))
+        if shaped:
+            direction, point = _cadence_gesture(resolved, sec, intent)
+            # A releasing voice can rest at the end. Never mark an earlier
+            # attack as the cadential destination when its owner has left.
+            if (voice,end) not in silent and remaining and point:
+                points.append(dict(id='dev_arrival_'+str(i),target='articulation:'+point,
+                                   anchor=anchor(end,'last_pitched')))
+                remaining -= 1
+            if direction:
+                stop = next((m for m in range(min(end,start+3),start,-1)
+                             if (voice,m) not in silent), None)
+                if stop is not None and (voice,start) not in silent:
+                    hairpins.append(dict(id='dev_span_'+str(i),target='hairpin:'+direction,
+                        start=anchor(start,'first_pitched'),end=anchor(stop,'last_pitched')))
+            continue
         if len(hairpins)<4 and intent['purpose'] in ('development','climax','closure','transition'):
+            endpoint=next(m for m in range(min(end,start+3),start-1,-1) if (voice,m) not in silent)
             hairpins.append(dict(id='dev_span_'+str(i),target='hairpin:'+('dim' if intent['purpose']=='closure' else 'cres'),
-                start=anchor(start,'first_pitched'),end=anchor(min(end,start+3),'last_pitched')))
+                start=anchor(start,'first_pitched'),end=anchor(endpoint,'last_pitched')))
+    if shaped and len(hairpins)>4:
+        # Allocate across the whole arc. Within each chronological band
+        # favour a change in activity and a higher contrast in tension.
+        def interest(span):
+            k=int(span['id'].rsplit('_',1)[1])
+            intent=resolved['development']['sections'][k]
+            levels=[b['activity'] for b in resolved['bars'] if b['voice_id']==intent['lead_voice']
+                    and b['section_id']==intent['section_id']]
+            previous=resolved['development']['sections'][max(0,k-1)]
+            return abs(intent['tension_proxy']-previous['tension_proxy'])+sum(
+                a!=b for a,b in zip(levels,levels[1:]))
+        hairpins=[max(hairpins[k*len(hairpins)//4:(k+1)*len(hairpins)//4],key=interest)
+                  for k in range(4)]
     return points,hairpins
 
 
@@ -364,6 +668,11 @@ def develop_form(form, development):
         for op in plan['operations']:
             kind=op['kind']
             if kind=='fragment': motive=motive[:op['value']]
+            elif kind=='sequence':
+                step=op['value']
+                if type(step) is not int or step not in (-2,-1,1,2) or len(motive)!=3:
+                    raise ValueError('DEVELOPMENT_SEQUENCE_SCOPE')
+                motive=(*motive, *(degree+step for degree in motive))
             else:
                 key={'inversion':'axis','rotate':'index','diatonic_shift':'steps'}.get(kind)
                 motive=transform_motive(motive,[{'kind':kind,**({key:op['value']} if key else {})}])
@@ -376,8 +685,8 @@ def develop_form(form, development):
     return result
 
 
-def role_register_domains(music,harmony,voices,domains,offsets):
-    """Reserve noncrossing sounding bands before any notes are selected.
+def role_register_domains(music,harmony,voices,domains,offsets, *, allow_overlap=False):
+    """Reserve role ranges before any notes are selected.
 
     These are phrase domains within the original instrument capabilities.
     The bass's explicit octave/root remains authoritative; no pitch is moved
@@ -397,6 +706,12 @@ def role_register_domains(music,harmony,voices,domains,offsets):
     for v,role in voices:
         if v not in domains or role!='melody':continue
         lo,hi=domains[v];floor=max(lo,min(hi-12,(lo+hi)//2))
+        if allow_overlap and hi-lo>=24:
+            # A wide lead can share the middle of a support's *domain*.
+            # Timed sounding order still applies to every real sustain.
+            # A two-octave instrument gets several one-octave choices
+            # instead of a single window in the upper half.
+            floor = lo + (hi-lo)//4
         result[v]=[floor,hi];floors.append(floor+offsets[v])
     if not floors:raise ValueError('DEVELOPMENT_MELODY_REGISTER_REQUIRED')
     for v,role in voices:
@@ -430,6 +745,42 @@ def role_register_domains(music,harmony,voices,domains,offsets):
     return result
 
 
+def _spell_silences(values, indices, *, limit=32):
+    """Spell each silent run once inside its existing metric group.
+
+    Retain independent attacks and avoid moving a rest edge off its
+    original subdivision. Tuplets, ties and reserved carriers have other
+    owners and never enter this binary latent-material path.
+    """
+    from .binary_rhythm import split_binary
+    rests=set(indices)
+    out=[]; silent=[]; offset=Fraction()
+    i=0
+    while i < len(values):
+        base,dots,_=values[i]
+        if i not in rests:
+            out.append(values[i])
+            offset+=Fraction(2**(dots+1)-1,base*2**dots)
+            i+=1
+            continue
+        start=i
+        length=Fraction()
+        while i in rests:
+            base,dots,_=values[i]
+            length+=Fraction(2**(dots+1)-1,base*2**dots)
+            i+=1
+        packed=split_binary(length,max_dots=1)
+        # A rest beginning on a weak subdivision must not swallow a
+        # stronger beat. Keep its split unless its new base aligns.
+        if (len(packed)>=i-start or (offset*packed[0][0]).denominator!=1
+                or any(base>limit for base,_,_ in packed)):
+            packed=values[start:i]
+        silent.extend(range(len(out),len(out)+len(packed)))
+        out.extend(packed)
+        offset+=length
+    return tuple(out),tuple(silent)
+
+
 def rhythm_packet(selection,row,span,group,*,role,force_attacks,min_atoms,base_packet):
     """Transform a shared finite Cell material, exactly filling the metric group."""
     d=row['development'];reference={**row,'voice_id':d['material_voice'],
@@ -445,6 +796,11 @@ def rhythm_packet(selection,row,span,group,*,role,force_attacks,min_atoms,base_p
             # referenced motive bar. Reserve it before either version's transform.
             return base_packet(selection,row,span,group,role=role,force_attacks=True,min_atoms=1)
     if sentence_selected(selection):
+        if d.get('entry_plan') and not force_attacks and min_atoms == 1:
+            from .phrase_flow import entry_packet
+            entry = entry_packet(d['entry_plan'], group, span)
+            if entry is not None:
+                return entry
         factor={'identity':Fraction(1),'augment':Fraction(2),'diminish':Fraction(1,2)}[d['rhythm_transform']]
         reference['phrase_id']=d['material_phrase_id']
         material,indices,_=base_packet(selection,reference,span/factor,group,role=role,
@@ -456,6 +812,8 @@ def rhythm_packet(selection,row,span,group,*,role,force_attacks,min_atoms,base_p
             values=values[1:]+values[:1]
             indices=tuple(sorted((i-1)%len(values) for i in indices))
         if not force_attacks and row['activity']=='silence':indices=tuple(range(len(values)))
+        if len(indices)>1 and evolving(selection) and min_atoms==1 and not force_attacks:
+            values,indices=_spell_silences(values,indices,limit=limit)
         if sum((Fraction(2**(dots+1)-1,base*2**dots) for base,dots,_ in values),Fraction(0))!=span:
             raise ValueError('DEVELOPMENT_LITERAL_RHYTHM_CLOSURE')
         return values,indices,len(values)>1 and all(base>=8 for base,_,_ in values) and not indices

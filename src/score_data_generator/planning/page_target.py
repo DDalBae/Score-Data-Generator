@@ -37,6 +37,48 @@ def _candidates(count, pages, preferred_systems):
     return result
 
 
+def pressure_candidates(score, rows):
+    """Rebalance a derived full score after composition, before rendering.
+
+    Keep the first partition's vertical capacity (systems on each page).
+    A new candidate must improve horizontal balance without making the
+    busiest system busier. The original remains a declared fallback.
+    Compressed measures and part projections have separate token owners.
+    """
+    if score.measure_repeats is not None or score.view_projection is not None:
+        return rows
+    first = rows[0]
+    systems = sum(map(len, first))
+    if systems == 1 or systems == len(score.measures):
+        return rows
+    from score_data_generator.core.notation_packing import balanced_token_lines, measure_pressures
+    weights = measure_pressures(score, tuplet_labels=True)
+    tokens = tuple((measure.number,) for measure in score.measures)
+    lines = balanced_token_lines(tokens, weights, systems)
+    replacement = []
+    index = 0
+    for page in first:
+        replacement.append([len(line) for line in lines[index:index + len(page)]])
+        index += len(page)
+    if replacement == first:
+        return rows
+
+    def costs(pages):
+        cursor = 0
+        loads = []
+        for page in pages:
+            for size in page:
+                loads.append(sum(weights[n] for (n,) in tokens[cursor:cursor + size]))
+                cursor += size
+        return max(loads), sum(v * v for v in loads)
+
+    old_max, old_total = costs(first)
+    new_max, new_total = costs(replacement)
+    if new_max > old_max or new_total >= old_total:
+        return rows
+    return [replacement, *[row for row in rows if row != replacement][:3]]
+
+
 def fixed_music_reflow(source_plan, primary_pages, *, sibling_pages=None, candidates=None):
     """Keep source intent/IDs; change only explicit physical document layout.
 

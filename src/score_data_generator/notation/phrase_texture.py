@@ -9,6 +9,7 @@ from fractions import Fraction
 PIANO_POLICY = 'planned-piano-textures-v3'
 PALETTE = ('offbeat_chords', 'voiced_arpeggio', 'sustained_chords')
 ORDERS = ('ascending', 'descending', 'pendulum', 'alberti')
+MOTIVE_TRANSFORMS = ('identity', 'retrograde', 'inversion', 'rotate')
 
 
 def selected(value):
@@ -84,6 +85,144 @@ def choose_texture(selection, voice, section, legal, previous):
     return choose(address(selection,'texture',voice,section['section_id'],'phrase_pattern'),contrasting or domain)
 
 
+def mobile_register(selection):
+    """Flexible pitched lines only. Fretted positions have a joint shape owner."""
+    from .music_development import evolving
+    return (evolving(selection)
+            and selection.get('policy', selection)['sampling']['logical_family'] != 'fretted_guitar')
+
+
+def _melody_bands(selection, plans, roles):
+    """Draw one register per phrase, independently of texture and page breaks."""
+    from .rule_sampling import address
+    from .selection_law import draw, laws_for, mode_for
+    result = {}
+    if not mobile_register(selection):
+        return result
+    bands = ('lower', 'middle', 'upper')
+    for voice, role in roles.items():
+        if role != 'melody':
+            continue
+        previous = None
+        for sid, plan in plans.items():
+            high = plan['lead_voice'] == voice and plan['tension_proxy'] >= 800
+            low = plan['lead_voice'] != voice or plan['purpose'] in ('response', 'closure')
+            target = 'upper' if high else 'lower' if low else 'middle'
+            law, = laws_for(mode_for(selection), selection['root_seed'], 'phrase_register', (sid,))
+            previous = draw(law, address(selection,'register',voice,sid,'phrase'), bands,
+                costs=[5*int(b != target) + 3*int(b == previous) for b in bands])
+            result[voice, sid] = previous
+    return result
+
+
+def _accompaniment_paths(selection, rows, roles, development, theory):
+    """Pick the gesture over a whole phrase before resolving local intervals.
+
+    A gesture can continue, break into a moving figure or settle into a
+    different texture. Its change point belongs to this voice, not the lead.
+    There are at most 3 + 3 * 2 * 3 distinct paths in a four-bar phrase.
+    """
+    from .rule_sampling import address
+    from .selection_law import draw, laws_for, mode_for
+    opts = selection['sampling']['variety']
+    if (opts['accompaniment'] != 'auto' or 'broken_chord' not in roles.values()
+            or theory['style'] == 'strict-four-part-v1'):
+        return {}
+    palette = opts['texture_palette']
+    bars = {(b['voice_id'],b['measure_index']):b for b in rows}
+    plans = {p['section_id']:p for p in development['sections']}
+    spacious = {h['measure_index'] for h in theory['intervals']
+                if Fraction(*h['duration']) >= Fraction(3,8)}
+    prior = {}
+    orders = {}
+    for phrase in development['phrases']:
+        v = phrase['voice_id']
+        if roles[v] != 'broken_chord':
+            continue
+        context = plans[phrase['section_id']]
+        measures = range(phrase['start_measure'],phrase['end_measure']+1)
+        n = len(measures)
+        identity = phrase['phrase_id']
+        law, = laws_for(mode_for(selection),selection['root_seed'],'texture_phrase',(identity,))
+        paths = [(a,)*n for a in palette]
+        paths.extend((a,)*cut + (b,)*(n-cut) for a in palette for b in palette
+                     if a != b for cut in range(1,n))
+        # A bar of short harmonies cannot carry a complete three-note figure.
+        # A one-pattern palette still permits the existing interval owner
+        # to reject an impossible request, never substitute another texture.
+        if len(palette) > 1:
+            paths = [path for path in paths if all(p != 'voiced_arpeggio' or m in spacious
+                     for m,p in zip(measures,path,strict=True))]
+        first = bars[v,measures[0]]['texture']
+        def cost(path):
+            value = 5 * int(path[0] != first) + 3 * int(path[0] == prior.get(v))
+            for m,p in zip(measures,path,strict=True):
+                lead = bars[context['lead_voice'],m]
+                take_over = context['lead_voice'] == v or lead['activity'] in ('silence','release','sparse')
+                if context['purpose'] == 'closure' and m == measures[-1]:
+                    value += 8 * int(p != 'sustained_chords')
+                elif take_over:
+                    # A resting lead leaves room for a moving accompaniment.
+                    # Favor a genuine moving line for the foreground role.
+                    value += (11 if context['lead_voice'] == v else 8) * int(p != 'voiced_arpeggio')
+                elif lead['activity'] == 'dense':
+                    value += 7 * int(p == 'voiced_arpeggio')
+            return value
+        path = draw(law,address(selection,'texture','phrase_path',v,identity),paths,
+                    costs=[cost(p) for p in paths])
+        prior[v] = path[-1]
+        for m,p in zip(measures,path,strict=True):
+            bars[v,m]['texture'] = p
+            if m == measures[0] or path[m-measures[0]-1] != p:
+                order = draw(law,address(selection,'texture','phrase_order',v,identity,m),ORDERS)
+            orders[v,m] = order
+    return orders
+
+
+def _voice_materials(selection, rows, roles, development):
+    """Each moving secondary phrase has its own scale and contour choice."""
+    from .selection_law import draw, laws_for, mode_for
+    from .rule_sampling import address
+    bars = {(b['voice_id'],b['measure_index']):b for b in rows}
+    plans = {p['section_id']:p for p in development['sections']}
+    for phrase in development['phrases']:
+        v, identity = phrase['voice_id'], phrase['phrase_id']
+        plan = plans[phrase['section_id']]
+        if roles[v] not in ('support','melody','bass'):
+            continue
+        law, = laws_for(mode_for(selection),selection['root_seed'],'phrase_line',(identity,))
+        if roles[v] == 'support':
+            phrase['motive_transform'] = draw(law,address(selection,'motive','voice',v,identity),
+                MOTIVE_TRANSFORMS,costs=[4 * int((v == plan['lead_voice']) != (op == 'identity'))
+                                        for op in MOTIVE_TRANSFORMS])
+        if v == plan['lead_voice']:
+            continue
+        transforms = ('identity','augment','diminish')
+        transform = draw(law,address(selection,'rhythm','phrase_motion',v,identity),transforms,
+            costs=[5 * int(op == plan['rhythm_transform']) + 3 * int(op == 'diminish' and roles[v]=='bass')
+                   for op in transforms])
+        for m in range(phrase['start_measure'],phrase['end_measure']+1):
+            d = bars[v,m]['development']
+            if d['rhythm_relation'] in ('independent','complementary'):
+                d['rhythm_transform'] = transform
+
+
+def support_motives(development, form):
+    """Index ordered phrase targets without changing the admissible pitches."""
+    from .sectional_form import transform_motive
+    result = {}
+    for phrase in development.get('phrases',()):
+        op = phrase.get('motive_transform')
+        if op is None:
+            continue
+        motive = form['motives']['develop_'+phrase['section_id']]
+        params = {'inversion':dict(axis=motive[0]),'rotate':dict(index=1)}.get(op,{})
+        figure = transform_motive(motive,[dict(kind=op,**params)])
+        for m in range(phrase['start_measure'],phrase['end_measure']+1):
+            result[phrase['voice_id'],m] = phrase['phrase_id'],figure
+    return result
+
+
 def condition_rows(selection, rows, sections, voices, theory, development):
     from .rule_sampling import address, choose
     from .musical_variety import options
@@ -92,10 +231,17 @@ def condition_rows(selection, rows, sections, voices, theory, development):
     protected={(d['voice_id'],m) for d in (theory or {}).get('suspensions',[])
         for m in (d['from_measure'],d['from_measure']+1)}
     from .advanced_tonality import held_measure
+    from .music_development import evolving
+    variable = evolving(selection)
+    orders = _accompaniment_paths(selection,rows,roles,development,theory) if variable else {}
+    bands = _melody_bands(selection, plans, roles) if variable else {}
     for row in rows:
         voice=row['voice_id'];role=roles[voice];sec=by_sec[row['section_id']]
         local=row['measure_index']-sec['start_measure'];purpose=plans.get(sec['section_id'],{})
-        row['tone_order']=choose(address(selection,'texture',voice,sec['section_id'],'event_order'),ORDERS)
+        if (voice, row['section_id']) in bands:
+            row['register_band'] = bands[voice, row['section_id']]
+        row['tone_order']=orders.get((voice,row['measure_index'])) or choose(
+            address(selection,'texture',voice,sec['section_id'],'event_order'),ORDERS)
         row['phrase_role']=('lead' if purpose.get('lead_voice')==voice or role=='melody' else
             'broken_chord' if role=='broken_chord' and row['texture']=='voiced_arpeggio' else
             'chordal_rhythm' if role=='broken_chord' else 'bass' if role=='bass' else
@@ -119,6 +265,8 @@ def condition_rows(selection, rows, sections, voices, theory, development):
     from .role_motion import selected as role_selected, condition_roles
     if role_selected(selection):
         condition_roles(selection, rows, sections, voices, theory, development)
+    if variable:
+        _voice_materials(selection,rows,roles,development)
     from .music_development import bind_phrase_materials
     bind_phrase_materials(rows,development)
     for w in options(selection)['repetition_windows']:
@@ -129,16 +277,32 @@ def condition_rows(selection, rows, sections, voices, theory, development):
     return rows
 
 
-def inner_cells(resolved, voice, measure, duration):
+def inner_cells(resolved, voice, measure, duration, *, start=Fraction(0)):
     """Held versus moving inner line; exact existing binary cells, no pitches."""
     from .binary_rhythm import split_binary
     row=next(b for b in resolved['bars'] if b['voice_id']==voice and b['measure_index']==measure)
+    entries = row.get('development', {}).get('entry_plan')
+    if entries and entries[0]=='sustain':
+        if start or duration!=Fraction(*resolved['meter']):
+            raise ValueError('PHRASE_INNER_SUSTAIN_BOUNDARY')
+        return tuple((b,d,False) for b,d,_ in split_binary(duration))
     if (resolved['policy']['policy_id'] == 'rule-sampled-varied-tonal-music-v4'
-            and row['phrase_role'] == 'moving_inner'):
+            and (row['phrase_role'] == 'moving_inner' or entries)):
         from .rule_sampling import packet
         from .tonal_grammar import metric_groups
         result = []
+        at = Fraction(0)
         for index, span in enumerate(metric_groups(resolved['meter'])):
+            begin, at = at, at + span
+            if at <= start or begin >= start+duration:
+                continue
+            if begin < start or at > start+duration:
+                raise ValueError('PHRASE_INNER_CHANGE_CUTS_GROUP')
+            if entries and entries[index].startswith('wait_'):
+                from .phrase_flow import entry_packet
+                values,rests,_ = entry_packet(entries,index,span)
+                result.extend((b,d,i in rests) for i,(b,d,_) in enumerate(values))
+                continue
             from .music_development import sentence_selected
             phrase=sentence_selected(resolved)
             values, rests, _ = packet(resolved['policy'], row, span, index,

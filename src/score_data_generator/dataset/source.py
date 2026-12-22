@@ -70,7 +70,7 @@ class RunSource:
     def read_payload(self, path):
         return read_file(self.root, path)
 
-    def collect(self):
+    def collect(self, *, _capture_calculations=None):
         from .validation_session import ValidationSession, source_validation_scope
         fingerprints = {}
         for parent in self.selected:
@@ -117,6 +117,8 @@ class RunSource:
             with source_validation_scope(session):
                 self._parent(parent, base, metadata, inventory, record,
                     lambda path: session.json(payload(path), portable=False), payload)
+            if _capture_calculations is not None:
+                session.transfer_voicing_calculations(_capture_calculations)
         self.files = dict(sorted(self.files.items()))
         return self
 

@@ -98,17 +98,56 @@ def paired_key_groups(index, score, engraving):
     return result
 
 
+def _grace_headers(index, score, engraving, pairs):
+    """Initial key and meter, or a restated key preceding a grace group."""
+    from score_data_generator.core.compact_satb import typed_display_staves
+    anchors = {group.anchor_event_id for group in getattr(score, 'grace_groups', ())}
+    if not anchors:
+        return
+    starts = {s['measure_numbers'][0] for s in engraving['systems']}
+    targets = {(e.measure_index, e.display_staff_id) for e in score.events
+               if e.event_id in anchors and e.measure_index in starts and not e.onset}
+    paired = {row['staff'] for row in pairs if not row['cautionary']}
+    staves = {str(s.number): s.staff_id for s in typed_display_staves(score)}
+    for staff in index.elements:
+        if staff.get('class') != 'staff' or staff in paired or index.hidden[staff]:
+            continue
+        number = index_of_measure(index, staff)
+        staff_id = staves.get(staff.get('data-n'))
+        if (number, staff_id) not in targets:
+            continue
+        state = active_state(score, staff_id, number)
+        initial = number == state.measure_index == 1
+        if (state.measure_index >= number and not initial) or not state.key_fifths:
+            continue
+        header = []
+        for node in staff:
+            if node.get('class') == 'layer':
+                break
+            if not index.hidden[node]:
+                header.append(node)
+        keys = [node for node in header if node.get('class') == 'keySig']
+        if (len(keys) != 1 or not any(n.get('class') == 'clef' for n in header)
+                or sum(n.get('class') == 'meterSig' for n in header) != int(initial)):
+            continue
+        yield dict(staff=staff, staff_id=staff_id, physical_measure_number=number,
+                   state=state, cautionary=False, header_key=keys[0], initial_meter=initial)
+
+
 def _layout(index, score, engraving):
     from score_data_generator.geometry.frames import PageFrames
     from score_data_generator.visual.state import _staff_metrics, _first_event_shapes
     frame = PageFrames(index.root_viewbox, index.raster_size).svg_to_raster
     rows = []
-    for pair in paired_key_groups(index, score, engraving):
+    pairs = paired_key_groups(index, score, engraving)
+    for pair in [*pairs, *_grace_headers(index, score, engraving, pairs)]:
         staff, state = pair["staff"], pair["state"]
         space, boundary, _ = _staff_metrics(index, staff)
         gap = space * .5
-        blocks = [(pair["nodes"][0], pair["cancel_shapes"])]
-        if pair["destination_shapes"]:
+        header = pair.get('header_key')
+        blocks = ([(header, list(index.descendant_shapes(header)))] if header is not None
+                  else [(pair["nodes"][0], pair["cancel_shapes"])])
+        if pair.get("destination_shapes"):
             blocks.append((pair["nodes"][1], pair["destination_shapes"]))
         after_layer, meters, clefs = False, [], []
         for node in staff:
@@ -120,7 +159,8 @@ def _layout(index, score, engraving):
                 meters.append(node)
             if node.get("class") == "clef":
                 clefs.append(node)
-        required_meter = "meter" in changed_axes(pair["prior"], state)
+        required_meter = (pair.get('initial_meter', False) if header is not None
+                          else "meter" in changed_axes(pair["prior"], state))
         if len(meters) != int(required_meter):
             raise ValueError("STATE_DISPLAY_PAIRED_METER_MEMBERSHIP")
         if meters:
@@ -155,6 +195,8 @@ def _layout(index, score, engraving):
             if abs(matrix.b) > 1e-9 or abs(matrix.c) > 1e-9 or matrix.a <= 0:
                 raise ValueError("STATE_DISPLAY_LAYOUT_HORIZONTAL_AXIS")
             shift = x - box[0]
+            if header is not None and abs(shift) <= 1e-8:
+                continue
             original = node.get("transform")
             final = original if abs(shift) <= 1e-8 else ((original + " " if original else "")
                 + f"translate({shift / matrix.a:.12g},0)")

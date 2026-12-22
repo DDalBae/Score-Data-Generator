@@ -122,7 +122,8 @@ def build_request(logical_family, difficulty, *, root_seed, seed_index=0, candid
         family = result['families'][0]
         concrete = family['music']
         resolved = normalize(concrete['score_variation'], root_seed=root_seed, canonical=False)
-        rows = plan(resolved, 'wind', body_measures, meter, voice_rows(family['family'], concrete))['bars']
+        rows = plan(resolved, 'wind', body_measures, meter, voice_rows(family['family'], concrete),
+                    music_context=concrete)['bars']
         declarations = concrete['instrumentation']['parts']
         for bow in concrete['techniques']['bowings']:
             voice = 'voice_' + str(next((i for i, p in enumerate(declarations, 1) if p['part_id'] == bow['part_id']))) + '_1'

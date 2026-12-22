@@ -198,7 +198,7 @@ def validate_capture_sample(source, parent, row, transform, *, index=None):
 
 class SourceDataset:
     """Portable sample joins over one already collected source; page-scoped bytes."""
-    def __init__(self, source, *, session=None, capture_index=None):
+    def __init__(self, source, *, session=None, capture_index=None, render_session=None):
         from .index import CaptureBindingsIndex, DatasetIndex
         from .validation_session import PayloadCache, ValidationSession
         self.source = source
@@ -207,6 +207,11 @@ class SourceDataset:
         self.by_id = {r["sample_id"]: r for r in source.rows}
         self.index = DatasetIndex(self.parents, source.rows)
         self.session = session if session is not None else ValidationSession()
+        # A worker may keep common render checks within one immutable parent.
+        # Its payload session is still page-local and cleared before replay.
+        require(render_session is None or type(render_session) is ValidationSession,
+            "CAPTURE_RENDER_SESSION")
+        self.render_session = render_session if render_session is not None else self.session
         self._payload_namespace = object()
         self.cache = PayloadCache(self)
         self.manifest = {"source": source.identity() if hasattr(source, "identity") else {}}
@@ -240,6 +245,7 @@ class SourceDataset:
         overlay.index = self.index
         overlay.scenes, overlay.scene_by_id = self.scenes, self.scene_by_id
         overlay.session, overlay._payload_namespace = self.session, object()
+        overlay.render_session = self.render_session
         overlay.cache = PayloadCache(overlay)
         overlay.manifest = self.manifest if provenance is None else {"source": provenance}
         overlay.capture_index = self.capture_index if capture_index is None else capture_index

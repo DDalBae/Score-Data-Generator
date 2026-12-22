@@ -20,10 +20,14 @@ def normalize(value):
         raise ValueError('CURRENT_COMPOSITION_STRATEGY_POLICY')
     allowed={'policy_id','strategy','beat_groups','difficulty','form','meter_timeline',
         'meter_timeline_auto','tuplet','instrumental_polyphony','section_strategy_pattern',
-        'shared_resources','technique_state_plan','tonal_context','selection_mode','phrase_interaction','surface_policy'}
+        'shared_resources','technique_state_plan','tonal_context','selection_mode','phrase_interaction','surface_policy',
+        'development_scope'}
     if set(value)-allowed or not {'policy_id','strategy','beat_groups','difficulty','form'} <= set(value):
         raise ValueError('CURRENT_STRATEGY_FIELDS')
     check_selection(value)
+    if 'development_scope' in value and (value['development_scope'] != 'independent'
+            or 'selection_mode' not in value):
+        raise ValueError('INDEPENDENT_DEVELOPMENT_REQUIRES_SELECTION_LAW')
     if 'surface_policy' in value:
         if value['surface_policy'] not in ('strict_field', 'tonal_steps'):
             raise ValueError('PHRASE_SURFACE_POLICY')
@@ -205,10 +209,17 @@ def metric_for_plan(plan, count):
 
 def _ranked_spellings(midi, key_fifths, transposition_semitones=0, *, mode='major', minor_policy='natural'):
     """Rank written spellings in the actual tonal context, never change MIDI."""
-    from .voicing import pitch
+    from .voicing import NATURAL, pitch
     from .tonal_grammar import scale_spell
     written = midi - transposition_semitones
-    candidates = [pitch(step, octave, alter) for octave in range(0, 9) for step in 'cdefgab' for alter in (-1, 0, 1) if pitch(step, octave, alter)[0] == written]
+    # There are only two possible registers at a chromatic seam (B#/Cb).
+    # Preserve the old octave, degree and accidental tie order exactly.
+    candidates = []
+    for octave in range(max(0, (written-1)//12-1), min(9, (written+1)//12)):
+        for step, natural in NATURAL.items():
+            alter = written - 12*(octave+1) - natural
+            if -1 <= alter <= 1:
+                candidates.append(pitch(step, octave, alter))
     if mode == 'minor':
         # A raised scale degree may need a double accidental in a legal key.
         # Add only its exact scale spelling, not a wider pitch/voicing domain.

@@ -218,7 +218,7 @@ def _source(reference):
     return source
 
 
-def compute_page_key(reference, sample_id, jobs):
+def compute_page_key(reference, sample_id, jobs, *, _capture_calculations=None):
     from .capture_tasks import compute_page
     from score_data_generator.dataset.validation_session import source_validation_scope
     source = _source(reference)
@@ -228,6 +228,8 @@ def compute_page_key(reference, sample_id, jobs):
     workspace, binding, _ = _WORKER
     session = source.validation_session
     before = dict(session.counters)
+    if _capture_calculations is not None:
+        _capture_calculations.transfer_voicing_calculations(session)
     with source_validation_scope(session):
         result = compute_page(source, rows[sample_id], selected, workspace, binding, None)
     result['source_validation_cache'] = {

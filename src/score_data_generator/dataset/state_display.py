@@ -23,7 +23,7 @@ OWNER = ('state_id', 'display_staff_id', 'measure_id', 'measure_number',
 def algorithm_version(algorithms, *, require_current=False):
     require(type(algorithms) is dict, 'STATE_DISPLAY_ALGORITHMS')
     actual = {k: algorithms.get(k) for k in ALGORITHMS}
-    changed = any(type(v) is str and v.startswith('changed-axes-state-display') for v in actual.values())
+    changed = any(type(v) is str and v.startswith('changed-axes-') for v in actual.values())
     if changed:
         require(actual == ALGORITHMS, 'STATE_DISPLAY_ALGORITHM_VERSION')
     elif require_current:

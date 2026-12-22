@@ -188,7 +188,7 @@ def _opt_in_features():
         "register_plan": {"owner": "notation.register_plan", "request_field": "music.register_plan",
             "policy_id": "role-aware-register-plan-v1", "range_profile": "existing-core-bounded-v1",
             "range_owner": "notation.instrument_profiles.INSTRUMENT_RANGES",
-            "topology": "Explicit piano or declarative-instruments-register-v3 flute/clarinet/cello; legacy declarations retain their ranges.",
+            "topology": "Explicit piano or declarative-instruments-register-v3 flute, oboe, clarinet and cello within their registered ranges.",
             "limits": "Project profiles, not universal physical ranges. Written hard domains and 12/18/24-semitone phrase windows precede pitch allocation; sounding transposition once. Existing C1 and finite voicing bounds remain. Native/view/font coverage requires actual qualification.",
             "observation": "NOT_OBSERVED_BY_SUPPORT_QUERY"},
         "score_variation": {"owner":"notation.score_variation", "request_field":"music.score_variation",

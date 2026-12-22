@@ -46,10 +46,13 @@ class RunSourceSet:
         require(len(ids) == len(set(ids)), "DUPLICATE_SELECTED_SOURCE_PARENT")
         self.files, self.parents, self.rows, self.origins, self.file_roots = {}, [], [], [], {}
 
-    def collect(self):
+    def collect(self, *, _capture_calculations=None):
         fingerprints = {}
         for source in self.sources:
-            source.collect()
+            if _capture_calculations is None:
+                source.collect()
+            else:
+                source.collect(_capture_calculations=_capture_calculations)
             origin = {"identity": source.identity(), "run_journal_sha256": self.snapshots[source.root]["OUTCOMES.json"],
                 "parent_records": [{k: p[k] for k in ("parent_id", "source_record_sha256", "source_content_sha256")}
                     for p in source.parents]}

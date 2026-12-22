@@ -43,6 +43,7 @@ class FunctionalIntent:
     logical_family: str
     parts: tuple
     conditions: dict
+    independent: bool = False
 
     def selection(self):
         if type(self.root_seed) is not int or not 0 <= self.root_seed < 2**63:
@@ -100,6 +101,9 @@ def resolve_functional_strategy(intent):
     def pick(field,domain,axis,*,weights=None):
         raw=value.get(field,ABSENT);domain=tuple(domain)
         address=[selected_policy,seed,axis,field]
+        if intent.independent and field in ('concert_fifths','mode','minor_policy',
+                                             'expression','advanced_harmony'):
+            address += [intent.logical_family, [[p.instrument_id,p.role] for p in intent.parts]]
         auto=raw is ABSENT or raw=='auto'
         if auto:resolved=choose(address,domain,weights=weights)
         else:
@@ -142,6 +146,7 @@ def resolve_functional_strategy(intent):
         meter_domain=([4,4],[6,8])
     meter=pick('meter',meter_domain,'rhythm')
     advanced=value.get('advanced_harmony')
+    evolving=value.get('phrase_form')=='evolving'
     joint_auto_advanced = ('selection_mode' in value and ('advanced_harmony' not in value or advanced == 'auto'))
     if joint_auto_advanced:
         # Mode is not filtered by a vocabulary that has not yet been selected.
@@ -151,7 +156,7 @@ def resolve_functional_strategy(intent):
         # Only a proven compatible vocabulary enters this auto domain. An
         # explicit style/selection remains locked; no post-failure fallback.
         advanced_domain=[None]
-        if family in ('grouped_piano','wind_string_trio','string_quartet') and value.get('music_style','auto') in ('auto','chromatic-instrumental-v1'):
+        if not evolving and family in ('grouped_piano','wind_string_trio','string_quartet') and value.get('music_style','auto') in ('auto','chromatic-instrumental-v1'):
             advanced_domain.append(dict(policy_id='advanced-functional-vocabulary-v1', productions=['applied_V7'] if value.get('mode') == 'minor' else ['applied_V7', 'borrowed_iv'], nonchords=[], modulation='none', development=value.get('development', True) if type(value.get('development')) is bool else True, modal_collection='none'))
         advanced=pick('advanced_harmony',advanced_domain,'harmony')
     if advanced is not None and type(advanced) is not dict:
@@ -182,16 +187,39 @@ def resolve_functional_strategy(intent):
     minor=pick('minor_policy',tuple(r[2] for r in tonal if r[:2]==(fifths,mode)),'harmony')
     if joint_auto_advanced:
         domain=[None]
-        if family in ('grouped_piano','wind_string_trio','string_quartet') and value.get('music_style','auto') in ('auto','chromatic-instrumental-v1'):
+        if (family in ('grouped_piano','wind_string_trio','string_quartet')
+                and value.get('music_style','auto') in ('auto','chromatic-instrumental-v1')
+                and value.get('harmony','auto') == 'auto'
+                and (not evolving or value.get('development') is not False)):
             productions=[['applied_V'],['applied_V7']]
             if mode=='major':productions += [['borrowed_iv'],['borrowed_bVI']]
             domain += [dict(policy_id='advanced-functional-vocabulary-v1',productions=ps,
                 nonchords=[],modulation='none',development=value.get('development',True)
                     if type(value.get('development')) is bool else True,modal_collection='none') for ps in productions]
-        advanced=pick('advanced_harmony',domain,'harmony')
+        # Count the two musical decisions (standard or expanded vocabulary)
+        # separately from the number of expansion recipes. Enumerating more
+        # recipes must not crowd out the flexible form path in auto requests.
+        # First reserve the probability of a vocabulary. Split a recipe's
+        # mass between remaining in key and a feasible key change. Adding a
+        # second possible pivot must not make tonicization more probable.
+        weights=[max(1,len(domain)-1)*4] + [4]*(len(domain)-1)
+        if (count >= 12 and value.get('phrase_form','auto') in ('auto','evolving')
+                and not value.get('repetition_windows') and value.get('development') is not False
+                and value.get('phrase_interaction') != 'ostinato'):
+            from score_data_generator.notation.advanced_tonality import eligible_pivots
+            for index, recipe in enumerate(domain[1:], 1):
+                pivots=eligible_pivots(family=family,fifths=fifths,mode=mode,
+                    productions=recipe['productions'],parts=value.get('parts'))
+                if pivots:
+                    weights[index]=2
+                    domain.extend(dict(recipe, modulation=kind) for kind in pivots)
+                    weights.extend([2//len(pivots)]*len(pivots))
+        advanced=pick('advanced_harmony',domain,'harmony',weights=weights)
     from score_data_generator.notation.advanced_tonality import STYLES as ADVANCED_STYLES
     styles=(ADVANCED_STYLES if advanced is not None else
         ('tonal-instrumental-v1','guitar-pop-v1') if family=='fretted_guitar' else ('tonal-instrumental-v1',))
+    if advanced is not None and (evolving or joint_auto_advanced and advanced['modulation']!='none'):
+        styles=('chromatic-instrumental-v1',)
     if family!='grouped_piano' or 'phrase_interaction' in value:
         styles=tuple(s for s in styles if s!='strict-four-part-v1')
     if advanced is not None:
@@ -209,7 +237,8 @@ def resolve_functional_strategy(intent):
         expression=False
         receipts.append(dict(field='expression',origin='explicit_off',selected=False,domain=[False,True]))
     else:expression=pick('expression',(False,True),'expression',weights=(1,4))
-    accompaniment_domain=(('auto','offbeat_chords','sustained_chords') if meter==[3,4] else ACCOMPANIMENT) if family=='grouped_piano' and style!='strict-four-part-v1' else ('auto',) if family!='grouped_piano' else ('sustained_chords',)
+    accompaniment_domain=(ACCOMPANIMENT if family=='grouped_piano' and style!='strict-four-part-v1'
+        else ('auto',) if family!='grouped_piano' else ('sustained_chords',))
     accompaniment=pick('accompaniment', ('auto',) if value.get('accompaniment', 'auto') == 'auto' and style != 'strict-four-part-v1' else accompaniment_domain, 'texture')
     # 'auto' is a valid music-plan choice: its phrase choices are reconstructed
     # from addressed texture streams, never drawn during native rendering.
@@ -245,9 +274,20 @@ def resolve_functional_strategy(intent):
                 or variety['repetition_windows'] or 'piano_hand_plan' in value or 'fingering_plan' in value
                 or family == 'grouped_piano' and 'sustained_chords' not in variety['texture_palette']):
             raise ValueError('FUNCTIONAL_DIALOGUE_AUTHORITY_CONFLICT')
-        variety['phrase_interaction'] = pick('phrase_interaction', MODES, 'activity')
-    from score_data_generator.notation.role_motion import FORMS
-    variety['phrase_form']=pick('phrase_form',FORMS if development else ('unselected',),'structure')
+        interactions = tuple(m for m in MODES if not evolving or m != 'ostinato')
+        variety['phrase_interaction'] = pick('phrase_interaction', interactions, 'activity')
+    from score_data_generator.notation.role_motion import NAMED_FORMS, FORMS
+    from score_data_generator.notation.music_development import compatible_flexible_harmony
+    flexible = (family in ('grouped_piano','fretted_guitar','wind_string_trio','string_quartet')
+                and count >= 8 and 'selection_mode' in variety
+                and (advanced is None or compatible_flexible_harmony(dict(
+                    advanced_harmony=advanced, variety=dict(variety, phrase_form='evolving'),
+                    logical_family=family, music_style=style)))
+                and value.get('harmony','auto') == 'auto' and not variety['repetition_windows']
+                and variety.get('phrase_interaction') != 'ostinato')
+    forms = FORMS if flexible else NAMED_FORMS
+    variety['phrase_form']=pick('phrase_form',forms if development else ('unselected',),'structure',
+                               weights=(1,1,1,4) if flexible and development else None)
     variety=normalize_phrase(variety, role_policy=True)
     from score_data_generator.notation.musical_variety import FUNCTIONAL_POLICY
     raw=build_request(family,grade,root_seed=seed,meter=meter,policy_id=FUNCTIONAL_POLICY,
@@ -310,8 +350,10 @@ def resolve_functional_strategy(intent):
 
 
 def select_presentation(score, selection, presentation_seed):
-    """Filter the existing sampler's eligible profiles after music is fixed."""
-    from score_data_generator.notation.document_presentation import sample_presentation, PROFILES, PartLabelDisplay, LABEL_POLICY
+    """Resolve header and tempo independently, after music has been fixed."""
+    from score_data_generator.notation.document_presentation import (
+        sample_presentation, PartLabelDisplay, LABEL_POLICY, TEMPO_CONTENTS,
+        TempoPresentation, TEMPO_POLICY, BAR_TEMPO_POLICY)
     if selection is None or selection is False:
         return {},dict(origin='off',music_rng_consumed=False)
     if selection=='auto':options={}
@@ -323,7 +365,7 @@ def select_presentation(score, selection, presentation_seed):
         raise ValueError('AUTOMATIC_MUSIC_LABEL_SELECTION')
     if tempo is not None and tempo is not False and type(tempo) is not str:
         raise ValueError('AUTOMATIC_MUSIC_TEMPO_SELECTION')
-    pool=list(PROFILES)
+    pair=None
     if labels not in ('auto',None,False):
         if type(labels) is str and labels in ('full','abbreviated','none'):
             pair=(labels,labels)
@@ -331,23 +373,15 @@ def select_presentation(score, selection, presentation_seed):
             part=PartLabelDisplay.from_mapping(dict(policy_id=LABEL_POLICY,**labels))
             pair=part.first_system,part.subsequent_systems
         else:raise ValueError('AUTOMATIC_MUSIC_LABEL_SELECTION')
-        pool=[p for p in pool if PROFILES[p][:2]==pair]
-        # full/full is legal in the existing label component but not a sampler
-        # profile. Select its tempo from the existing pool then bind that exact
-        # explicit label component; there is no second random draw.
-        if not pool:pool=list(PROFILES)
-    else:pair=None
-    if tempo not in ('auto',None,False):
-        if tempo not in ('text_and_metronome','metronome_only','text_only'):
-            raise ValueError('AUTOMATIC_MUSIC_TEMPO_SELECTION')
-        matched=[p for p in pool if PROFILES[p][2]==tempo]
-        if matched:pool=matched
-    receipt=sample_presentation(score,presentation_seed,profile_names=pool)
+    if tempo not in ('auto',None,False) and tempo not in TEMPO_CONTENTS:
+        raise ValueError('AUTOMATIC_MUSIC_TEMPO_SELECTION')
+    receipt=sample_presentation(score,presentation_seed,
+        auto_labels=labels=='auto',auto_tempo=tempo=='auto')
     components=deepcopy(receipt['concrete_page_components'])
-    if labels is None or labels is False:components.pop('part_label_display',None)
-    elif pair is not None:components['part_label_display']=dict(policy_id=LABEL_POLICY,first_system=pair[0],subsequent_systems=pair[1])
-    if tempo is None or tempo is False:components.pop('tempo_presentation',None)
-    elif tempo!='auto':components['tempo_presentation']=dict(policy_id='initial-tempo-presentation-v1',content=tempo,horizontal_anchor='staff_start')
+    if pair is not None:
+        components['part_label_display']=PartLabelDisplay(LABEL_POLICY,*pair).as_mapping()
+    if tempo not in ('auto', None, False):
+        components['tempo_presentation']=TempoPresentation(TEMPO_POLICY,tempo,'staff_start').as_mapping()
     if 'piano_engraving' in options or 'adaptive_staff_gap' in options:
         if score.family != 'piano_grand_staff':
             raise ValueError('AUTOMATIC_MUSIC_PIANO_ENGRAVING_CONTEXT')
@@ -375,9 +409,11 @@ def select_presentation(score, selection, presentation_seed):
     if 'sustain_notation' in options:
         from score_data_generator.notation.sustain_carriers import SustainNotation
         components['sustain_notation'] = SustainNotation.from_mapping(options['sustain_notation']).as_mapping()
-    if (score.composition_strategy is not None and score.composition_strategy.selection.policy_id in ('instrumental-section-strategy-v1',)
-            and 'tempo_presentation' in components and len(score.time_controls)>1):
-        components['tempo_presentation'].update(policy_id='bar-anchored-tempo-presentation-v1',
+    if ('tempo_presentation' in components and score.composition_strategy is not None
+            and score.composition_strategy.selection.policy_id == 'instrumental-section-strategy-v1'
+            and score.musical is not None and score.musical.tempo_timeline is not None
+            and score.musical.tempo_timeline.policy_id == 'bar-boundary-tempo-v2'):
+        components['tempo_presentation'].update(policy_id=BAR_TEMPO_POLICY,
             horizontal_anchor='bar_start_or_staff_start',overrides=[])
     return components,{**receipt,'explicit_locks':deepcopy(options),'concrete_page_components':components}
 
@@ -389,37 +425,77 @@ def compile_automatic_plan(binding, selection, *, sibling_pages=None, candidates
 
 
 def _compile_automatic_plan(binding, selection, *, sibling_pages=None, candidates=None):
+    from score_data_generator.contracts import canonical_json_bytes
     from .generation_plan import compile_generation_plan
-    from .page_target import fixed_music_reflow
+    from .page_target import fixed_music_reflow, pressure_candidates
     from score_data_generator.composition.general import compose_general
     resolved=selection if isinstance(selection,ResolvedMusicRequest) else resolve_request(selection)
-    base=fixed_music_reflow(compile_generation_plan(binding,resolved.request),resolved.primary_pages,
+    source_plan=compile_generation_plan(binding,resolved.request)
+    base=fixed_music_reflow(source_plan,resolved.primary_pages,
         sibling_pages=sibling_pages,candidates=candidates)
     score,_=compose_general(base.request(base.parents[0]))
     components,presentation=select_presentation(score,resolved.presentation,resolved.presentation_seed)
     request=deepcopy(resolved.request)
-    request['families'][0]['music']['page_layout'].update(components)
-    if 'sustain_notation' in components and base.parents[0].get('score_views'):
-        music = request['families'][0]['music']
+    music = request['families'][0]['music']
+    music['page_layout'].update(components)
+    if base.parents[0].get('score_views'):
+        # A TAB-specific page can be derived before the document draw. Keep
+        # its own placement rules and inherit the same optional heading and
+        # tempo as standard, unless the view supplied its own component.
+        if 'page_layout' in music['views']:
+            for key in ('part_label_display', 'tempo_presentation'):
+                if key in components:
+                    music['views']['page_layout'].setdefault(key, deepcopy(components[key]))
         current = music['views'].get('page_components', {'policy_id':'view-page-components-v1','overrides':[]})
-        representations = sorted({v.get('notation_representation','standard') for v in base.parents[0]['score_views']})
-        music['views']['page_components'] = {'policy_id':current['policy_id'], 'overrides':[
-            *current['overrides'], *[{'notation_representation':r,
-                'components':{'sustain_notation':components['sustain_notation']}} for r in representations]]}
+        views = base.parents[0]['score_views']
+        representations = sorted({v.get('notation_representation','standard') for v in views})
+        overrides = {k:components[k] for k in ('sustain_notation',) if k in components}
+        # A single-page extracted part has its own full first heading. Do not
+        # remove identifiers on later pages, changing rosters, TAB or SATB.
+        if (len(score.parts)>1 and score.ensemble_context is None
+                and 'labels' in presentation.get('decisions', {})
+                and representations == ['standard']
+                and all(v.get('part_index') and v['page_count']==1 for v in views)
+                and 'part_label_display' not in music['views'].get('page_layout', {})
+                and not any('part_label_display' in r['components'] for r in current['overrides'])):
+            from score_data_generator.notation.document_presentation import PartLabelDisplay, LABEL_POLICY
+            overrides['part_label_display'] = PartLabelDisplay(LABEL_POLICY,'full','none').as_mapping()
+            presentation['part_label_override'] = deepcopy(overrides['part_label_display'])
+        if overrides:
+            music['views']['page_components'] = {'policy_id':current['policy_id'], 'overrides':[
+                *current['overrides'], *[{'notation_representation':r,
+                    'components':deepcopy(overrides)} for r in representations]]}
+    original = next((row['original'] for row in resolved.choices
+                     if row['field'] == 'public_conditions' and 'original' in row), None)
     if type(resolved.presentation) is dict and 'tab_presentation' in resolved.presentation:
         from score_data_generator.notation.view_page_components import add_tab_selection
-        original = next((row['original'] for row in resolved.choices
-                         if row['field'] == 'public_conditions' and 'original' in row), None)
         if original is not None:
             options = original.get('presentation')
             if type(options) is not dict or 'tab_presentation' not in options:
                 presentation['default_tab_presentation'] = presentation['explicit_locks'].pop('tab_presentation')
         request['families'][0]['music'] = add_tab_selection(
             request['families'][0]['music'], resolved.presentation['tab_presentation'])
-    projected=compile_generation_plan(binding,request)
+    # Only an omitted/auto document target may use inferred source pressure.
+    # A supplied candidate map is the sole partition authority.
+    rebalanced = False
+    if candidates is None and original is not None and original.get('primary_pages', 'auto') == 'auto':
+        previous = base.parents[0]['print_page_layout']['document_context']['candidates']
+        preferred = pressure_candidates(score, previous)
+        if preferred != previous:
+            candidates = {'full_score': preferred}
+            rebalanced = True
+    # Presentation disabled is a common source-only request. Reuse just this
+    # call's validated plan when the concrete input bytes did not change.
+    same_request = canonical_json_bytes(request) == canonical_json_bytes(resolved.request)
+    projected=source_plan if same_request else compile_generation_plan(binding,request)
     if (base.parents[0]['score_id'],base.parents[0]['seed']) != (projected.parents[0]['score_id'],projected.parents[0]['seed']):
         raise ValueError('AUTOMATIC_MUSIC_PRESENTATION_CHANGED_MUSICAL_IDENTITY')
-    plan=fixed_music_reflow(projected,resolved.primary_pages,sibling_pages=sibling_pages,candidates=candidates)
+    plan=base if same_request and not rebalanced else fixed_music_reflow(
+        projected,resolved.primary_pages,sibling_pages=sibling_pages,candidates=candidates)
+    for row in resolved.choices:
+        if (row['field'] == 'max_pages_per_parent' and row['origin'] == 'physical_document'
+                and plan.content['budgets']['max_pages_per_parent'] != row['selected']):
+            raise ValueError('AUTOMATIC_PHYSICAL_PAGE_LIMIT')
     report=resolved.as_mapping()|dict(presentation_receipt=presentation,
         concrete_request=request,music_source_semantic_sha256=score.semantic_sha256,
         plan_id=plan.plan_id,native_observation='NOT_RUN',distribution='NOT_COMPUTED')

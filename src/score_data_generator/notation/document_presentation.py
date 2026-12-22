@@ -32,16 +32,75 @@ def profile_projection(name, *, include_tempo=True):
         result['tempo_presentation']=TempoPresentation(TEMPO_POLICY,content,'staff_start').as_mapping()
     return result
 
-def sample_presentation(score, presentation_seed, *, profile_names=None):
-    """Finite qualified-source selection, with a separate immutable style seed."""
+def _label_domain(score):
+    """Whole-document choices, resolved against actual original part order."""
+    instruments = tuple(part.instrument_id for part in score.parts)
+    named = ('full', 'abbreviated')
+    opening = ('full', 'none')
+    if score.ensemble_context is not None:
+        return 'changing_ensemble', (named,), (1,)
+    if score.view_projection is not None:
+        return 'projected_view', (named,), (1,)
+    if len(instruments) == 1:
+        return 'solo', (('none', 'none'), opening), (4, 1)
+    if instruments == ('violin', 'violin', 'viola', 'cello'):
+        return 'standard_quartet', (named, opening), (4, 1)
+    # Including unusual string order, repeated instruments, mixed forces
+    # and vocal accompaniment. Never identify a staff by its position alone.
+    return 'ensemble', (named,), (1,)
+
+
+def _automatic_presentation(score, seed, auto_labels, auto_tempo):
+    from .rule_sampling import choose
+
+    context, pairs, weights = _label_domain(score)
+    address = ['document-style', seed, score.seed, context]
+    components, decisions = {}, {}
+    if auto_labels:
+        pair = choose([*address, 'labels'], pairs, weights=weights)
+        components['part_label_display'] = PartLabelDisplay(LABEL_POLICY, *pair).as_mapping()
+        decisions['labels'] = dict(domain=[list(p) for p in pairs], weights=list(weights),
+                                   selected=list(pair))
+    if auto_tempo:
+        # A bar timeline has its own mandatory placement and overrides.
+        # Do not convert a technique direction or an unworded tempo into
+        # a second tempo, or synthesize words the caller never selected.
+        controls = score.time_controls
+        if (len(controls) == 1 and controls[0].kind == 'tempo'
+                and getattr(controls[0], 'scope', None) == 'global'
+                and controls[0].text and controls[0].text.strip()
+                and getattr(controls[0], 'metronome_bpm', None) is not None
+                and not (score.musical and score.musical.tempo_timeline)):
+            contents = ('text_and_metronome',)
+            if context == 'solo':
+                contents += ('text_only', 'metronome_only')
+            content = choose([*address, 'tempo'], contents)
+            components['tempo_presentation'] = TempoPresentation(
+                TEMPO_POLICY, content, 'staff_start').as_mapping()
+            decisions['tempo'] = dict(domain=list(contents), selected=content)
+        else:
+            decisions['tempo'] = dict(origin='source_controls')
+    return dict(identity=dict(source_semantic_sha256=score.semantic_sha256,
+                              presentation_seed=seed, address=address),
+                label_context=context, decisions=decisions,
+                concrete_page_components=components,
+                music_rng_consumed=False, distribution='NOT_COMPUTED')
+
+
+def sample_presentation(score, presentation_seed, *, profile_names=None,
+                        auto_labels=True, auto_tempo=True):
+    """Select by document context, or draw from an explicitly named style pool."""
     from score_data_generator.core.score import Score
     if type(score) is not Score or type(presentation_seed) is not int or not 0<=presentation_seed<2**63:
         raise ValueError('DOCUMENT_PRESENTATION_SAMPLER_SOURCE_OR_SEED')
     score.validate()
-    # Optional headers do not carry instrument-change or section instructions.
-    # Their visibility is independent of the number of semantic parts.
-    recommended=tuple(PROFILES)
-    pool=recommended if profile_names is None else profile_names
+    if type(auto_labels) is not bool or type(auto_tempo) is not bool:
+        raise ValueError('DOCUMENT_PRESENTATION_SAMPLER_AXES')
+    if profile_names is None:
+        return _automatic_presentation(score, presentation_seed, auto_labels, auto_tempo)
+    if not auto_labels or not auto_tempo:
+        raise ValueError('DOCUMENT_PRESENTATION_SAMPLER_DUAL_AUTHORITY')
+    pool=profile_names
     if (type(pool) not in (tuple,list) or not pool or len(set(pool))!=len(pool)
             or any(type(name) is not str or name not in PROFILES for name in pool)
             ):

@@ -67,11 +67,17 @@ def validate_source(source):
     from score_data_generator.notation.metric_rhythm import pickup_selected
     pickup = pickup_selected(source)
     music_context = None
+    from score_data_generator.notation.tonal_grammar import selected as tonal_selected
     if selected['policy'].get('sampling', {}).get('prepared_suspension_policy') is not None:
         grammar = source['grammar_plan']['policy']
         music_context = dict(instrumentation=source['instrumentation'],
             concert_fifths=[first['concert_key_fifths']],
             grammar={k: grammar[k] for k in ('mode','minor_policy','key_changes')})
+    elif tonal_selected(selected['policy']):
+        # Every functional form checks the spelling of a 4–3 suspension.
+        # Rebuild this from the grammar; never infer a default major scale.
+        grammar = source['grammar_plan']['policy']
+        music_context = dict(grammar={k: grammar[k] for k in ('mode','minor_policy')})
     expected = _expected_plan(selected['policy'], kind, count, meter, voices,
         pickup=pickup, music_context=music_context)
     require(selected == expected, 'SCORE_VARIATION_RECONSTRUCTED_PLAN')
@@ -105,7 +111,6 @@ def validate_source(source):
             music['grammar'] = {'metric_rhythm': {'policy_id': grammar['metric_rhythm']['policy_id']},
                 'pickup_duration': [duration['numerator'], duration['denominator']],
                 'meter_timeline': grammar['meter_timeline']}
-        from score_data_generator.notation.tonal_grammar import selected as tonal_selected
         if tonal_selected(selected):
             grammar = source['grammar_plan']['policy']
             music['concert_fifths'] = [first['concert_key_fifths']]

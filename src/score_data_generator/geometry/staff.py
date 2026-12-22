@@ -240,7 +240,12 @@ def staff_coordinate(
         return frame
     spacing = y_at_x(surface.local_spacing_px, center_px[0])
     displacement = float(frame["signed_distance_px"])
-    if abs(displacement) > surface.valid_normal_distance_px:
+    # Subtracting two frame coordinates and deriving spacing from adjacent
+    # lines can round opposite ways on a closed boundary. Account only for
+    # floating point roundoff, never a fraction of a pixel or a staff space.
+    radius = surface.valid_normal_distance_px
+    rounding = 16 * math.ulp(max(1., abs(center_px[1]), abs(displacement), radius))
+    if abs(displacement) > radius + rounding:
         return {**frame, "status": "INVALID_OUTSIDE_VALID_TUBE"}
     return {
         **frame, "staff_surface_id": surface.surface_id,

@@ -3,11 +3,14 @@
 Pure plan/edge mathematics. No events, optimizer, render calls or task paths.
 Historical selections never enter this owner.
 """
+from array import array
 from fractions import Fraction
+from math import prod
 
 POLICY = 'rule-sampled-varied-tonal-music-v3'
 ALGORITHM = 'global-phrase-role-voice-leading-v1'
-FORMS = ('statement_response_return', 'contrast_return', 'build_release')
+NAMED_FORMS = ('statement_response_return', 'contrast_return', 'build_release')
+FORMS = (*NAMED_FORMS, 'evolving')
 MOVING = ('lead', 'counterline', 'moving_inner')
 
 
@@ -18,6 +21,71 @@ def selected(value):
 def purposes(selection, count):
     from .musical_variety import options
     name = options(selection)['phrase_form']
+    if name == 'evolving':
+        from .music_development import flexible_boundaries
+        from .selection_law import draw, laws_for, mode_for
+        from .rule_sampling import address
+        if not flexible_boundaries(selection) or not 8 <= count <= 128:
+            raise ValueError('EVOLVING_FORM_REQUIRES_UNLOCKED_SPANS')
+        law, = laws_for(mode_for(selection), selection['root_seed'], 'form', ('span',))
+        # Draw the number of destinations first. A longer route does not
+        # get more weight just because it admits more partitions.
+        sizes = tuple(range(max(2, (count+31)//32), min(16, count//2)+1))
+        size = draw(law, address(selection, 'structure', 'destinations'), sizes,
+                    costs=[abs(3*n-count) for n in sizes])
+        # Begin in motion or hint at the theme before revealing its original
+        # shape. Both gestures consume real bars. No future section reference
+        # is needed, since the two statements use one latent motif.
+        # There is no previous gesture to favour at this point. In particular
+        # the number of spans is not evidence for an obligatory exposition.
+        first = draw(
+            law, address(selection, 'structure', 'opening'),
+            ('exposition', 'introduction', 'development', 'transition'))
+        # A developmental opening may remain a process (no literal theme),
+        # or reveal the latent theme only after several changing fragments.
+        # Pick that fact separately from the number of admissible positions.
+        reveal = 0 if first == 'exposition' else None
+        if reveal is None and size > 2 and draw(law, address(selection, 'structure', 'literal_theme'),
+                                   (True, False), costs=(0, 6)):
+            domain = tuple(range(1, size-1))
+            reveal = draw(law, address(selection, 'structure', 'theme_entry'), domain,
+                          costs=[2*(i-1) for i in domain])
+        route = [first]
+        for step in range(1, size-1):
+            if step == reveal:
+                route.append('exposition')
+                continue
+            previous = route[-1]
+            choices = ['contrast', 'development']
+            if 'exposition' in route:
+                choices.append('response')
+            if previous in ('development', 'transition', 'contrast', 'response'):
+                choices.append('climax')
+            if reveal is not None and step > reveal + 1:
+                choices.append('return')
+            if step+2 < size:
+                choices.append('transition')
+            if previous in ('climax','return'):
+                choices = ['contrast','transition','development']
+                if 'exposition' in route:
+                    choices.append('response')
+            costs = [5*int(x == previous) + 3*int(x in route)
+                     + 3*int(step == size-2 and x not in ('return','climax'))
+                     for x in choices]
+            route.append(draw(law, address(selection, 'structure', 'next_purpose', *route),
+                              choices, costs=costs))
+        # The final harmonic landing need not have a separate closing
+        # section. A literal return recalls the exposition, and an answer
+        # can leave the dominant open without appending a stock coda.
+        endings = ['closure', 'contrast']
+        if reveal is not None:
+            endings.append('response')
+        if reveal is not None and len(route) > reveal + 1 and route[-1] != 'return':
+            endings.append('return')
+        ending = draw(law, address(selection, 'structure', 'ending', *route),
+                      endings, costs=[5*int(x==route[-1]) + int(x=='contrast')
+                                      for x in endings])
+        return [*route, ending]
     if name == 'statement_response_return':
         return ['exposition', 'response', 'return', 'closure']
     if name == 'contrast_return':
@@ -209,6 +277,357 @@ def layer_history_canonicalizer(future):
     def row_value(row):
         return canonical_history((row,), domains)[0]
     return lambda state: tuple(row_value(row) for row in state)
+
+
+def _suffix_keys(layers, laws):
+    """Equal keys admit identical legal suffixes with identical edge weights.
+
+    Count only future, unheld attacks on this lane up to its next weighted
+    attack. Holding a pitch does not advance any repetition counter. A run
+    resets or saturates in three attacks. An alternating pair also needs
+    the first attack to replace the older pitch. Hard fields never expire.
+    """
+    from functools import lru_cache
+    ahead, horizons = {}, []
+    for attacks, law in zip(reversed(layers), reversed(laws), strict=True):
+        horizons.append(dict(ahead))
+        for lane, (duration, _, held) in attacks.items():
+            if held:
+                continue
+            if law != 'free':
+                ahead[lane] = 0, Fraction()
+            elif lane in ahead:
+                n, span = ahead[lane]
+                ahead[lane] = n+1, span+duration
+    horizons.reverse()
+
+    def bind(index):
+        horizon = horizons[index]
+
+        def visible(row):
+            if len(row) <= 6 or row[0] not in horizon:
+                return row[:6]
+            n, span = horizon[row[0]]
+            if n == 0:
+                return row
+            older, run, cycle, elapsed = row[6]
+            if n >= 4:
+                older, cycle = None, 0
+            if n >= 3:
+                run = 1
+            elapsed = min(elapsed, max(Fraction(), Fraction(1, 2)-span))
+            return row[:6]+((older, run, cycle, elapsed),)
+
+        # The same spelling, release and fractional memory participate in
+        # many different combinations. Intern *after* the equivalence test.
+        # Values are immutable and labels never change during this layer.
+        # A full table falls back to the disjoint tuple representation.
+        labels = {}
+        @lru_cache(maxsize=4096)
+        def key(row):
+            fields = visible(row)
+            if len(labels) < 1024:
+                return labels.setdefault(fields, len(labels))
+            return labels.get(fields, fields)
+
+        def state_key(state):
+            return tuple(key(row) for row in state[0]), state[1]
+        # A simultaneous attack can label each resolved lane just once.
+        state_key.lane = key
+        return state_key
+    return bind
+
+
+class _JointAttacks:
+    """Operation-local memo for one wide simultaneous attack.
+
+    A sparse 4096-edge cache can saturate after just a few dozen distinct
+    pitch combinations. Thousands of histories still repeat those exact
+    base transitions. Store 32-bit references to *neutral* successors and
+    their costs, then reconstruct the incoming history separately. Never
+    deduplicate candidate paths or omit a coverage state from either key.
+    """
+    def __init__(self, width, advance, layer, rewrite):
+        self.width = width
+        self.advance = advance
+        self.layer = layer
+        self.rewrite = rewrite
+        self.tables = {}
+        self.columns = {}
+        self.numbers = {}
+        self.values = []
+        self.current = None
+        self.reducer = None
+        self.resolved = {}
+        self.lane_ids = {}
+        self.lane_indices = []
+
+    def bind(self, state, reduce_row):
+        if self.current is not state or self.reducer is not reduce_row:
+            self.current = state
+            self.reducer = reduce_row
+            lanes, coverage = state
+            self.old = {row[0]: row for row in lanes}
+            self.base = (tuple(row[:6] for row in lanes), coverage)
+            self.resolved.clear()
+            self.table = self.tables.get(self.base)
+            # <= 512 KiB of dense cells. When full, compute normally.
+            if self.table is None and len(self.tables) < min(1024, 131072 // self.width):
+                self.table = self.tables[self.base] = array('I', [0]) * self.width
+
+    def prepared(self, state, candidates, reduce_row, key_of):
+        """Reuse only a complete neutral row in the original candidate order.
+
+        The first walk still computes the hard conditions in order. A zero
+        means unseen or uncacheable, 1 is a proven hard rejection. Empty
+        and repeated columns must never turn into missing proposal paths.
+        """
+        if type(candidates) is not tuple or len(candidates) != self.width:
+            return None
+        if len(self.columns) != self.width or tuple(self.columns) != candidates:
+            return None
+        self.bind(state, reduce_row)
+        if self.table is None or 0 in self.table or self.lane_indices is None:
+            return None
+        # Intern the unchanged row fields once per template, avoiding
+        # repeated hashing of the same release fractions in every chord.
+        while len(self.lane_indices) < len(self.values):
+            rows, _ = self.values[len(self.lane_indices)]
+            if len(rows) > 16 or len(self.lane_ids) + len(rows) > 1024:
+                self.lane_indices = None
+                self.lane_ids.clear()
+                return None
+            self.lane_indices.append(tuple(self.lane_ids.setdefault(row, len(self.lane_ids))
+                                           for row in rows))
+        return self._edges(key_of.lane)
+
+    def _resolve(self, row):
+        old = self.old.get(row[0])
+        updated, delta = self.rewrite(old, row) if old is not None else (row, 0)
+        return (self.reducer(self.layer, updated) if self.reducer else updated), delta
+
+    def _edges(self, lane_key):
+        # Local to a single incoming history. Never fold different costs
+        # or discard multiplicity when two columns reach the same key.
+        resolved = [None] * len(self.lane_ids)
+        values = self.values
+        indices = self.lane_indices
+        for index, code in enumerate(self.table):
+            if code == 1:
+                continue
+            template = (code >> 16) - 1
+            rows, coverage = values[template]
+            cost = code & 65535
+            result = []
+            labels = []
+            for pos, ordinal in enumerate(indices[template]):
+                item = resolved[ordinal]
+                if item is None:
+                    updated, delta = self._resolve(rows[pos])
+                    item = resolved[ordinal] = updated, delta, lane_key(updated)
+                updated, delta, label = item
+                result.append(updated)
+                labels.append(label)
+                cost += delta
+            yield index, ((tuple(result), coverage), cost, (tuple(labels), coverage))
+
+    def move(self, state, choice, reduce_row):
+        self.bind(state, reduce_row)
+        table = self.table
+        slot = self.columns.get(choice)
+        if slot is None and len(self.columns) < self.width:
+            slot = self.columns[choice] = len(self.columns)
+        code = table[slot] if table is not None and slot is not None else 0
+        if code == 1:
+            return None
+        if code:
+            rows, coverage = self.values[(code >> 16) - 1]
+            cost = code & 65535
+        else:
+            value = self.advance(self.base, choice, self.layer)
+            if value is None:
+                if table is not None and slot is not None:
+                    table[slot] = 1
+                return None
+            (lanes, coverage), cost = value
+            # Existing lanes have their history replaced by rewrite. A
+            # newly entering lane must keep its original initial history.
+            rows = tuple(row[:6] if row[0] in self.old else row for row in lanes)
+            if table is not None and slot is not None and type(cost) is int and 0 <= cost <= 65535:
+                key = rows, coverage
+                number = self.numbers.get(key)
+                if number is None and len(self.values) < 1024:
+                    self.values.append(key)
+                    number = self.numbers[key] = len(self.values)
+                if number is not None:
+                    table[slot] = (number << 16) | cost
+
+        # One lane usually has only 4-7 possible pitches, even when
+        # hundreds of joint chords share this predecessor.
+        result = []
+        for row in rows:
+            item = self.resolved.get(row)
+            if item is None:
+                item = self._resolve(row)
+                if len(self.resolved) < 1024:
+                    self.resolved[row] = item
+            updated, delta = item
+            result.append(updated)
+            cost += delta
+        return (tuple(result), coverage), cost
+
+
+def factor_repetition_memory(advance, groups, future, *, suffix_only=False):
+    """Factor a fixed-lane graph without merging paths or their masses.
+
+    A layer's legal keys, release, motion, chord and coverage costs can be
+    computed on the six musical fields of every lane. Only history_edge
+    reads the seventh field. Replace its neutral contribution separately
+    for each lane and restore the exact successor used by the sampler.
+    Each caller supplies its own advance and independently built domains.
+
+    A strict-register graph can also contain multi-leaf chord attacks.
+    Only support and bass rows carry repetition memory in this graph.
+    In suffix-only mode keep the literal evaluator (including every chord
+    lane) and expose just the equivalence of future repetition charges.
+    """
+    from functools import lru_cache
+    layers, widths = [], []
+    for group in groups:
+        attacks, width = {}, {}
+        for voice, role, duration, context, domain in group:
+            if suffix_only and role not in ('support', 'bass'):
+                continue
+            if role not in ('support','bass') or not domain or not domain[0].leaves:
+                return advance
+            lane = domain[0].leaves[0][0]
+            identity = voice + ':' + lane
+            if (identity in attacks or any(len(c.leaves)!=1 or c.leaves[0][0]!=lane for c in domain)):
+                return advance
+            attacks[identity] = (duration,*context)
+            width[identity] = len(domain)
+        layers.append(attacks)
+        widths.append(width)
+    if not layers:
+        return advance
+    if suffix_only:
+        if any(layers):
+            advance.role_suffix_keys = lambda laws: _suffix_keys(layers, laws)
+        return advance
+
+    def bind(index):
+        attacks = layers[index]
+        canonicalize = layer_history_canonicalizer(future[index])
+        @lru_cache(maxsize=4096)
+        def rewrite(old, row):
+            if row[0] not in attacks:
+                return canonicalize((old,))[0], 0
+            duration, role, held = attacks[row[0]]
+            new = row[1:4]
+            memory, cost = history_edge(old, new, duration, role, held=held)
+            _, neutral = history_edge(old[:6], new, duration, role, held=held)
+            return canonicalize((row[:6]+(memory,),))[0], cost-neutral
+        return rewrite
+
+    index = current = joint = None
+    tables = {}
+    def step(state, choice, layer, reduce_row=None):
+        nonlocal index, current, rewrite, base, old, table, retained, joint
+        if index != layer:
+            index = layer
+            current = None
+            tables.clear()
+            retained = 0
+            rewrite = bind(layer)
+            width = prod(widths[layer].values())
+            joint = _JointAttacks(width, advance, layer, rewrite) if 32 <= width <= 1024 else None
+        if joint is not None:
+            return joint.move(state, choice, reduce_row)
+        if current is not state:
+            current = state
+            lanes, coverage = state
+            old = {row[0]:row for row in lanes}
+            base = (tuple(row[:6] for row in lanes), coverage)
+            table = tables.get(base)
+            if table is None:
+                table = {}
+                if len(tables) < 1024:
+                    tables[base] = table
+        if choice in table:
+            value = table[choice]
+        else:
+            value = advance(base, choice, layer)
+            if retained < 4096:
+                table[choice] = value
+                retained += 1
+        if value is None:
+            return None
+        (lanes, coverage), cost = value
+        result = []
+        for row in lanes:
+            previous = old.get(row[0])
+            if previous is not None:
+                row, delta = rewrite(previous, row)
+                cost += delta
+            result.append(reduce_row(layer, row) if reduce_row else row)
+        return (tuple(result), coverage), cost
+    rewrite = base = old = table = None
+    retained = 0
+    def prepared(state, candidates, layer, reduce_row, key_of):
+        if layer != index or joint is None:
+            return None
+        return joint.prepared(state, candidates, reduce_row, key_of)
+    step.prepared = prepared
+    step.free_suffix_keys = lambda laws: _suffix_keys(layers, laws)
+    step.repetition_proposal = lambda: _repetition_proposal(step, layers, widths)
+    return step
+
+
+def _repetition_proposal(literal, attacks, widths):
+    """A lower envelope of the fixed-lane repetition cost, never a pitch filter.
+
+    The next step still sees every current note and harmonic obligation. Keep
+    three attacks' worth of duration, a first alternation and moves up to
+    a perfect fifth in either direction. Longer run lengths,
+    jumps back to older pitches and repeated AB cycles are charged at draw
+    time. All three penalties are monotone on each lane. Ties leave time
+    and memory unchanged. This proposal alone is not the target distribution.
+    """
+    from functools import lru_cache
+
+    # A sixteenth after a long repeated pitch does not erase that pitch's
+    # duration. Bound by the actual three most recent attacks on this lane.
+    # This adds no per-path dimension. Neither ties nor rests advance it.
+    previous = {}
+    spans = []
+    for group in attacks:
+        span = {}
+        for lane, (duration, _, held) in group.items():
+            if not held:
+                prior = previous.get(lane, ())
+                span[lane] = duration + sum(prior)
+                previous[lane] = (duration, *prior[:1])
+        spans.append(span)
+
+    @lru_cache(maxsize=4096)
+    def reduce_row(j, row):
+        attack = attacks[j].get(row[0])
+        # In a narrow register the same key can be compulsory for much
+        # of the phrase. Retaining the full incoming memory here avoids a
+        # rejection penalty for every such attack across the whole piece.
+        if not attack or attack[2] or len(row) == 6 or widths[j][row[0]] <= 2:
+            return row
+        older, run, cycle, elapsed = row[6]
+        if older is not None and abs(row[1] - older[0]) > 7:
+            older = None
+            cycle = 0
+        return row[:6] + ((older, min(run, 3), min(cycle, 1), min(elapsed, spans[j][row[0]])),)
+
+    def step(state, choice, j):
+        return literal(state, choice, j, reduce_row)
+    step.prepared_proposal_row = lambda state, candidates, j, key_of: (
+        literal.prepared(state, candidates, j, reduce_row, key_of))
+    return step
 
 
 def transform_packet(material, rests, transform, span, *, limit):

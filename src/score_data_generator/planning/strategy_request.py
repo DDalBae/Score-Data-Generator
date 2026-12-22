@@ -5,6 +5,18 @@ PROCEDURAL_FORMS = ('binary', 'ternary', 'rondo', 'theme_variations', 'through_c
 PROCEDURAL_DENSITIES = dict(D1='sparse', D2='medium', D3='medium', D4='dense', D5='dense')
 
 
+def _body_pages(family, bars, grade, *, functional):
+    """Estimate printable run length, independent of the music seed.
+
+    A lightly scored 12-bar piano piece can use four to six systems on
+    one page. Other resources and dense piano keep the conservative target.
+    """
+    if family == 'grouped_piano' and grade in ('D1','D2'):
+        return (bars+11)//12
+    return min(4 if functional else 8, (bars+7)//8 *
+               (2 if not functional and family == 'string_quartet' else 1))
+
+
 def _view_presentation(family, options):
     """Use one printed six-string profile after either music strategy resolves."""
     if family != 'fretted_guitar' or (options != 'auto' and type(options) is not dict):
@@ -117,6 +129,7 @@ def resolve_request(value):
     fields.add('selection_mode')
     fields.add('phrase_interaction')
     fields.add('surface_policy')
+    fields.add('development_scope')
     fields.add('occurrence_plan')
     fields |= {'instrumental_polyphony', 'section_strategy_pattern'}
     fields |= {'ensemble', 'preset', 'technique_state_plan', 'ensemble_context', 'ensemble_views', 'navigation', 'key_changes'}
@@ -142,13 +155,29 @@ def resolve_request(value):
     def equal(a, b):
         return type(a) is type(b) and a == b
 
+    # The per-ensemble streams below are resolved after the capability draw.
+    # Keep early specialised routes and shared controls (tempo, layout) out
+    # of this address. In particular labels and printable page counts do not
+    # change metre, key or the amount of ornamentation.
+    ensemble_stream = ()
+
+    def musical_address(axis, key):
+        return [policy, seed, axis, key, *ensemble_stream]
+
     def pick(key, domain, axis):
         domain = tuple(domain)
         if not domain:
             raise ValueError('PROCEDURAL_EMPTY_DOMAIN:' + key)
         raw = value.get(key, missing)
         original_raw = original_value.get(key, missing)
-        address = [policy, seed, axis, key]
+        address = (musical_address(axis, key) if key in
+                   ('meter', 'beat_groups', 'concert_fifths', 'tuplet')
+                   else [policy, seed, axis, key])
+        if key == 'composition_strategy' and independent and automatic(raw):
+            # Couple only the organization draw to musical resources. A layout,
+            # staff label, part ID or a performance tempo cannot reroll it.
+            address += [value.get('family'), value.get('preset'), value.get('instrument'),
+                        [[p['instrument_id'], p['role']] for p in value.get('parts') or ()]]
         selected = choose(address, domain) if automatic(raw) else raw
         if not any((equal(selected, item) for item in domain)):
             raise ValueError('PROCEDURAL_EXPLICIT_CONDITION:' + key)
@@ -167,6 +196,17 @@ def resolve_request(value):
     if value.get('preset') == 'rock_pop_fullkit':
         from .musical_request import resolve_band_request
         return resolve_band_request(value, seed, receipts, pick)
+    if value.get('family') in ('sustained_piano', 'two_voice_drum_kit'):
+        from .rhythmic_request import resolve_rhythmic_request
+        return resolve_rhythmic_request(value, seed, receipts, pick)
+    scope = value.pop('development_scope', 'shared' if locked('composition_strategy') else 'independent')
+    if scope not in ('shared', 'independent'):
+        raise ValueError('MUSIC_DEVELOPMENT_SCOPE')
+    independent = scope == 'independent'
+    receipts.append(dict(field='development_scope', selected=scope,
+                         origin='explicit' if original_value.get('development_scope','auto') != 'auto' else 'derived',
+                         authority='automatic strategy address and instrumental section development; '
+                                   'functional phrase development has its own form and family streams'))
     from score_data_generator.notation.selection_law import MODES
     value['selection_mode'] = pick('selection_mode', MODES, 'selection_law')
     from score_data_generator.notation.instrument_techniques import SHARED_STATE_POLICY, BOWED_STRINGS, MUTED_BRASS
@@ -184,6 +224,7 @@ def resolve_request(value):
     if locked('beat_groups') and (type(value['beat_groups']) is not list or any((type(n) is not int for n in value['beat_groups']))):
         raise ValueError('PROCEDURAL_BEAT_GROUPS_VALUE')
     routes, exclusions = ({}, [])
+    functional_routes = {}
     from score_data_generator.notation.score_formats import FIXED_SCORES
     from score_data_generator.notation.instrument_resources import dialogue_capable, tonal_surface_capable
     for family in (*FAMILIES, 'mixed_ensemble', 'wordless_vocal', *FIXED_SCORES):
@@ -211,13 +252,22 @@ def resolve_request(value):
                 continue
         try:
             from score_data_generator.notation.instrument_resources import resolve_route
-            route = resolve_route(family, seed=seed, parts=route_selection.get('parts'), ensemble=value.get('ensemble'), preset=value.get('preset'))
+            route = resolve_route(family, seed=seed, parts=route_selection.get('parts'),
+                                  ensemble=value.get('ensemble'), preset=value.get('preset'))
         except ValueError as exc:
             exclusions.append(dict(family=family, reason=str(exc)))
             continue
         if value.get('all_parts') is True and len(route.parts) <= 1:
             continue
         routes[family] = route
+        # A seed can choose from a wider roster for line/field writing.
+        # Keep a separate eligible roster for the functional draw only.
+        if (family == 'wind_string_trio' and 'parts' not in route_selection
+                and value.get('preset') is None and value.get('ensemble') is None
+                and (not locked('composition_strategy') or value['composition_strategy']=='functional')):
+            from score_data_generator.notation.register_plan import INSTRUMENTS as register_domain
+            functional_routes[family] = resolve_route(family, seed=seed,
+                                                       allowed_instruments=register_domain)
     eligible = []
     for family in routes:
         route = routes[family]
@@ -251,6 +301,13 @@ def resolve_request(value):
             if ('ensemble_context' in value or 'ensemble_views' in value) and (family not in ('wind_string_trio', 'string_quartet', 'mixed_ensemble') or strategy == 'functional'):
                 reasons.append('ENSEMBLE_CONTEXT_SHARED_MATERIAL_OWNER_REQUIRED')
             if strategy == 'functional':
+                if locked('guitar_realization') and family != 'fretted_guitar':
+                    reasons.append('GUITAR_REALIZATION_REQUIRES_GUITAR')
+                if value.get('guitar_realization') == 'rhythm_chart' and 'phrase_interaction' in original_value:
+                    reasons.append('FUNCTIONAL_DIALOGUE_REQUIRES_TWO_VOICES')
+                if value.get('phrase_form') == 'evolving' and family not in (
+                        'grouped_piano','fretted_guitar','wind_string_trio','string_quartet'):
+                    reasons.append('FUNCTIONAL_FORM_SCOPE')
                 if 'phrase_interaction' in original_value and family not in ('grouped_piano', 'fretted_guitar'):
                     reasons.append('FUNCTIONAL_PHRASE_INTERACTION_TOPOLOGY')
                 if 'occurrence_plan' in value:
@@ -276,7 +333,8 @@ def resolve_request(value):
                     reasons.append('FUNCTIONAL_CONTEXT_EXPRESSION_SCOPE')
                 if family == 'wind_string_trio':
                     from score_data_generator.notation.register_plan import INSTRUMENTS as REGISTER_INSTRUMENTS
-                    if any((p.instrument_id not in REGISTER_INSTRUMENTS for p in routes[family].parts)):
+                    roster = functional_routes.get(family, route)
+                    if any(p.instrument_id not in REGISTER_INSTRUMENTS for p in roster.parts):
                         reasons.append('FUNCTIONAL_REGISTER_INSTRUMENT_SCOPE')
                 if locked('harmony') and value['harmony'] is None:
                     reasons.append('EXPLICIT_HARMONY_OFF')
@@ -327,7 +385,11 @@ def resolve_request(value):
     receipts.append(dict(field='capability_intersection', eligible=[list(row) for row in eligible], exclusions=exclusions, origin='before_strategy_draw'))
     strategy = pick('composition_strategy', tuple(dict.fromkeys((s for _, s in eligible))), 'organization')
     family = pick('family', tuple(dict.fromkeys((f for f, s in eligible if s == strategy))), 'topology')
-    route = routes[family]
+    route = functional_routes.get(family, routes[family]) if strategy=='functional' else routes[family]
+    if (family == 'string_quartet' and strategy == 'functional' and not locked('parts')
+            and value.get('preset') is None and value.get('ensemble') is None):
+        from score_data_generator.notation.instrument_resources import assign_lower_bowed_role
+        route = assign_lower_bowed_role(route, seed)
     from score_data_generator.notation.music_complexity import CATEGORY_WEIGHTS, DIFFICULTIES, category_for_difficulty
     difficulty_explicit = locked('difficulty')
     if difficulty_explicit:
@@ -352,6 +414,8 @@ def resolve_request(value):
             route = resolve(dict(policy_id=policy_for(family), logical_family=family, parts=[dict(part_id='part_001', instrument_id=instrument, role='melody')]))
         else:
             receipts.append(dict(field='instrument', origin='explicit_parts', selected=route.parts[0].instrument_id))
+    if independent:
+        ensemble_stream = (family, [[p.instrument_id, p.role] for p in route.parts])
     if strategy == 'functional':
         if 'occurrence_plan' in value:
             # Functional anchored expressions have a different required-target
@@ -395,7 +459,8 @@ def resolve_request(value):
             selected=delegated['body_measures'],
             **({} if locked('body_measures') else dict(domain=list(range(8, 33, 4)),
                 address=[policy, seed, 'structure', 'body_measures']))))
-        requested_pages = value['primary_pages'] if locked('primary_pages') else min(4, max(1, (delegated['body_measures'] + 7) // 8))
+        requested_pages = value['primary_pages'] if locked('primary_pages') else _body_pages(
+            family, delegated['body_measures'], grade, functional=True)
         delegated['primary_pages'] = min(4, max(1, (delegated['body_measures'] + 7) // 8))
         receipts.append(dict(field='primary_pages', scope='public_request',
             origin='explicit' if locked('primary_pages') else 'derived',
@@ -407,16 +472,19 @@ def resolve_request(value):
                 compatible = tuple((m for m in compatible if equal(value['beat_groups'], list(GROUPS[tuple(m)][0]))))
             if not compatible:
                 raise ValueError('PROCEDURAL_FUNCTIONAL_GROUP_INTERSECTION')
-            delegated['meter'] = choose([policy, seed, 'rhythm', 'meter'], compatible)
+            meter_address = musical_address('rhythm', 'meter')
+            delegated['meter'] = choose(meter_address, compatible)
             receipts.append(dict(field='meter', scope='public_request', origin='auto',
                 original=deepcopy(original_value.get('meter', 'OMITTED')),
                 selected=deepcopy(delegated['meter']), domain=deepcopy(compatible),
-                address=[policy, seed, 'rhythm', 'meter']))
+                address=meter_address))
         if not locked('time_controls') and (not locked('tempo_change')):
             delegated['tempo_change'] = 'none'
             receipts.append(dict(field='tempo_change', origin='auto_dependency', selected='none', domain=['none'], authority='functional meter timeline requires initial tempo without an explicit tempo timeline'))
         functional_route = resolve(dict(policy_id=policy_for(family), logical_family=family, **{'parts': delegated['parts']} if 'parts' in delegated else {}))
-        resolved = resolve_functional_strategy(FunctionalIntent(seed, family, functional_route.parts if family != 'grouped_piano' else (), delegated))
+        resolved = resolve_functional_strategy(FunctionalIntent(seed, family,
+            functional_route.parts if family != 'grouped_piano' else (), delegated,
+            independent=independent))
         if family == 'fretted_guitar':
             from dataclasses import replace
             from .rule_request import with_eligible_harmonic_targets
@@ -437,25 +505,34 @@ def resolve_request(value):
             if guitar_realization == 'rhythm_chart':
                 chart['kind'] = 'guitar_rhythm_chart'
             else:
+                if 'instructions' in music['tablature']:
+                    from score_data_generator.notation.guitar_instructions import AUTO_FINGER
+                    music['tablature']['instructions']['policy_id'] = AUTO_FINGER
                 chart.update(policy_id=REALIZATION_POLICY, kind='guitar_phrase_realization', event_realization=EVENT_REALIZATION)
                 music['instrumentation']['policy_id'] = 'declarative-string-voices-v1'
                 music['instrumentation']['parts'][0]['voice_count'] = 2
                 music['views']['page_components'] = dict(policy_id='view-page-components-v1',
                     overrides=[dict(notation_representation='tablature',
                         components={'tab_rest_placement': {'policy_id': 'source-owned-tab-rest-lanes-v1'}})])
-                variety = music['score_variation']
-                if variety.get('music_style') == 'tonal-instrumental-v1' and variety.get('advanced_harmony') is None and (variety.get('variety', {}).get('development') is True):
-                    from score_data_generator.notation.guitar_surface import POLICY as SURFACE_POLICY
-                    chart['surface_realization'] = SURFACE_POLICY
+            variety = music['score_variation']
+            if (variety.get('music_style') == 'tonal-instrumental-v1'
+                    and variety.get('advanced_harmony') is None
+                    and variety.get('variety', {}).get('development') is True):
+                from score_data_generator.notation.guitar_surface import POLICY as SURFACE_POLICY
+                chart['surface_realization'] = SURFACE_POLICY
+                if guitar_realization != 'rhythm_chart':
                     from score_data_generator.notation.guitar_surface import JOINT_POLICY
                     chart['joint_selection'] = JOINT_POLICY
-                    receipts.append(dict(field='guitar_surface_realization', origin='versioned_common_dependency', selected=SURFACE_POLICY, authority='prepared tie and stepwise resolution before events'))
+                receipts.append(dict(field='guitar_surface_realization', origin='versioned_common_dependency',
+                    selected=SURFACE_POLICY, authority='prepared tie and stepwise resolution before events'))
             receipts.append(dict(field='guitar_realization', origin='explicit' if locked('guitar_realization') else 'auto_dependency', selected=deepcopy(chart), authority='structural shape and exact event/string realization'))
-            music['page_layout']['slur_placement'] = {'policy_id': 'outer-voice-guitar-slur-v2'}
+            if guitar_realization != 'rhythm_chart':
+                music['page_layout']['slur_placement'] = {'policy_id': 'outer-voice-guitar-slur-v2'}
             music['views']['page_layout'] = deepcopy(music['page_layout'])
             music['views']['page_layout']['tab_harmonic_placement'] = {'policy_id': 'actual-outline-tab-harmonic-v1'}
-            music['views']['page_layout']['tab_tie_placement'] = {'policy_id': 'source-owned-tab-tie-contour-v1'}
-            receipts.append(dict(field='guitar_display', origin='versioned_common_dependency', selected=deepcopy(music['views']['page_layout']), authority='existing source-owned slur, TAB tie and harmonic outlines'))
+            if guitar_realization != 'rhythm_chart':
+                music['views']['page_layout']['tab_tie_placement'] = {'policy_id': 'source-owned-tab-tie-contour-v1'}
+            receipts.append(dict(field='guitar_display', origin='versioned_common_dependency', selected=deepcopy(music['views']['page_layout']), authority='selected source-owned guitar outlines'))
             if guitar_realization != 'rhythm_chart':
                 receipts.append(dict(field='guitar_tab_rest_placement', origin='versioned_common_dependency',
                     selected=deepcopy(music['views']['page_components']),
@@ -492,7 +569,7 @@ def resolve_request(value):
     receipts.append(dict(field='phrase_form', origin='auto_plan' if form == 'auto' else 'explicit', selected=form, authority='composition strategy section planner'))
     pages = value.get('primary_pages', 'auto')
     if pages == 'auto':
-        pages = min(8, max(1, (count + 7) // 8) * (2 if family == 'string_quartet' else 1))
+        pages = _body_pages(family, count, grade, functional=False)
     if type(pages) is not int or not 1 <= pages <= 8:
         raise ValueError('PROCEDURAL_PRIMARY_PAGES')
     receipts.append(dict(field='primary_pages', origin='explicit' if locked('primary_pages') else 'estimated_document', selected=pages))
@@ -511,6 +588,8 @@ def resolve_request(value):
         music['views']['compact_satb'] = True
     music['composition_strategy']['shared_resources'] = RESOURCE_POLICY
     music['composition_strategy']['selection_mode'] = value['selection_mode']
+    if independent:
+        music['composition_strategy']['development_scope'] = scope
     def select_opening():
         interaction = original_value.get('phrase_interaction', 'auto')
         music['composition_strategy']['phrase_interaction'] = interaction
@@ -590,6 +669,18 @@ def resolve_request(value):
             from score_data_generator.notation.instrumental_strategy import check_selection
             check_selection({'strategy': strategy, 'section_strategy_pattern': value['section_strategy_pattern']})
             patterns = (value['section_strategy_pattern'],)
+        elif independent:
+            from score_data_generator.notation.instrumental_strategy import sample_organization
+            # Resolve the next organization conditionally, without choosing a
+            # whole prewritten cycle. Two distinct opening authorities ensure
+            # that even the shortest variable form realizes a real transition.
+            address = [policy, seed, 'organization', family,
+                       [(p.instrument_id, p.role) for p in route.parts]]
+            pattern = sample_organization(address, count, value['selection_mode'],
+                                          seed, lead_sheet=family == 'lead_sheet')
+            patterns = None
+            receipts.append(dict(field='section_strategy_pattern', origin='conditional',
+                                 selected=pattern, address=address))
         else:
             patterns = (['line_first', 'sonority_process_first'], ['sonority_process_first', 'line_first'],
                         ['line_first', 'sonority_process_first', 'sonority_process_first', 'line_first'],
@@ -599,7 +690,8 @@ def resolve_request(value):
                 # The shortest supported form has two sections. Admit only
                 # cycles that will actually supply harmony within this horizon.
                 patterns = tuple(pattern for pattern in patterns if 'functional' in pattern[:2])
-        pattern = pick('section_strategy_pattern', patterns, 'organization')
+        if patterns is not None:
+            pattern = pick('section_strategy_pattern', patterns, 'organization')
         music['composition_strategy']['section_strategy_pattern'] = pattern
         if family == 'lead_sheet' and value.get('harmony_display') is True:
             if 'functional' not in pattern:
@@ -609,7 +701,7 @@ def resolve_request(value):
                 authority='existing functional-section harmony labels on staffed lead view'))
     elif 'section_strategy_pattern' in value:
         raise ValueError('INSTRUMENTAL_SECTION_DUAL_AUTHORITY')
-    timeline = value.get('meter_timeline', choose([policy, seed, 'metric', 'timeline'],
+    timeline = value.get('meter_timeline', choose(musical_address('metric', 'timeline'),
         (None,) if category == 'simple' else (None, 'auto')))
     if timeline is not None:
         from score_data_generator.notation.composition_strategy import normalize as normalize_strategy
@@ -667,7 +759,7 @@ def resolve_request(value):
         expression = False
     if expression == 'auto':
         from score_data_generator.notation.music_complexity import for_difficulty
-        expression = choose([policy, seed, 'expression', 'density'],
+        expression = choose(musical_address('expression', 'density'),
             for_difficulty(grade).expression_domain)
     if expression is not False:
         from score_data_generator.notation.expression_plan import context_targets
@@ -708,6 +800,15 @@ def resolve_request(value):
             if type(value[key]) is not dict:
                 raise ValueError('PROCEDURAL_OPERATIONAL_OBJECT:' + key)
             raw[key] = deepcopy(value[key])
+    # This request first describes a logical score. Its physical page
+    # allocation is a separate, later operation with its own exact bounds.
+    # Keep the explicit public limit in the receipt, and only split limits
+    # which exactly match an admitted long document.
+    cap = raw.get('budgets', {}).get('max_pages_per_parent')
+    if type(cap) is int and 4 < cap == pages:
+        raw['budgets']['max_pages_per_parent'] = 4
+        receipts.append(dict(field='max_pages_per_parent', origin='physical_document',
+                             selected=cap, logical_limit=4))
     ps = value.get('presentation_seed', integer([policy, seed, 'presentation'], 2 ** 63))
     if type(ps) is not int or not 0 <= ps < 2 ** 63:
         raise ValueError('PROCEDURAL_PRESENTATION_SEED')

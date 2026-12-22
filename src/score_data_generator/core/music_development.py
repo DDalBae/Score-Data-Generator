@@ -34,6 +34,7 @@ class DevelopmentBar:
     material_phrase_id: str | None = field(default=None, metadata={'omit_none': True})
     rhythm_material_scope: str | None = field(default=None, metadata={'omit_none': True})
     duration_factor: tuple[int, int] | None = field(default=None, metadata={'omit_none': True})
+    entry_plan: tuple[str, ...] | None = field(default=None, metadata={'omit_none': True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +45,7 @@ class DevelopmentPhrase:
     start_measure: int
     end_measure: int
     minimum_attack_bars: int
+    motive_transform: str | None = field(default=None, metadata={'omit_none': True})
 
 
 @dataclass(frozen=True, slots=True)

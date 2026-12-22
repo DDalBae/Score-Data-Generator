@@ -59,18 +59,31 @@ def allocate(controlled, harmony_policy, voices, parts, measures, harmonies, sch
             layers=tuple(tuple(range(len(d))) for d in domains)
             if mode is None:
                 selected=solve(layers,(),advance,**({'limits':GRAPH_LIMITS} if varied else {}))
+                path=selected.path
             else:
-                from score_data_generator.notation.path_sampling import sample_paths
+                from score_data_generator.notation.path_sampling import sample_paths, ALGORITHM, ARITHMETIC_REVISION
+                from score_data_generator.dataset.validation_session import operation_computation_result
                 seed=controlled['policy']['root_seed']
                 laws=laws_for(mode,seed,['melody',voice.voice_id],
                     [r.get('development_section',r['harmony']['section_ref']) for r in rows])
-                selected=sample_paths(layers,(),advance,law=laws[0],layer_laws=laws,
-                    address=[REVISION,seed,'melody_path',voice.voice_id],limits=GRAPH_LIMITS)
+                address=[REVISION,seed,'melody_path',voice.voice_id]
+                # A different page split may require another Score. Only
+                # this exact producer graph is reusable across those calls.
+                snapshot=json_value(dict(rows=rows,domains=domains,controlled=controlled,
+                    varied=varied,laws=laws,address=address,limits=GRAPH_LIMITS))
+                def sample():
+                    if varied:
+                        from score_data_generator.notation.long_motion import reserve_return
+                        reserve_return(rows,domains,controlled,voice.voice_id)
+                    return list(sample_paths(layers,(),advance,law=laws[0],layer_laws=laws,
+                                             address=address,limits=GRAPH_LIMITS).path)
+                path,_=operation_computation_result('producer.tonal_melody.path',
+                    ALGORITHM+':'+ARITHMETIC_REVISION,snapshot,sample)
         except ValueError as error:
             if str(error)!='CANDIDATE_GRAPH_NO_PATH':raise
             i=frontier_index
             raise ValueError('TONAL_MELODY_NO_PATH',dict(index=i,rows=rows[max(0,i-1):i+1],
                 domains=domains[max(0,i-1):i+1])) from error
-        for row,domain,index in zip(rows,domains,selected.path,strict=True):
+        for row,domain,index in zip(rows,domains,path,strict=True):
             result[row['key']]=(_written(domain[index],part),)
     return result

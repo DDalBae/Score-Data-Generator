@@ -30,8 +30,11 @@ def derive(semantic, policy):
     if ensemble_document:
         from .ensemble_context import validate_source
         validate_source(semantic)
-    from score_data_generator.notation.rule_sampling import selected as rule_selected, long_selected, validate_length
-    rule_document = document is not None and (document.policy_id == 'bounded-document-context-v3' or (semantic.get('family') == 'drumset' and document.policy_id == 'bounded-document-context-v1')) and rule_selected(semantic.get('score_variation')) and (len(numbers) == 8 or long_selected(semantic.get('score_variation'))) and (meters <= {(4, 4), (6, 8)})
+    from score_data_generator.notation.rule_sampling import document_meters, long_selected, validate_length
+    rule_document = (document is not None and (document.policy_id == 'bounded-document-context-v3'
+        or (semantic.get('family') == 'drumset' and document.policy_id == 'bounded-document-context-v1'))
+        and document_meters(semantic.get('score_variation'), meters)
+        and (len(numbers) == 8 or long_selected(semantic.get('score_variation'))))
     if rule_document:
         validate_length(semantic['score_variation'], len(numbers))
         from .score_variation import validate_source

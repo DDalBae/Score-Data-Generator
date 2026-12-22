@@ -174,9 +174,17 @@ def plan(selection, kind, count, meter, voices, *, music_context=None):
         for declaration in variety_options(s)['repetition_windows']:
             if declaration['voice_id'] not in {v for v, _ in voices} or declaration['end_measure'] > count:
                 raise ValueError('MUSICAL_VARIETY_REPETITION_TARGET')
-    spans = sections(s, kind, count)
+    from .music_development import selected as development_selected, intent, condition_bars, sections as partition
+    if development_selected(s):
+        split = partition(s, count)
+        spans = split[0]
+        development = intent(s, spans, voices, partition=split)
+    else:
+        spans = sections(s, kind, count)
+        development = None
     from .tonal_grammar import selected as tonal_selected, functional_plan
-    theory = functional_plan(s,spans,count,meter,voices) if tonal_selected(s) else None
+    theory = functional_plan(s,spans,count,meter,voices,development=development,
+                             grammar=(music_context or {}).get('grammar')) if tonal_selected(s) else None
     strict=theory is not None and theory['style']=='strict-four-part-v1'
     if strict and kind!='grouped':raise ValueError('STRICT_FOUR_PART_PIANO_REDUCTION_SCOPE')
     phrase_roles = {}
@@ -242,9 +250,8 @@ def plan(selection, kind, count, meter, voices, *, music_context=None):
                     **({'phrase_role': phrase_role} if phrase_role else {})))
     unconditioned_rows = deepcopy(rows) if 'prepared_suspension_policy' in s['sampling'] else None
     result = dict(policy=s, kind=kind, measure_count=count, meter=list(meter), sections=spans, bars=rows)
-    from .music_development import selected as development_selected, intent, condition_bars
-    if development_selected(s):
-        result['development']=intent(s,spans,voices)
+    if development is not None:
+        result['development']=development
         result['bars']=condition_bars(s,spans,voices,rows,result['development'],theory)
     from .phrase_texture import selected as phrase_selected, condition_rows
     if phrase_selected(s):
@@ -263,6 +270,8 @@ def plan(selection, kind, count, meter, voices, *, music_context=None):
                 result['bars'] = condition_rows(s,result['bars'],spans,voices,conditioned,result.get('development'))
     from .functional_dialogue import bind as bind_dialogue
     bind_dialogue(result, voices)
+    from .phrase_flow import bind_entries
+    bind_entries(result, voices)
     return result
 
 
@@ -311,16 +320,24 @@ def components(music, family, r):
         from .functional_dialogue import binding
         if binding(r, voice, bar) is not None:
             return False
+        from .phrase_flow import sustained
+        if sustained(r, voice, bar):
+            return False
         return not (mixed or 'development' in r) or next(b['activity'] for b in r['bars']
             if b['voice_id'] == voice and b['measure_index'] == bar) != 'silence'
     form = form_plan(r, voices)
-    # The existing v2 motive owner supplies references/transforms. Replace its
-    # uniform local material with a weighted walk before any Event is built.
+    # Form owns lengths and transformations. Draw a single law per original
+    # idea, so its later appearances share one source even in mixed mode.
+    from .music_development import evolving
+    from .selection_law import draw, laws_for, mode_for
+    variable=evolving(s)
     for identity, values in form['motives'].items():
+        law = (laws_for(mode_for(s), s['root_seed'], 'motif_degrees', (identity,))[0]
+               if variable else 'context_weighted')
         walk = [0]
         for i in range(1, len(values)):
             domain = tuple(range(-1, 4))
-            walk.append(choose(address(s, 'motive', identity, i), domain,
+            walk.append(draw(law, address(s, 'motive', identity, i), domain,
                 costs=[2*abs(d-walk[-1])+5*int(d == walk[-1]) for d in domain]))
         form['motives'][identity] = walk
     if 'development' in r:
@@ -561,7 +578,13 @@ def register_components(music, family, r, harmony):
         return [max(original[0],declared[0]),min(original[1],declared[1])]
     ranges = ({'melody': [72, 96], 'broken_chord': [48, 71], 'bass': [28, 52]}
         if kind == 'grouped' else {'melody': [60, 96], 'support': [52, 96], 'bass': [36, 69]})
-    from .phrase_texture import selected as phrase_selected
+    from .phrase_texture import selected as phrase_selected, mobile_register
+    mobile = 'development' in r and mobile_register(s)
+    if mobile and kind == 'grouped':
+        # Let the two upper lines share a register. The actual timed
+        # ceiling belongs to the voicing graph, not to these outer bounds.
+        ranges['melody'] = [62, 92]
+        ranges['broken_chord'] = [48, 74]
     if phrase_selected(s) and kind=='grouped':
         ranges['support']=[48,60]
     if tonal and r['theory']['style']=='strict-four-part-v1':
@@ -579,11 +602,18 @@ def register_components(music, family, r, harmony):
             profile = 'declared-instrument-capabilities-v1'
         from .instrument_registry import INSTRUMENTS
     separated={}
+    def role_domain(index, role):
+        if profile in ('declared-instrument-capabilities-v1', RESOURCE_PROFILE):
+            return capability_domain(index)
+        from .register_plan import bounds
+        a, b = bounds(route.parts[index].instrument_id, profile)[:2]
+        lo, hi = ranges[role]
+        return [max(a, lo), min(b, hi)]
+
     if 'development' in r and route is not None:
         from .instrument_registry import INSTRUMENTS
         from .music_development import role_register_domains
-        domains={voice: (capability_domain(part_index[i])
-            if profile in ('declared-instrument-capabilities-v1', RESOURCE_PROFILE) else ranges[role])
+        domains={voice: role_domain(part_index[i],role)
             for i,(voice,role) in enumerate(voices) if voice not in unpitched}
         from .role_motion import selected as role_selected
         if role_selected(s) and harmonic_reserve:
@@ -593,14 +623,14 @@ def register_components(music, family, r, harmony):
             domains={v:[a,b-harmonic_reserve] for v,(a,b) in domains.items()}
         offsets={voice:INSTRUMENTS[route.parts[part_index[i]].instrument_id][4]
             for i,(voice,_) in enumerate(voices) if voice not in unpitched}
-        separated=domains if feasible_chart else role_register_domains(music,harmony,voices,domains,offsets)
+        separated=domains if feasible_chart else role_register_domains(
+            music,harmony,voices,domains,offsets,allow_overlap=mobile)
     for i, (voice, role) in enumerate(voices):
         if voice in unpitched:
             continue  # Unpitched voices have no register domain or fictitious MIDI pitch.
         part = 'part_1' if kind == 'grouped' else music['instrumentation']['parts'][part_index[i]]['part_id']
-        domain = ranges[role]
+        domain = ranges[role] if route is None else role_domain(part_index[i], role)
         if profile in ('declared-instrument-capabilities-v1', RESOURCE_PROFILE):
-            domain = capability_domain(part_index[i])
             if harmonic_reserve:
                 # The declared instrument range is unchanged. This selected
                 # phrase register reserves room for the actual +12 partial.
@@ -616,6 +646,16 @@ def register_components(music, family, r, harmony):
         if feasible_chart and domain[1]-domain[0]<12:
             raise ValueError('GUITAR_CHART_HARMONIC_REGISTER_EMPTY')
         width = max(w for w in (12, 18, 24) if w <= domain[1] - domain[0])
+        if mobile and role == 'melody':
+            # Keep the old simultaneous width on a two-octave instrument.
+            # Re-expanding a [66,84] domain to width 18 would once again
+            # eliminate all choices before the phrase-band draw.
+            narrow = route is not None and domains[voice][1] - domains[voice][0] <= 24
+            width = min(12 if narrow else 18, width)
+        if mobile and role in ('bass','broken_chord') and kind == 'grouped':
+            # Move the window, not its simultaneous width. Otherwise a
+            # wider compass multiplies octave choices at every attack.
+            width = min(18, width)
         if 'development' in r and role=='support' and sum(role_=='support' for _,role_ in voices)>1:
             width=12  # A source-selected phrase register, inside the unchanged instrument range.
         regions = [{'start_measure': sec['start_measure'], 'end_measure': sec['start_measure']+sec['measure_count']-1,

@@ -190,9 +190,31 @@ from score_data_generator.dataset.validation_session import source_validation_sc
 
 @source_validation_scope()
 def compose_general(request: dict[str, Any]) -> tuple[Score, EngravingPlan]:
-    """Compose once; bind print policy without modifying semantic source."""
+    """Reconstruct repeated requests only inside the current operation."""
     from score_data_generator.contracts.composition_request import validate_request_fields
     validate_request_fields(request)
+    intent = request.get('intent')
+    if (type(intent) is dict and intent.get('schema_version') == 'sdg_musical_intent'
+            and 'print_page_layout' in request and 'temporal_domain' not in request):
+        from score_data_generator.dataset.validation_session import operation_computation_result
+        # The presentation planner and the view projector may ask for the
+        # identical composition. Cache the complete wire snapshot, never the
+        # mutable Score, a score_id alone or a producer verification receipt.
+        first = []
+        def build():
+            score, engraving = _compose_bound(request)
+            first.append((score, engraving))
+            return [score.as_mapping(), engraving.as_mapping()]
+        pair, reused = operation_computation_result(
+            'composition.bound_print_request', 'typed-score-and-layout', request, build)
+        if not reused:
+            return first[0]
+        score = Score.from_mapping(pair[0])
+        return score, EngravingPlan.from_mapping(pair[1], score)
+    return _compose_bound(request)
+
+
+def _compose_bound(request):
     score, engraving = _compose_general(request)
     from score_data_generator.core.state_display import StateDisplayPolicy
     value = request.get('state_display', {'policy_id': 'changed-axes-state-display-v1'}

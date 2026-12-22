@@ -140,6 +140,20 @@ class CourseCapacityError(ValueError):
         self.slot_indices = tuple(sorted(slots))
 
 
+def shared_entry_domain(domain, moving, setup):
+    """Look ahead at a new hold, without changing already sounding notes.
+
+    Prefer an entry whose course leaves a legal course for every moving
+    pitch in the same window. The full interval graph still checks chords,
+    ties and actual overlaps. A lookahead alone never proves infeasibility.
+    """
+    def courses(pitch):
+        return {i for i, opened in enumerate(setup['open_midi'])
+                if 0 <= pitch - opened - setup['capo_fret'] <= setup['max_fret']}
+    occupied = {next(iter(options)) for pitch in moving if len(options := courses(pitch)) == 1}
+    return tuple(p for p in domain if courses(p) - occupied) or domain
+
+
 def first_course_obstruction(slots, setup, unlocked):
     """Return a local impossibility certificate, allowing all different-course matchings."""
     starts = sorted({r[2] for r in slots})

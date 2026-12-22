@@ -211,7 +211,11 @@ def build_musical_intent(family, *, measure_count=4, page_count=1, meter=(4, 4),
         simple_tied_tab = tablature['policy_id'] == 'modern-string-tab-v2' and notation is not None and (notation['policy'] == 'common-pitched-notation-v1') and (set(notation['targets']) <= {'relation:tie', 'relation:slur'})
         from score_data_generator.notation.rule_music import instrumental_route
         route = instrumental_route({'score_variation': score_variation, 'instrumentation': instrumentation}, family)
-        rule_tab = route is not None and route.logical_family == 'fretted_guitar' and (notation is not None) and (notation['policy'] == 'common-pitched-notation-v1') and (set(notation['targets']) <= {'dynamic:p', 'dynamic:mf', 'dynamic:f', 'articulation:tenuto', 'articulation:staccato', 'hairpin:cres', 'hairpin:dim'})
+        rule_tab = (route is not None and route.logical_family == 'fretted_guitar'
+            and notation is not None and notation['policy'] == 'common-pitched-notation-v1'
+            and set(notation['targets']) <= {'dynamic:p', 'dynamic:mf', 'dynamic:f',
+                'articulation:tenuto', 'articulation:staccato', 'articulation:accent',
+                'hairpin:cres', 'hairpin:dim'})
         if notation is not None and (not (simple_tied_tab or rule_tab)) or navigation != 'none':
             raise ValueError('TAB_COMPLEX_NOTATION_NOT_IMPLEMENTED')
         if tablature.get('techniques') and (register_profile != 'normal' or measure_count - (2 if rest_plan == 'planned' else 0) < len(tablature['techniques']['kinds'])):

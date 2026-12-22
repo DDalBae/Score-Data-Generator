@@ -155,9 +155,13 @@ def texture_order(selection, voice, measure, lanes, count):
         order = (*order, *order[-2:0:-1])
     elif choice == 'alberti':
         order = tuple(i for j in range(lanes - 1) for i in (j, lanes - 1))
-    # Every decision lane must actually be observed, including short intervals.
-    # The finite prefix is a permutation, followed by the declared order.
-    prefix = tuple(dict.fromkeys(order))
     if count < lanes:
         raise ValueError('MUSICAL_VARIETY_TEXTURE_ALL_LANES_REQUIRED')
-    return tuple((prefix[i] if i < lanes else order[(i - lanes) % len(order)]) for i in range(count))
+    # Preserve phase after the first presentation. Restarting at 'lanes'
+    # made a triadic pendulum identical to repeated ascent for six attacks.
+    sequence = tuple(order[i % len(order)] for i in range(count))
+    if len(set(sequence)) == lanes:
+        return sequence
+    # A very short four-lane Alberti figure may need the final inner
+    # member before another top note. Keep every selected chord member.
+    return tuple(dict.fromkeys(order)) + sequence[lanes:]

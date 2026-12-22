@@ -79,6 +79,7 @@ class ProceduralStrategySelection:
     selection_mode: str | None = field(default=None, kw_only=True, metadata={"omit_none": True})
     phrase_interaction: str | None = field(default=None, kw_only=True, metadata={"omit_none": True})
     surface_policy: str | None = field(default=None, kw_only=True, metadata={"omit_none": True})
+    development_scope: str | None = field(default=None, kw_only=True, metadata={"omit_none": True})
 
 
 @dataclass(frozen=True, slots=True)

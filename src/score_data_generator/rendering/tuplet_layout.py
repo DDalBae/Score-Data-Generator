@@ -236,18 +236,26 @@ def finalize_tab_tuplets(payload, score):
             top, bottom, spacing = _staff(index, node, line_count=6)
             number, digits, brackets, x0, x1, hook, direction = _annotation(index, node, group, graph)
             box = _box(index, digits)
-            # A ratio already beyond the string band needs no repair. Any
-            # unrelated collision still goes through the ordinary hard gate.
-            if box[3] < top or box[1] > bottom:
+            # A fret centred on an outer string and the opposite voice's
+            # stem can protrude beyond the six lines. Check the actual spans.
+            own = {s.element for s in [*digits, *brackets]}
+            outside = box[3] < top or box[1] > bottom
+            obstacles = [s.bbox for s in index.shapes
+                         if s.visible and s.bbox and s.element not in own]
+            if outside and not any(
+                    all(max(box[i], other[i]) < min(box[i+2], other[i+2]) for i in (0,1))
+                    for other in obstacles):
                 continue
             gap0, gap1, dx = _horizontal_gap(box, spacing, x0, x1, recenter=True)
-            own = {s.element for s in [*digits, *brackets]}
             body = _box(index, [s for s in index.descendant_shapes(node) if s.element not in own])
             height = box[3] - box[1]
-            direction, bar, dy = _rational_lane(body, top, bottom, spacing, max(height / 2, hook),
+            half = max(height / 2, hook)
+            # Outside the staff, a parallel beam can cross either hook.
+            # Reserve the whole bracket when escaping that occupied lane.
+            extent = (x0, x1, half) if outside else (box[0]+dx, box[2]+dx, height/2)
+            direction, bar, dy = _rational_lane(body, top, bottom, spacing, half,
                 (box[1] + box[3]) / 2, size[1], direction,
-                number_extent=(box[0] + dx, box[2] + dx, height / 2),
-                obstacles=[s.bbox for s in index.shapes if s.visible and s.bbox and s.element not in own])
+                number_extent=extent, obstacles=obstacles)
             matrix = index.matrices[number]
             number.set('transform', (number.get('transform', '') +
                 f' translate({dx / matrix.a:.12g},{dy / matrix.d:.12g})').strip())

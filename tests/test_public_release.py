@@ -63,7 +63,7 @@ def test_public_explicit_request(path):
     ("piano", "two-pages", "notes"),
     ("piano-d4", "two-pages", "notes"),
     ("trio", "two-pages", "ensemble"),
-    ("guitar", "guitar", "reference"),
+    ("guitar", "guitar", "ensemble"),
 ])
 def test_documented_composition(request_name, layout, mode):
     """The README walkthrough and input index must agree on usable files."""

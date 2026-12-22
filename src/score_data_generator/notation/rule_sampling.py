@@ -10,6 +10,7 @@ from hashlib import sha256
 import json
 from math import lcm
 
+RHYTHM_LIMITS = (8, 16, 16, 32, 32)
 POLICY = 'rule-sampled-music-v1'
 LONG_POLICY = 'rule-sampled-music-v2'
 TONAL_POLICY = 'rule-sampled-tonal-music-v1'
@@ -23,6 +24,16 @@ AXES = ('structure', 'motive', 'harmony', 'rhythm', 'activity', 'pitch',
 
 def selected(value):
     return isinstance(value, dict) and value.get('policy', value).get('policy_id') in POLICIES
+
+
+def document_meters(selection, meters):
+    """Check observed meters, including the shared functional trio in 3/4."""
+    if not selected(selection) or not meters:
+        return False
+    policy = selection.get('policy', selection)
+    return meters <= {(4, 4), (6, 8)} or (
+        meters == {(3, 4)} and policy['policy_id'] == FUNCTIONAL_POLICY and
+        policy['sampling']['logical_family'] == 'wind_string_trio')
 
 
 def long_selected(value):
@@ -81,6 +92,10 @@ def choose(address_, candidates, *, weights=None, costs=None):
         raise ValueError('NO_FEASIBLE_DOMAIN:empty_legal_candidates')
     if len(candidates) > 512:
         raise ValueError('SEARCH_BUDGET_EXHAUSTED:candidate_domain')
+    # Unit masses have denominator one. Keep the identical draw address,
+    # upper bound and cumulative order, including repeated candidates.
+    if weights is None and costs is None:
+        return candidates[integer(address_, len(candidates))]
     weights = tuple(weights) if weights is not None else (1,) * len(candidates)
     costs = tuple(costs) if costs is not None else (0,) * len(candidates)
     if len(weights) != len(candidates) or len(costs) != len(candidates):
@@ -137,7 +152,7 @@ def _ordinary_packet(selection, row, span, group, *, role, force_attacks=False, 
     if type(span) is not Fraction or span <= 0 or span > 1 or type(min_atoms) is not int or not 1<=min_atoms<=2:
         raise ValueError('RULE_SAMPLING_RHYTHM_SPAN')
     grade = int(selection['difficulty'][1])
-    max_base = (8, 16, 16, 32, 32)[grade - 1]
+    max_base = RHYTHM_LIMITS[grade - 1]
     if max_base_override is not None:
         if type(max_base_override) is not int or max_base_override not in (4,8,16,32) or max_base_override>max_base:
             raise ValueError('RULE_SAMPLING_RHYTHM_ATOM_BOUND')
@@ -191,9 +206,9 @@ def _sampled_packet(selection,row,span,group,*,role,force_attacks,min_atoms,
     from .path_sampling import sample_paths
     if (type(span) is not Fraction or span<=0 or type(material_scale) is not Fraction
             or material_scale not in (Fraction(1,2),Fraction(1),Fraction(2))
-            or span*material_scale>1 or type(min_atoms) is not int or not 1<=min_atoms<=2):
+            or span*material_scale>1 or type(min_atoms) is not int or not 1<=min_atoms<=3):
         raise ValueError('RULE_SAMPLING_RHYTHM_SPAN')
-    grade=int(selection['difficulty'][1]);limit=(8,16,16,32,32)[grade-1]
+    grade=int(selection['difficulty'][1]);limit=RHYTHM_LIMITS[grade-1]
     if max_base_override is not None:
         if type(max_base_override) is not int or max_base_override not in (4,8,16,32) or max_base_override>limit:
             raise ValueError('RULE_SAMPLING_RHYTHM_ATOM_BOUND')
@@ -212,6 +227,11 @@ def _sampled_packet(selection,row,span,group,*,role,force_attacks,min_atoms,
     if maximum>64:raise ValueError('SEARCH_BUDGET_EXHAUSTED:rhythm_atoms')
     candidates=(None,)+tuple((atom,rest) for atom in atoms for rest in (False,True))
     target=8 if row['activity']=='dense' else 2 if row['activity'] in ('sparse','release') else 4
+    # A metric release can leave one long breath after the attack. Previously
+    # sparse and release had identical edge costs, including their rests.
+    # This is a preference only: the complete free law still counts each
+    # legally spelled path once, and held/slurred groups remain protected.
+    release=row['activity']=='release' and not force_attacks
     def advance(left,candidate,index):
         if candidate is None:
             return (left,0) if left==0 and index>=min_atoms else None
@@ -226,6 +246,11 @@ def _sampled_packet(selection,row,span,group,*,role,force_attacks,min_atoms,
         # literal arithmetic, not a relabelled preference for longer notes.
         cost=int(abs(atom[0]-target*(2 if grade>=3 else 1))/2)
         if rest:cost+=2 if row['activity'] in ('sparse','release','silence') else 8
+        if release:
+            if rest and not remaining:
+                cost=0 if duration[atom]*2>=span else cost//2
+            elif index:
+                cost+=4
         return remaining,cost
     policy=selection.get('policy',selection);mode=mode_for(selection)
     episode=(row['voice_id'],row['reference_section'],row.get('phrase_id',

@@ -190,6 +190,15 @@ class Allocation:
             tuple(realizations),tuple(passing),receipt, tuple(texture_groups) if self.texture_keys else None)
 
 
+def _arpeggio_cells(texture, span, voice, lane_count):
+    from score_data_generator.notation.musical_variety import selected as varied, texture_order
+    cells = texture.cells(voice, span.measure_index, span.start, span.duration, None, span.state, None)
+    count = sum(len(c.durations) for c in cells)
+    order = (texture_order(texture.controlled, voice.voice_id, span.measure_index, lane_count, count)
+             if varied(texture.controlled) else tuple(i % lane_count for i in range(count)))
+    return cells, order
+
+
 def realize_texture_cells(allocation, schedule, texture, voices):
     """Materialize a selected full voicing through its declared rhythmic cell.
 
@@ -209,10 +218,7 @@ voicing. No completed event or pitch is replaced.
             if key not in candidates or len(cells)!=1 or len(cells[0].durations)!=1:
                 raise ValueError('PLANNED_TEXTURE_VOICING_CELL_PARTITION')
             row,candidate=candidates[key];keys.append(key)
-            cells=texture.cells(voice,span.measure_index,span.start,span.duration,None,span.state,None)
-            from score_data_generator.notation.musical_variety import selected as varied, texture_order
-            order=(texture_order(texture.controlled,voice.voice_id,span.measure_index,len(candidate.pitches),sum(len(c.durations) for c in cells))
-                if varied(texture.controlled) else tuple(i%len(candidate.pitches) for i in range(sum(len(c.durations) for c in cells))))
+            cells, order = _arpeggio_cells(texture, span, voice, len(candidate.pitches))
             orders.append((key,order))
             cursor=span.start; ordinal=0
             for cell in cells:
@@ -228,7 +234,7 @@ voicing. No completed event or pitch is replaced.
     return tuple(rows),pitches,replace(allocation,texture_keys=tuple(keys),texture_orders=tuple(orders))
 
 
-def allocate(policy,harmony_policy,continuity,voices,parts,measures,states,harmonies,phrases,schedule,passings, *, grammar_policy=None, register_plan=None, controlled=None):
+def allocate(policy,harmony_policy,continuity,voices,parts,measures,states,harmonies,phrases,schedule,passings, *, grammar_policy=None, register_plan=None, controlled=None, texture=None):
     from .planned_grammar import independent_pitch,_state
     from .continuity import freeze_prepared_melody
     from .candidate_graph import solve
@@ -383,12 +389,15 @@ def allocate(policy,harmony_policy,continuity,voices,parts,measures,states,harmo
         # Actual attack ordinals belong to their source section, never a page.
         from score_data_generator.core.wire import json_value
         form=json_value(grammar_policy.section_form);ordinals={}
+        from score_data_generator.notation.phrase_texture import support_motives
+        support = support_motives(controlled['development'],form)
         for row in rows:
             if row.voice.role!='support':continue
             sec=next(s for s in controlled['sections'] if s['start_measure']<=row.key[1]<s['start_measure']+s['measure_count'])
-            key=row.voice.voice_id,sec['section_id'];ordinal=ordinals.get(key,0)
+            identity,motive = support.get(row.key[:2],
+                (sec['section_id'],form['motives']['develop_'+sec['section_id']]))
+            key=row.voice.voice_id,identity;ordinal=ordinals.get(key,0)
             ordinals[key]=ordinal+int(not role_motion or structural[row.key])
-            motive=form['motives']['develop_'+sec['section_id']]
             state=_state(states,row.voice.semantic_staff_id,row.key[1],row.key[2])
             tonic=(4*state.concert_key_fifths+(5 if state.key_mode=='minor' else 0))%7
             response_targets[row.key]=(tonic+motive[ordinal%len(motive)],
@@ -396,6 +405,11 @@ def allocate(policy,harmony_policy,continuity,voices,parts,measures,states,harmo
     # Input-bound static predicates are identical for every history reaching
     # this row. Keep candidate indices and every transition/count unchanged.
     melody_allowed={}
+    from score_data_generator.notation.phrase_texture import mobile_register
+    from score_data_generator.notation.accompaniment_patterns import piano_spacing, occupancy_key
+    use_spacing = getattr(texture,'planned_textures',False) and mobile_register(controlled)
+    piano_costs, occupancy = {}, {}
+    spans = {(span.voice_id,span.measure_index,span.start):span for span in schedule} if use_spacing else {}
     from score_data_generator.notation.role_motion import future_history_domains,canonical_history
     if role_motion:
         history_layers=[{
@@ -413,6 +427,15 @@ def allocate(policy,harmony_policy,continuity,voices,parts,measures,states,harmo
         if len(parts)>1 or form_graph(controlled):
             for row in rows:
                 if not requires_melody_ceiling(policy, row.voice.role, row.part.instrument_id):
+                    continue
+                if use_spacing and row.voice.role == 'broken_chord':
+                    if texture.pattern_at(row.key[1],row.key[2]) == 'voiced_arpeggio':
+                        cells, order = _arpeggio_cells(texture, spans[row.key], row.voice, len(row.domain[0].pitches))
+                        occupancy[row.key] = tuple(zip(order,
+                            (d.effective for c in cells for d in c.durations), strict=True))
+                    melody_allowed[row.key], piano_costs[row.key] = piano_spacing(
+                        tuple(tuple(p[0] for p in c.pitches) for c in row.domain),
+                        row.start, row.end, melody, occupancy.get(row.key, ()))
                     continue
                 ceiling=min((min(v) for a,b,v in melody if a<row.end and row.start<b),default=None)
                 melody_allowed[row.key]=tuple(ceiling is None or max(c.pitches)[0]<ceiling for c in row.domain)
@@ -562,6 +585,8 @@ def allocate(policy,harmony_policy,continuity,voices,parts,measures,states,harmo
             if role_motion:
                 if row.key in melody_allowed and not melody_allowed[row.key][choice]:
                     return rejected('melody_ceiling',state,selection,layer,row.key,c.pitches)
+                if row.key in piano_costs:
+                    role_cost += piano_costs[row.key][choice]
             elif (len(parts)>1 or form_graph(controlled)) and requires_melody_ceiling(
                     policy, row.voice.role, row.part.instrument_id):
                 for start,end,values in melody:
@@ -618,6 +643,7 @@ def allocate(policy,harmony_policy,continuity,voices,parts,measures,states,harmo
                 h.get('advanced') or h.get('tendency_arrival') for h in contexts.values()))):
         from score_data_generator.notation.tonal_coverage import prepare, bind_attack_coverage
         heard={}
+        statement={}
         for key,values in frozen.items():
             voice=voice_by[key[0]];part=part_by[voice.part_id]
             h=next(h for h in harmonies if h.anchor.measure_index==key[1]
@@ -627,7 +653,28 @@ def allocate(policy,harmony_policy,continuity,voices,parts,measures,states,harmo
                 natural=pitch('cdefgab'[dia%7],dia//7,0)[0]
                 heard.setdefault(h.harmony_id,[]).append((p.midi+part.transposition_semitones,dia,
                     p.midi+part.transposition_semitones-natural))
+                if voice.role == 'melody' and len(values) == 1:
+                    statement[key] = heard[h.harmony_id][-1]
+        if suffix_masks and policy.get('arrangement_order') == 'instrumental_roles':
+            from score_data_generator.notation.phrase_transfer import reserve_transfer
+            reserve_transfer(controlled, contexts, heard, statement,
+                ((r.key,r.start,r.end,r.voice.role,r.harmony.harmony_id,r.domain) for r in rows),
+                suffix_masks)
         coverage,cover=prepare(contexts,heard,[{r.harmony.harmony_id for r in g} for g in groups])
+        if role_motion and search_profile is not None and selection_mode is not None:
+            from score_data_generator.notation.tonal_coverage import impossible_interval
+            def options():
+                for group in groups:
+                    for row in group:
+                        mask=suffix_masks.get(row.key)
+                        yield row.harmony.harmony_id, (c.pitches for i,c in enumerate(row.domain)
+                                                     if mask is None or i in mask)
+            missing=impossible_interval(contexts,heard,options())
+            if missing is not None:
+                if observer is not None:
+                    observer(dict(owner='producer_constrained_voicing', event='infeasible_coverage',
+                                  harmony_id=missing))
+                raise ValueError('PATH_SAMPLING_NO_PATH')
         original=advance
         def attack_map(layer, selection):
             attacks={}
@@ -645,6 +692,12 @@ def allocate(policy,harmony_policy,continuity,voices,parts,measures,states,harmo
             value=original(lanes,selection,layer)
             return None if value is None else ((value[0],covered),value[1])
         initial=((),coverage)
+        instrumental = policy.get('arrangement_order') == 'instrumental_roles'
+        if role_motion and search_profile and selection_mode and (instrumental or 'free' in sampling_laws):
+            from score_data_generator.notation.role_motion import factor_repetition_memory
+            advance=factor_repetition_memory(advance, (
+                ((row.voice.voice_id,row.voice.role,row.end-row.start,role_context[row.key],row.domain)
+                 for row in group) for group in groups),future_history,suffix_only=not instrumental)
         dominance=(lambda s:(history_key(s[0]),s[1]),lambda a,b:a[1]==b[1] and bucket_leq(a[0],b[0]))
     if search_profile is None:
         result=solve_observed(tuple(layers),initial,advance,**({
@@ -662,6 +715,8 @@ def allocate(policy,harmony_policy,continuity,voices,parts,measures,states,harmo
             voices=voices,parts=parts,measures=measures,states=states,harmonies=harmonies,
             phrases=phrases,schedule=schedule,passings=passings,grammar_policy=grammar_policy,
             register_plan=register_plan,controlled=controlled))
+        if piano_costs:
+            problem['piano_occupancy'] = occupancy_key(occupancy)
         observer=current_observer()
         if observer is not None:
             observer(dict(owner='producer',event='computation_lookup',search_profile=search_profile,

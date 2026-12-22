@@ -33,7 +33,8 @@ class PianoAccompanimentAllocation:
         if form_graph(intent.get('score_variation')):
             from score_data_generator.notation.score_variation import plan
             self.controlled = plan(intent['score_variation'], 'grouped', len(measures),
-                (intent['meter_count'], intent['meter_unit']), [(v.voice_id, v.role) for v in voices], pickup=self.pickup)
+                (intent['meter_count'], intent['meter_unit']), [(v.voice_id, v.role) for v in voices],
+                pickup=self.pickup, music_context=intent)
         self.harmony_policy = intent['harmony']
         from score_data_generator.notation.accompaniment_patterns import local_texture_selected
         self.local_textures = self.planned_textures and local_texture_selected(self.controlled)
@@ -92,7 +93,7 @@ class PianoAccompanimentAllocation:
                 if self.policy.policy_id != PIANO_POLICY:
                     raise ValueError('PHRASE_INNER_TEXTURE_SCOPE')
                 return tuple(Cell((NotatedDuration(b,d),),rest_indices=(0,) if rest else ())
-                    for b,d,rest in inner_cells(self.controlled,voice.voice_id,measure,duration))
+                    for b,d,rest in inner_cells(self.controlled,voice.voice_id,measure,duration,start=start))
             if role == "bass":
                 from score_data_generator.notation.developed_bass import selected, rhythm
                 if selected(self.controlled):

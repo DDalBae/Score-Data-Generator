@@ -79,6 +79,38 @@ def _decimal(value):
     v=Decimal(value['decimal_seconds']);require(v.is_finite(),'PERFORMANCE_FINITE_SECONDS');return v
 
 
+def _boundary_clock(source):
+    """Count actual quarters and integrate each printed interval independently."""
+    from score_data_generator.notation.tempo_timeline import BAR_POLICY, validate_source
+    require(source.get('family') == 'ensemble_score_bounded'
+            and source.get('composition_strategy', {}).get('selection', {}).get('policy_id')
+            == 'instrumental-section-strategy-v1'
+            and source.get('tempo_timeline') == {'policy_id': BAR_POLICY}, 'PERFORMANCE_BAR_CONTEXT')
+    validate_source(source)
+    points = {c['anchor']['measure_index']: c for c in source['time_controls']}
+    quarter = elapsed = Fraction(0)
+    segments = []
+    def rational(value):
+        return {'numerator': value.numerator, 'denominator': value.denominator}
+    for index, measure in enumerate(source['measures'], 1):
+        if index in points:
+            row = points[index]
+            period = Fraction(15 * row['beat_unit'], row['metronome_bpm'])
+            if row['beat_dots']:
+                period *= Fraction(2, 3)
+            start = elapsed
+            segments.append(dict(control_id=row['control_id'], transition_id=None,
+                law='linear_quarter_period', start_quarter=rational(quarter),
+                start_quarter_period_seconds=rational(period), end_quarter_period_seconds=rational(period),
+                start_seconds=rational(start)))
+        beats = 4 * _q(measure['duration'])
+        quarter += beats
+        elapsed += beats * period
+        segments[-1].update(end_quarter=rational(quarter), end_seconds=rational(elapsed),
+                            duration_seconds=rational(elapsed-start))
+    return dict(policy_id=BAR_POLICY, segments=segments, total_seconds=rational(elapsed))
+
+
 def _initial_clock(source, *, reference=False, printed_direction_ids=()):
     """Independent reconstruction of the exact initial tempo, without writer imports."""
     beat_chain=source.get('beat_repeats',{}).get('policy',{}).get('policy_id')=='previous-beat-repeat-v2'
@@ -427,7 +459,21 @@ def _ensemble_scope(source):
             item.update(value=c['value'], span=dict(c['span']), staff_id=owner['display_staff_id'],
                         voice_id=owner['voice_id'], continuous_pitch_motion='NOT_COMPUTED_PERFORMANCE')
         untimed.append(item)
+    tab = source.get('tablature')
+    if tab is not None:
+        from .instrumentation import validate_instrumentation
+        from .tablature_graph import _source
+        from score_data_generator.notation.instrumental_strategy import VOICES
+        require(source.get('instrumentation', {}).get('policy_id') == VOICES
+                and source.get('composition_strategy') and len(parts) == 1
+                and source['parts'][0]['instrument_id'] == 'guitar' and len(source['voices']) == 2
+                and tab.get('view_kind') == 'standard' and tab.get('policy_id') == 'modern-string-tab-v2'
+                and set(tab) == {'policy_id', 'view_kind', 'setups', 'assignments', 'diagrams'}
+                and not source.get('instrument_techniques'), 'PERFORMANCE_ENSEMBLE_GUITAR_SCOPE')
+        validate_instrumentation(source)
+        _source(source)
     return {'policy_id':'ensemble-metrical-notes-and-hits','excluded_graces':excluded,
+            **({'tablature_performance':'SOURCE_NOTE_PITCH_AND_METRICAL_TIME_ONLY'} if tab else {}),
             **({'printed_directions': directions} if directions else {}),
             **({'unperformed_notation': untimed} if untimed else {}),
             'notated_fermata_duration':'NOT_COMPUTED_WITHOUT_EXPLICIT_HOLD',
@@ -484,6 +530,8 @@ def validate_bytes(source, midi, timing, *, performance_source=None):
     curve = source.get('tempo_timeline', {}).get('policy_id') == 'anchored-tempo-curve-v2'
     if curve:
         validate_curve_source(source)
+    elif ensemble and source.get('tempo_timeline') == {'policy_id': 'bar-boundary-tempo-v2'}:
+        initial_time = _boundary_clock(source)
     elif not visiting:
         printed = {c['control_id'] for c in scope.get('printed_directions', ())} if ensemble else ()
         initial_time = _initial_clock(source, reference=reference or kit or ensemble, printed_direction_ids=printed)
@@ -491,7 +539,7 @@ def validate_bytes(source, midi, timing, *, performance_source=None):
     require(timing['policy_id'] == ('source-timed-ensemble-preview' if ensemble else 'source-timed-metrical-visits-v1' if visiting else 'source-timed-unpitched-preview-v1' if kit else 'source-timed-part-reference-preview-v1' if reference else 'source-timed-metrical-preview-v1' if metrical else 'source-timed-performance-v1') and timing['grid'] == 'PERFORMED_TIME_GRID_NOT_NOTATED_BAR_GRID' and (timing['source_sha256'] == canonical_sha256(source)) and (timing['source_id'] == source['score_id']) and (type(timing['ticks_per_quarter']) is int) and (timing['ticks_per_quarter'] == 10000) and (type(timing['tempo_us_per_quarter']) is int) and (timing['tempo_us_per_quarter'] == 1000000) and (type(timing['velocity']) is int) and (timing['velocity'] == 80) and (timing['dynamics_articulation_audio_status'] == 'NOT_APPLIED_BY_TEMPO_ONLY_PREVIEW') and (timing['midi_sha256'] == hashlib.sha256(midi).hexdigest()), 'PERFORMANCE_BINDING_OR_GRID')
     if metrical or reference or kit or visiting or ensemble:
         require(timing['performance_scope'] == scope, 'PERFORMANCE_METRICAL_SCOPE_BINDING')
-    tab_reference = reference and scope.get('tablature_performance') == 'SOURCE_NOTE_PITCH_AND_METRICAL_TIME_ONLY'
+    tab_reference = (reference or ensemble) and scope.get('tablature_performance') == 'SOURCE_NOTE_PITCH_AND_METRICAL_TIME_ONLY'
     require((metrical or ((kit or ensemble) and scope.get('excluded_graces')) or (not source.get('grace_groups'))) and (not source.get('tablature') or tab_reference) and (visiting or not any((source.get('navigation', {}).get(k) for k in ('repeats', 'endings', 'marks')))) and all((c['kind'] in {'dynamic', 'articulation', 'hairpin', 'fermata'} | ({'sticking','ornament','breath','arpeggio','pedal','glissando'} if ensemble else {'sticking'} if kit else set()) or (c['kind'] == 'fingering' and c.get('control_id') in finger_controls) for c in source.get('notation_controls', []))) and (ensemble or all((e.get('sound_kind', 'pitched') == ('unpitched' if kit else 'pitched') for e in source['events']))) and (not any((r['kind'] in {'gliss', 'glissando', 'trill', 'ottava', 'pedal'} for r in source.get('relations', [])))), 'PERFORMANCE_UNSUPPORTED_CONTROL')
     expected_time = visit_time if visiting else timing_projection(source) if curve else initial_time
 

@@ -20,7 +20,7 @@ def repeated_string_labels(parts):
     groups = {}
     for part in parts:
         groups.setdefault(part['instrument_id'], []).append(part)
-    labels = []
+    labels = {}
     for instrument, members in groups.items():
         if instrument not in _STRINGS or len(members) < 2:
             continue
@@ -28,12 +28,12 @@ def repeated_string_labels(parts):
             raise ValueError('PART_LABELS_PART_BUDGET')
         name, abbreviation = INSTRUMENTS[instrument][:2]
         for i, member in enumerate(members):
-            labels.append(dict(part_id=member['part_id'], ordinal=i+1,
-                label=name+' '+_ROMAN[i], abbreviation=abbreviation+' '+_ROMAN[i]))
+            labels[member['part_id']] = dict(part_id=member['part_id'], ordinal=i+1,
+                label=name+' '+_ROMAN[i], abbreviation=abbreviation+' '+_ROMAN[i])
     if not labels:
         return None
     return dict(policy_id=POLICY if all(p['instrument_id'] in _STRINGS for p in parts)
-        else MIXED_POLICY, parts=labels)
+        else MIXED_POLICY, parts=[labels[p['part_id']] for p in parts if p['part_id'] in labels])
 
 
 def _field(value, name):

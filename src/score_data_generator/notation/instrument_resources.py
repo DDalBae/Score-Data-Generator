@@ -52,7 +52,31 @@ def dialogue_capable(route, polyphony):
         or polyphony and route.logical_family in ('fretted_guitar', 'pitched_marimba'))
 
 
-def resolve_route(logical, *, seed, parts=None, ensemble=None, preset=None):
+def assign_lower_bowed_role(route, seed):
+    """Arrange an already drawn, unlocked string roster for functional order.
+
+    A bass root can visit all twelve pitch classes. If even the first octave
+    of the bass reaches the top of an inner part, it leaves no reliable space
+    for guide tones. Exchange seats with a lower support, never redraw players.
+    """
+    from .instrument_profiles import resource_bounds
+    players = list(route.parts)
+    bounds = [resource_bounds(p.instrument_id, instrumental=True)[2:] for p in players]
+    bass = next(j for j,p in enumerate(players) if p.role == 'bass')
+    inner = [j for j,p in enumerate(players) if p.role == 'support']
+    if not any(bounds[bass][0] + 12 >= bounds[j][1] for j in inner):
+        return route
+    lower = min([bass, *inner], key=lambda j: bounds[j][0])
+    if lower == bass:
+        return route
+    ids = [p.instrument_id for p in players]
+    ids[bass], ids[lower] = ids[lower], ids[bass]
+    return resolve_route(route.logical_family, seed=seed, parts=[
+        dict(part_id=p.part_id, instrument_id=name, role=p.role)
+        for p, name in zip(players, ids, strict=True)])
+
+
+def resolve_route(logical, *, seed, parts=None, ensemble=None, preset=None, allowed_instruments=None):
     """Select only unspecified slots. Explicit legacy presets remain exact."""
     from .capability_routing import resolve, policy_for
     from .score_formats import FIXED_SCORES
@@ -126,6 +150,8 @@ def resolve_route(logical, *, seed, parts=None, ensemble=None, preset=None):
         declared = []
         for i, slot in enumerate(slots):
             domain = tuple(n for n in INSTRUMENTS if eligible(n, slot['role'], slot['group']))
+            if allowed_instruments is not None:
+                domain = tuple(n for n in domain if n in allowed_instruments)
             if logical in ('wind_string_trio', 'string_quartet'):
                 # These named chamber arrangements retain their own choice
                 # vocabulary when the independent mixed roster gains players.

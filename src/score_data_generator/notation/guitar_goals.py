@@ -9,7 +9,7 @@ from hashlib import sha256
 import json
 
 from .guitar_realization import (GOAL_POLICY, GOAL_ALGORITHM, MAX_EVENTS, selected_goal, key, q,
-    _harmony, _positions, _shape, _domain, _finger_compatible, structural_feasibility_plan)
+    _harmony, _positions, _shape, _domain, _finger_compatible, _cadence_edges, structural_feasibility_plan)
 
 OBJECTIVE = 'tonal-relative-phrase-contour-density-bass-cost'
 STRUCTURAL_AUTHORITY = 'fixed-structural-path-with-legacy-v1-event-witness'
@@ -102,19 +102,33 @@ def _bounds(source, voice, bar):
 def phrase_goals(source):
     """Reconstruct targets from actual form/motive/activity/register owners."""
     voices = {v['voice_id']: v for v in source['voices']}
-    bars = (source.get('score_variation') or {}).get('bars', [])
+    variation = source.get('score_variation') or {}
+    bars = variation.get('bars', [])
+    # The structural bass still owns the chord root. A temporary foreground
+    # player borrows the actual developed section motive, not the same global
+    # phrase on every return. The string graph applies it to unlocked attacks.
+    lower_leads = {p['section_id']: p['lead_voice']
+        for p in (variation.get('development') or {}).get('sections', ())
+        if voices.get(p['lead_voice'], {}).get('role') == 'bass'}
+    by_start = {(b['voice_id'], b['measure_index']): b['section_id'] for b in bars}
     result = []
     for phrase in source['grammar_plan']['phrases']:
         voice = phrase['voice_id']; start = phrase['start_measure']; end = phrase['end_measure']
         _require(voice in voices and voices[voice]['role'] in ('melody', 'bass'), 'PHRASE_VOICE')
+        section = by_start.get((voice, start))
         motive = phrase.get('motive_degrees')
         motive_source = 'grammar_phrase'
         if motive == [] and phrase['transform'] == 'harmonic_owner' and voices[voice]['role'] == 'bass':
             # Sectional form deliberately leaves a harmony-owned bass without
             # a per-section melodic reference. Its common phrase motive may
             # guide unlocked interior attacks; structural locks still win.
-            motive = (source.get('phrase_plan') or {}).get('motive_degrees')
-            motive_source = 'common_phrase_plan'
+            if lower_leads.get(section) == voice:
+                form = source['grammar_plan']['policy'].get('section_form') or {}
+                motive = form.get('motives', {}).get('develop_' + section)
+                motive_source = 'developed_section'
+            else:
+                motive = (source.get('phrase_plan') or {}).get('motive_degrees')
+                motive_source = 'common_phrase_plan'
         _require(type(motive) in (tuple, list) and 1 <= len(motive) <= 128
             and all(type(n) is int and -64 <= n <= 64 for n in motive), 'MOTIVE_REQUIRED')
         row = dict(goal_id=f'guitar_goal_{voice}_{start}_{end}', voice_id=voice,
@@ -128,6 +142,11 @@ def phrase_goals(source):
             palette = _activity_counts(activity, row['role'])
             density = 1 if row['role'] == 'bass' else palette[
                 _address(source['seed'], 'density', voice, start, end, bar, activity) % len(palette)]
+            if section in lower_leads and row['role'] == 'melody' and bar in (start, end):
+                # Thin the answering treble at the entry, then let the
+                # harmony fill out toward the landing. Only a preference:
+                # every legal string assignment stays in the sampled domain.
+                density = palette[-1] if bar == end else palette[0]
             row['bars'].append(dict(measure_index=bar, activity=activity,
                 phrase_role=actual[0].get('phrase_role', row['role']),
                 section_id=actual[0]['section_id'], reference_section=actual[0]['reference_section'],
@@ -143,7 +162,10 @@ def _problem(source, selection, structural, surface):
     # Finished pitches, event IDs and presentation receipts are not inputs to
     # pre-event planning. The reader separately checks every actual leaf.
     timed = {k: source.get(k) for k in ('seed', 'parts', 'voices', 'measures', 'state_timeline',
-        'harmonies', 'score_variation', 'register_plan', 'structured_harmony', 'phrase_plan')}
+        'harmonies', 'score_variation', 'register_plan', 'phrase_plan')}
+    # The completed source adds derived schedule metadata. The actual timed
+    # harmonies above and the explicit bass policy are the solver inputs.
+    timed['structured_harmony'] = {'policy': source['structured_harmony']['policy']}
     timed['grammar_plan'] = {k: source['grammar_plan'][k] for k in ('policy', 'phrases')}
     timed['tablature'] = {'setups': source['tablature']['setups']}
     timed['events'] = [dict(voice_id=e['voice_id'], measure_index=e['measure_index'],
@@ -179,6 +201,33 @@ def goal_plan(source, selection, structural, *, surface=None):
         observer(dict(owner='guitar_phrase_goals', algorithm=GOAL_ALGORITHM, event='computation_reuse',
             current_physical_computations=0, reused_logical_work=result['receipt']['checked_transitions']))
     return planned, result['goals'], result['receipt']
+
+
+def _simultaneous_arrivals(theory, contexts, harmonies, cadence_keys, events, base, bass, interval):
+    """Constrain only bass attacks needed at an actual upper cadence edge.
+
+    A bass attack between its own two anchors can still sound under the
+    upper voice's last attack. A later bass arrival cannot supply it.
+    """
+    from .tonal_grammar import tone_map
+    goals = {r['to_harmony']: r['kind'] for r in theory.get('cadences', ())}
+    required = {}
+    for k in cadence_keys:
+        if not bass or k[0] in bass:
+            continue
+        h = contexts[harmonies[k]['harmony_id']]
+        kind = goals[h['harmony_ref']]
+        degrees = ((3,5) if kind in ('IAC','modal_IAC') else
+                   (3,) if kind in ('deceptive','modal_deceptive') else (1,))
+        pcs = {( (0,2,4,5,7,9,11)[step] + alter) % 12
+               for (step, alter), degree in tone_map(h).items() if degree in degrees}
+        if any(p % 12 in pcs for p, _, _ in base[k]['positions']):
+            continue
+        start = interval(events[k])[0]
+        for key, e in events.items():
+            if key[0] in bass and interval(e)[0] <= start < interval(e)[1]:
+                required[key] = required.get(key, pcs) & pcs
+    return required
 
 
 def _solve(source, selection, structural, surface):
@@ -227,13 +276,13 @@ def _solve(source, selection, structural, surface):
             if e['voice_id'] == voice and (e['measure_index'] == bar and interval(e)[1] == starts[bar + 1]
                     or e['measure_index'] == bar + 1 and q(e['onset']) == 0):
                 reasons[key(e)].add('tie_chain')
-    cadence_ids = {h['harmony_id'] for h in contexts.values()
-        if h.get('harmony_ref') in {c['to_harmony'] for c in (theory or {}).get('cadences', ())}}
+    harmony_at = {k: _harmony(source, e) for k, e in by_key.items()}
+    cadence_keys = _cadence_edges(rows, lambda event: harmony_at[key(event)], contexts, theory or {})
     declarations = (source.get('structured_harmony') or {}).get('policy', {}).get('events', ())
     h_decl = {h['harmony_id']: d for h, d in zip(source['harmonies'], declarations, strict=bool(declarations))}
     for e in rows:
-        k = key(e); h = _harmony(source, e)
-        if h['harmony_id'] in cadence_ids:
+        k = key(e); h = harmony_at[k]
+        if k in cadence_keys:
             reasons[k].add('cadence')
         if e['voice_id'] not in bass:
             if len(voices) == 1 and q(e['onset']) == q(h['anchor']['onset']):
@@ -249,10 +298,12 @@ def _solve(source, selection, structural, surface):
             reasons[k].add('prepared_bass_reservation')
     from .selection_law import mode_for
     mode = mode_for(source.get('score_variation'))
+    arrivals = _simultaneous_arrivals(theory or {}, contexts, harmony_at, cadence_keys,
+                                        by_key, base, bass, interval)
     tie_continuations = _fully_tied_events(rows, starts, base, ties, surface) if mode is not None else set()
     domains = []; infos = []; counters = {}; prior_end = {}
     for e in rows:
-        work(); k = key(e); h = _harmony(source, e); voice = e['voice_id']; at, end = interval(e)
+        work(); k = key(e); h = harmony_at[k]; voice = e['voice_id']; at, end = interval(e)
         matches = [g for g in goals if g['voice_id'] == voice and g['phrase_start'] <= e['measure_index'] <= g['phrase_end']]
         _require(len(matches) == 1, 'EVENT_GOAL_OWNER')
         goal = matches[0]; bar = next(b for b in goal['bars'] if b['measure_index'] == e['measure_index'])
@@ -290,6 +341,9 @@ def _solve(source, selection, structural, surface):
         domain = _density_domain(domain, counts, locked=bool(reasons[k]), mode=mode)
         if mode is not None:
             _require(len(domain) <= PROCEDURAL_DOMAIN_LIMIT, 'FINITE_DOMAIN_BUDGET_EXHAUSTED')
+        if k in arrivals:
+            domain = tuple(shape for shape in domain if any(p % 12 in arrivals[k] for p, _, _ in shape))
+            _require(bool(domain), 'SIMULTANEOUS_CADENCE_BASS')
         spelling = {}
         # The original feasible path remains an explicit cost reference, not
         # an automatic fallback into the newly conditioned musical domain.
@@ -507,12 +561,30 @@ class _ShapeHistory:
     original product weight. A rejected prefix also rejects its unexamined
     continuation. Singleton cuts can be reused only if no delayed edge crosses.
     """
-    def __init__(self, seed, musical, delayed, work):
+    def __init__(self, seed, musical, delayed, work, laws=None):
+        self.laws = laws
+        self.scale = guitar_proposal_scale(len(musical)) if laws else 0
         self.seed, self.musical, self.work = seed, musical, work
         self.delayed = delayed
         self.crossing = {k for j, indices in enumerate(delayed) for i in indices for k in range(i, j)}
         self.attempts = [0] * len(musical)
         self.draws = [-1] * len(musical)
+        # Keep the established short-graph draw order. Long paths use
+        # two-level rejection to avoid multiplying independent retry costs.
+        self.coupled_to_prefix = self._crosses if len(musical) > 128 else None
+
+    def proposal_weight(self, cost):
+        # A common power-of-two grid avoids a product of unrelated prime
+        # denominators. Round UP, then thin the proposed path exactly.
+        divisor = (12 + cost)**2
+        if not self.scale:
+            return Fraction(144, divisor)
+        return Fraction((144*self.scale + divisor - 1)//divisor, self.scale)
+
+    def _crosses(self, index, start):
+        # All undiscounted movement and string constraints are in the DAG.
+        # Only these older shapes can couple a proposal to a prior block.
+        return any(i < start for i in self.delayed[index])
 
     def separates(self, index):
         return index not in self.crossing
@@ -524,6 +596,14 @@ class _ShapeHistory:
         self.draws[index] = -1
         current = self.musical[index][path[index]]
         extra = 18 * sum(self.musical[i][path[i]] == current for i in self.delayed[index])
+        if self.scale and self.laws[index] != 'free':
+            ratio = Fraction(144, (12 + cost + extra)**2) / self.proposal_weight(cost)
+            if ratio == 1:
+                return True
+            draw = _mass_integer(['guitar_shape_accept', self.seed, index, attempt, path],
+                                 ratio.denominator)
+            self.draws[index] = draw
+            return draw < ratio.numerator
         if not extra:
             return True
         draw = _mass_integer(['guitar_shape_accept', self.seed, index, attempt, path],
@@ -532,7 +612,13 @@ class _ShapeHistory:
         return draw < (12 + cost)**2
 
 
-def _delayed_history(seed, musical, pitch_sets, following, laws, work, layer_limit):
+def guitar_proposal_scale(length):
+    # Keep the proposal denominator within the existing rational receipt.
+    # For short lines use the original exact DAG directly.
+    return 1 << min(26, 12000 // length) if length >= 96 else 0
+
+
+def _delayed_history(seed, musical, pitch_sets, following, laws, work, infos, layer_limit):
     # Decide before the first draw. The product is an upper bound on the
     # number of distinct live shape memories, not a feasibility judgment.
     delayed = [[] for _ in musical]
@@ -541,17 +627,28 @@ def _delayed_history(seed, musical, pitch_sets, following, laws, work, layer_lim
     for i, future in enumerate(following):
         if len(pitch_sets[i]) < 2:
             continue
+        # Even when the next weighted attack shares no *shape*, its motion
+        # cost can distinguish all previous pitches. Include that live choice
+        # in the width estimate before deciding which long lags to defer.
+        if future and laws[future[0]] != 'free':
+            active[i] = future[0]
         for j in future[1:]:
             if laws[j] != 'free' and not pitch_sets[i].isdisjoint(pitch_sets[j]):
                 delayed[j].append(i)
                 active[i] = j
         active = {k: end for k, end in active.items() if end > i}
         width = 1
+        # At a simultaneous or overlapping attack a free voice still
+        # occupies strings. Its shape crosses the boundary even when
+        # its history is invisible to all future motion preferences.
+        if i + 1 < len(infos) and infos[i]['end'] > infos[i+1]['at'] and i not in active:
+            width *= len(pitch_sets[i])
         for k in active:
             width *= len(pitch_sets[k])
         wide |= width > layer_limit
-    if wide:
-        return _ShapeHistory(seed, musical, tuple(map(tuple, delayed)), work)
+    if wide or (guitar_proposal_scale(len(musical)) and any(law != 'free' for law in laws)):
+        lags = delayed if wide else [[] for _ in musical]
+        return _ShapeHistory(seed, musical, tuple(map(tuple, lags)), work, laws)
 
 
 def _sample_event_graph(seed, mode, infos, domains, baseline, voices, work, *, state_limit, bass_voices=()):
@@ -592,6 +689,10 @@ def _sample_event_graph(seed, mode, infos, domains, baseline, voices, work, *, s
     retained_music = 1
     seen_layer = -1
     seen_states = set()
+    # Different motion histories often have exactly the same set of held
+    # strings. Intern that immutable witness set for this layer; the musical
+    # prefixes still have distinct counts, histories and probability masses.
+    resource_sets = {}
     # Counts are implied by musical pitch tuples, never separate sampling
     # tickets. Keep a voice's per-bar choice only until its last unlocked
     # event; locked/prepared/tied events retain their original cardinality.
@@ -615,7 +716,7 @@ def _sample_event_graph(seed, mode, infos, domains, baseline, voices, work, *, s
             future_attacks[voice] = (index, *future_attacks[voice][:3])
     pitch_sets = tuple(frozenset(pitches for pitches in layer if by_music[i][pitches])
                        for i, layer in enumerate(musical))
-    correction = _delayed_history(seed, musical, pitch_sets, following_attacks, laws, work, GRAPH_LIMITS[1])
+    correction = _delayed_history(seed, musical, pitch_sets, following_attacks, laws, work, infos, GRAPH_LIMITS[1])
 
     motion = {}
 
@@ -692,6 +793,7 @@ def _sample_event_graph(seed, mode, infos, domains, baseline, voices, work, *, s
         if seen_layer != index:
             seen_layer = index
             seen_states.clear()
+            resource_sets.clear()
         resources, histories, counts = state
         info = infos[index]; voice = voices.index(info['event']['voice_id'])
         group = count_groups[index]
@@ -733,12 +835,17 @@ def _sample_event_graph(seed, mode, infos, domains, baseline, voices, work, *, s
             local, history = advance_history(index, pitches, histories[voice], updated_counts[voice])
             updated = list(histories)
             updated[voice] = history
-        next_state = frozenset(following), tuple(updated), tuple(updated_counts)
+        key = frozenset(following)
+        held_set = resource_sets.get(key)
+        new_resources = 0 if held_set is not None else len(key)
+        next_state = (key if held_set is None else held_set), tuple(updated), tuple(updated_counts)
         if next_state not in seen_states:
-            _require(retained_resources + retained_music + len(following) + 1 <= state_limit,
+            _require(retained_resources + retained_music + new_resources + 1 <= state_limit,
                 'FINITE_SAMPLING_RESOURCE_BUDGET_EXHAUSTED')
+            if held_set is None:
+                resource_sets[key] = key
             seen_states.add(next_state)
-            retained_resources += len(following)
+            retained_resources += new_resources
             retained_music += 1
         return next_state, local
     from .graph_profiles import current_observer

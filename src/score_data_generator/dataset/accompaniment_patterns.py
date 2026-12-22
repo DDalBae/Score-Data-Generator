@@ -412,7 +412,7 @@ def _validate_inner(source, events, measures, voice, ordinary_beams):
         for h in source['harmonies']:
             if h['anchor']['measure_index'] != number: continue
             require(_ratio(h['anchor']['onset']) == cursor, 'PHRASE_INNER_HARMONY_PARTITION')
-            for base,dots,rest in inner_cells(source['score_variation'],voice,number,_ratio(h['duration'])):
+            for base,dots,rest in inner_cells(source['score_variation'],voice,number,_ratio(h['duration']),start=cursor):
                 duration=Fraction(2**(dots+1)-1,base*2**dots)
                 expected.append((cursor,duration,base,dots,rest or silent or h.get('harmony_kind')=='no_chord'))
                 cursor+=duration
@@ -527,7 +527,8 @@ def _validate_grouped_voice(source, events, number, voice, staff, role, pattern=
             ids = [e['event_id'] for e in members]
             matching = [r for r in beams if r['event_ids'] == ids]
             require(len(matching) == 1 and matching[0]['staff_id'] == staff
-                and matching[0]['note_ids'] == [] and matching[0]['beam_levels'] == [1] * len(ids)
+                and matching[0]['note_ids'] == []
+                and matching[0]['beam_levels'] == [base.bit_length() - 3 for base, _ in cell.durations]
                 and all(type(level) is int for level in matching[0]['beam_levels'])
                 and all(e['beam_group_id'] == matching[0]['relation_id'] for e in members),
                 'GROUPED_RHYTHM_BEAM')

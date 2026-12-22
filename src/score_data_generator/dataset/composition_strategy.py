@@ -676,7 +676,8 @@ def _validate_actual_materials(source, actual, *, projected=False):
         onset = q(contact['onset'])
         require(bar in starts and 0 <= onset < durations[bar] and (len(contact['sounding_pitches']) == len(actual['lines'])), 'STRATEGY_MATERIAL_CONTACT_OWNER_TIME')
         original_parts = (source.get('view_projection') or {}).get('source_part_ids', source['parts'])
-        _contact_pitch_obligations(actual['lines'], contact['sounding_pitches'], len(original_parts) == 1)
+        _contact_pitch_obligations(actual['lines'], contact['sounding_pitches'], len(original_parts) == 1,
+                                   topology=actual.get('topology'))
         for line, pitch in zip(actual['lines'], contact['sounding_pitches'], strict=True):
             if projected and line['voice_id'] not in byvoice:
                 continue
@@ -687,7 +688,7 @@ def _validate_actual_materials(source, actual, *, projected=False):
     return dict(materials=len(materials), placements=len(placements), rhythm_slots=len(slots), actual_material_ids=sorted({p['material_id'] for p in placements}), printed_emphasis='NOT_COMPUTED_BY_MATERIAL_READER')
 
 
-def _contact_pitch_obligations(lines, pitches, single_part):
+def _contact_pitch_obligations(lines, pitches, single_part, *, topology=None):
     """Inspect the declared and actual arrival obligation without calling the sampler."""
     require(len(lines) == len(pitches) and bool(pitches), 'STRATEGY_CONTACT_VOICE_COUNT')
     for line, pitch in zip(lines, pitches, strict=True):
@@ -700,6 +701,19 @@ def _contact_pitch_obligations(lines, pitches, single_part):
                 'STRATEGY_CONTACT_CHAMBER_INTERVALS')
         if single_part and len(lines) >= 3:
             require(pitches[-1] < min(pitches[:-1]), 'STRATEGY_CONTACT_BASS_ORDER')
+    else:
+        from score_data_generator.notation.instrument_registry import INSTRUMENTS
+        require(topology and all((pitches[0]-n)%12 in (0,3,4,5,7,8,9) for n in pitches[1:]),
+                'STRATEGY_CONTACT_ENSEMBLE_INTERVALS')
+        families = {p['part_id']: INSTRUMENTS[p['instrument_id']][2] for p in topology['parts']}
+        groups = {v['voice_id']: families[v['part_id']] for v in topology['voices']}
+        assigned = {}
+        for line, pitch in zip(lines, pitches, strict=True):
+            owners = assigned.setdefault(groups[line['voice_id']], [])
+            if len(owners) == 3:
+                owners.clear()
+            require(pitch not in owners, 'STRATEGY_CONTACT_ENSEMBLE_GROUP')
+            owners.append(pitch)
 
 
 def _validate_field_clock(actual):
@@ -835,8 +849,20 @@ def _validate_pitch_episodes(actual, atoms_by, slot_by, bykey, arrivals, *, proj
         elif relation == 'return':
             parent = earlier.get(episode['source_episode_id'])
             require(parent is not None and episode['material_id'] is None and not indices
-                and operation == 'identity' and offsets == parent['rank_offsets'],
+                and operation in ('identity', 'inversion', 'retrograde'),
                 'STRATEGY_EPISODE_EARLIER_RETURN')
+            if operation != 'identity' or parent['voice_id'] != voice:
+                reference = sections[section_id]['reference']
+                require(type(reference) is int and 0 <= reference < len(actual['sections'])
+                    and actual['sections'][reference]['section_id'] == parent['section_id']
+                    and any(row['section_id'] == parent['section_id']
+                            and row['leader_voice_id'] == parent['voice_id'] for row in actual.get('interactions', ())),
+                    'STRATEGY_EPISODE_RETURN_DONOR')
+            original = parent['rank_offsets']
+            if operation == 'retrograde':
+                original = list(reversed(original))
+            expected = [(n-original[0]) * (-1 if operation == 'inversion' else 1) for n in original]
+            require(offsets == expected, 'STRATEGY_EPISODE_EARLIER_RETURN')
         else:
             require(relation == 'independent' and episode['material_id'] is None
                 and episode['source_episode_id'] is None and not indices and operation == 'identity',
@@ -872,6 +898,10 @@ def _validate_pitch_episodes(actual, atoms_by, slot_by, bykey, arrivals, *, proj
             bound.add(key)
         require(positions == sorted(set(positions)) and positions[-1][0]-positions[0][0] < 4
             and len(contexts) == 1, 'STRATEGY_EPISODE_FINITE_TIME_DOMAIN')
+        if relation == 'return':
+            last = parent['members'][-1]
+            require((last['measure_index'], q(last['onset'])) < positions[0],
+                    'STRATEGY_EPISODE_EARLIER_RETURN')
         earlier[identity] = episode
     require(bound == eligible, 'STRATEGY_EPISODE_ACTUAL_COVERAGE')
 
@@ -950,6 +980,14 @@ def _validate_material_interactions(actual, occurrences, starts, durations, byvo
                 'PHRASE_INTERACTION_SOURCE_SELECTION')
         call_notes = intervals(leader, begin, end, fresh=True)
         require(bool(call_notes), 'STRATEGY_MATERIAL_ACTUAL_CALL')
+        if 'return_placement_id' in row:
+            returned = occurrences.get(row['return_placement_id'])
+            reply = occurrences.get(row.get('response_placement_id'))
+            require(kind != 'ostinato' and returned is not None
+                and returned[0]['voice_id'] == leader and returned[0]['material_id'] == placed['material_id']
+                and 'contour_transform' not in returned[0] and max(end, reply[2] if reply else end) <= returned[1]
+                and returned[2] <= section_end and directions(returned[3]) == directions(call[3]),
+                'PHRASE_PERFORMED_RETURN')
         if answer is None:
             require(kind == 'solo' and row['response_measure'] is None and ('response_placement_id' not in row), 'STRATEGY_MATERIAL_SOLO_RESPONSE')
             continue
@@ -962,13 +1000,6 @@ def _validate_material_interactions(actual, occurrences, starts, durations, byvo
         if opening is not None:
             call_pitches, reply_pitches = call[3], response[3]
             require(placed['material_id'] == replied['material_id'], 'PHRASE_INTERACTION_MOTIF')
-            if 'return_placement_id' in row:
-                returned = occurrences.get(row['return_placement_id'])
-                require(kind != 'ostinato' and returned is not None
-                    and returned[0]['voice_id'] == leader and returned[0]['material_id'] == placed['material_id']
-                    and 'contour_transform' not in returned[0] and max(end, reply_end) <= returned[1]
-                    and returned[2] <= section_end and directions(returned[3]) == directions(call_pitches),
-                    'PHRASE_PERFORMED_RETURN')
             if kind == 'ostinato':
                 require(reply_begin == end and call_pitches == reply_pitches and
                     'contour_transform' not in replied and 'final_duration' not in placed,

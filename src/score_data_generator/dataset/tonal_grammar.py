@@ -4,7 +4,7 @@ from .contract import require
 from .grouped_graph import _ratio
 from .grammar_plan import _active
 from score_data_generator.notation.tonal_grammar import (
-    selected,harmonic_context,melody_domains,melody_edge,tone_map,reserve_nonchords)
+    CADENTIAL_MOTIONS,selected,harmonic_context,melody_domains,melody_edge,tone_map,reserve_nonchords)
 from score_data_generator.notation.voicing import pitch
 
 
@@ -62,13 +62,48 @@ def _sampled_melody_receipt(rows, domains, value, voice_id, *, varied):
     snapshot=inputs()
     frozen=canonical_json_bytes(snapshot)
     def compute():
-        selected=_sampled_melody_path(rows,domains,value,voice_id,varied=varied)
+        actual=rows.copy()
+        material=None
+        if varied:
+            from score_data_generator.notation.long_motion import reserve_return
+            material=reserve_return(actual,domains,value,voice_id)
+        selected=_sampled_melody_path(actual,domains,value,voice_id,varied=varied)
         require(canonical_json_bytes(inputs())==frozen,'TONAL_SAMPLING_INPUT_CHANGED')
-        return result_mapping(selected)
+        result=result_mapping(selected)
+        if material is not None:
+            result['material_return']=material
+        return result
     result,_=operation_computation_result('dataset.tonal_grammar.melody_path',
         ALGORITHM+':'+ARITHMETIC_REVISION,snapshot,compute)
     require(canonical_json_bytes(inputs())==frozen,'TONAL_SAMPLING_INPUT_CHANGED')
     return result
+
+
+def _observed_return(local, relations, material):
+    """Verify real event identities, fresh pitches and exact onset ratios."""
+    tied={note for r in relations if r['kind']=='tie' for note in r['note_ids'][1:]}
+    size = len(material['steps']) + 1
+    require(3 <= size <= 5 and material['direction'] in (-1, 1), 'TONAL_RETURN_LENGTH')
+    windows=[]
+    for role,direction in (('statement',1),('answer',material['direction'])):
+        start=material[role]
+        events=local[start:start+size]
+        require(len(events)==size and all(e['measure_index']==material[role+'_bar']
+                and e['voice_id']==material['voice_id'] for e in events)
+                and all(len(e['notes'])==1 and e['notes'][0]['note_id'] not in tied for e in events),
+                'TONAL_RETURN_FRESH_ATTACKS')
+        notes=[e['notes'][0]['sounding_midi'] for e in events]
+        times=[_ratio(e['onset']) for e in events]
+        require([b-a for a,b in zip(notes,notes[1:])]==[direction*d for d in material['steps']],
+                'TONAL_RETURN_SOUNDING_INTERVALS')
+        windows.append((events[0]['measure_index'],[b-a for a,b in zip(times,times[1:])],
+                        [e['event_id'] for e in events]))
+    (m,gaps,statement),(n,returns,answer)=windows
+    a,c=gaps[0],returns[0]
+    require(n-m>=4 and min(*gaps,*returns)>0 and all(a*y==c*x for x,y in zip(gaps,returns,strict=True)),
+            'TONAL_RETURN_ONSET_RELATION')
+    return dict(statement_events=statement,answer_events=answer,steps=material['steps'],
+                direction=material['direction'],time_scale=[(c/a).numerator,(c/a).denominator])
 
 
 def melody(source,voice):
@@ -209,8 +244,23 @@ def melody(source,voice):
     require(requested<={w['kind'] for w in nonchords},'ADVANCED_NONCHORD_REALIZATIONS_REQUIRED')
     result={'status':'ACTUAL_MELODY_RECONSTRUCTED','cadences':witnesses,'nonchords':nonchords,'checked_transitions':checks}
     if sampling is not None:
+        if 'material_return' in sampling:
+            result['material_return']=_observed_return(local,source['relations'],sampling.pop('material_return'))
         result['sampling']=sampling
     return result
+
+
+def _cadence_arrivals(rows, cadences):
+    """Bind each claim to neighbouring realized harmony rows in score order."""
+    edges = {(a['harmony_ref'], b['harmony_ref']): (a,b) for a,b in zip(rows,rows[1:])}
+    for goal in cadences:
+        edge = edges.get((goal['from_harmony'],goal['to_harmony']))
+        require(edge is not None,'TONAL_CADENCE_ADJACENT_HARMONIES')
+        a,b = edge
+        kind = goal['kind'].removeprefix('modal_')
+        require((a['degree'], b['degree']) in CADENTIAL_MOTIONS.get(kind, ()),
+                'TONAL_CADENCE_ROOT_MOTION')
+        yield goal, b
 
 
 def validate(source):
@@ -220,8 +270,7 @@ def validate(source):
     contexts=harmonic_context(source['score_variation']['theory'],source['harmonies'],source['structured_harmony']['policy'],selection=source['score_variation'])
     basses={v['voice_id']:v for v in source['voices'] if v['role']=='bass'}
     bass_witness=[]
-    for goal in source['score_variation']['theory']['cadences']:
-        h=next(h for h in contexts.values() if h['harmony_ref']==goal['to_harmony'])
+    for goal,h in _cadence_arrivals(tuple(contexts.values()), source['score_variation']['theory']['cadences']):
         for voice in basses:
             attacks=[e for e in source['events'] if e['voice_id']==voice and e['measure_index']==h['measure_index']
                 and _ratio(e['onset'])==Fraction(*h['onset']) and e['notes']]

@@ -4,6 +4,47 @@ from .contract import require
 from .grouped_graph import _ratio
 
 
+def check_bass_lead(source, section, intent, voices):
+    """Prove a two-voice guitar transfer against the actual section."""
+    from score_data_generator.notation.guitar_realization import selected_goal
+    from score_data_generator.notation.music_development import evolving
+    variation = source['score_variation']
+    chart = (source.get('tablature') or {}).get('harmony_chart') or {}
+    lead = intent['lead_voice']
+    require(evolving(variation)
+        and variation['policy']['sampling']['logical_family'] == 'fretted_guitar'
+        and selected_goal(chart.get('policy')) and intent['purpose'] != 'closure'
+        and len(voices) == 2 and {v['role'] for v in voices.values()} == {'melody','bass'}
+        and voices[lead]['role'] == 'bass', 'DEVELOPMENT_BASS_FOREGROUND_AUTHORITY')
+    sid = section['section_id']
+    start = section['start_measure']
+    end = start + section['measure_count'] - 1
+    rows = [b for b in variation['bars'] if b['section_id']==sid and b['phrase_role']=='lead']
+    require(sorted(b['measure_index'] for b in rows) == list(range(start, end+1))
+        and all(b['voice_id']==lead and b['development']['rhythm_relation']=='material'
+                for b in rows), 'DEVELOPMENT_BASS_FOREGROUND_BINDING')
+    for call in variation['development'].get('interactions', ()):
+        if call['section_id'] != sid or call['measure_index'] == 1:
+            continue
+        bar = next((b for b in rows if b['measure_index'] == call['measure_index']), None)
+        require(bar is not None, 'GUITAR_FOREGROUND_CALL_BAR')
+        if bar['bass_pattern'] in ('chord_member', 'pulse'):
+            require(call['donor'] == lead, 'GUITAR_FOREGROUND_CALL')
+    expected = source['grammar_plan']['policy']['section_form']['motives'].get('develop_' + sid)
+    goals = [g for g in chart['phrase_goals'] if g['voice_id']==lead
+             and g['phrase_start']==start and g['phrase_end']==end]
+    require(expected and len(goals)==1 and goals[0]['motive_source']=='developed_section'
+            and goals[0]['motive_degrees']==expected, 'GUITAR_FOREGROUND_MOTIVE')
+    # An unrelated voice or an unperformed planning record cannot establish
+    # a transfer. The ordinary development check also excludes incoming ties.
+    actual = {e['event_id'] for e in source['events'] if e['voice_id']==lead
+              and start <= e['measure_index'] <= end and e['notes']}
+    realized = [r for r in chart['event_realizations'] if r.get('goal_id')==goals[0]['goal_id']]
+    require(actual and len(realized)==len(actual) and {r['event_id'] for r in realized}==actual
+            and all(r['voice_id']==lead and len(r['sounding_midi'])==1 for r in realized),
+            'GUITAR_FOREGROUND_ATTACK_OWNER')
+
+
 def validate_tonal(source, voice):
     from score_data_generator.notation.guitar_chart import validate_source
     from score_data_generator.notation.guitar_surface import selected, key, _spelling
@@ -15,7 +56,7 @@ def validate_tonal(source, voice):
     require(selected(policy) and (1<=len(source['voices'])<=2 if event_context else len(source['voices'])==1)
         and source['voices'][0]==voice, 'GUITAR_SURFACE_TONAL_OWNER')
     validate_v2_voice_roles(source,source['grammar_plan']['policy']['section_form'])
-    if event_context and source.get('instrument_techniques',{}).get('harmonics'):
+    if source.get('instrument_techniques',{}).get('harmonics'):
         from .harmonics import validate_harmonics
         validate_harmonics(source)
     validate_source(source)
@@ -30,7 +71,7 @@ def validate_tonal(source, voice):
             and _ratio(h['anchor']['onset'])<=_ratio(event['onset'])<_ratio(h['anchor']['onset'])+_ratio(h['duration']))
         surface=rows.get(event['event_id'])
         for note in event['notes']:
-            p=note['written_pitch']; base=_base_midi(source,note) if event_context else note['sounding_midi']
+            p=note['written_pitch']; base=_base_midi(source,note)
             written=(base,
                 7*p['octave']+'cdefgab'.index(p['step'])+part['transposition_diatonic'],p['alter'])
             expected=(tuple(surface['held_pitch']) if surface and surface['role']=='suspension'
@@ -172,6 +213,33 @@ def _selected_activity_counts(source, chart):
     return actual
 
 
+def _check_cadence_edges(source, locks):
+    """Reconstruct the exact reservation from sounded source events and time."""
+    theory = (source.get('score_variation') or {}).get('theory') or {}
+    destinations = {c['to_harmony'] for c in theory.get('cadences', ())}
+    intervals = {h['harmony_ref']: h for h in theory.get('intervals', ())
+                 if h['harmony_ref'] in destinations}
+    require(set(intervals) == destinations, 'GUITAR_GOAL_CADENCE_DESTINATION')
+    by_bar = {}
+    for e in source['events']:
+        if e['notes']:
+            by_bar.setdefault(e['measure_index'], []).append((e['voice_id'], _ratio(e['onset'])))
+    expected = set()
+    for interval in intervals.values():
+        bar = interval['measure_index']
+        start = Fraction(*interval['onset'])
+        stop = start + Fraction(*interval['duration'])
+        active = {}
+        for voice, at in by_bar.get(bar, ()):
+            if start <= at < stop:
+                active.setdefault(voice, []).append(at)
+        for voice, times in active.items():
+            expected.update(((voice, bar, min(times)), (voice, bar, max(times))))
+    actual = [(r['voice_id'], r['measure_index'], _ratio(r['onset']))
+              for r in locks if 'cadence' in r['reasons']]
+    require(len(actual) == len(expected) and set(actual) == expected, 'GUITAR_GOAL_CADENCE_EDGES')
+
+
 def _goal_observations(source, chart):
     """Actual pitch/count/role evidence; soft targets are not success claims."""
     from score_data_generator.notation.guitar_goals import (
@@ -179,6 +247,7 @@ def _goal_observations(source, chart):
     from score_data_generator.notation.guitar_realization import GOAL_ALGORITHM
     from .grammar_plan import _active
     receipt = chart['goal_allocation']
+    _check_cadence_edges(source, receipt['locks'])
     from score_data_generator.notation.selection_law import mode_for
     sampled = mode_for(source.get('score_variation')) is not None
     expected_goals = phrase_goals(source)
@@ -274,14 +343,17 @@ def _sampled_goal_trace(source,chart):
     from score_data_generator.notation.music_development import motive_cost
     from score_data_generator.notation.voicing import pitch
     allocation=chart['goal_allocation'];sampling=allocation['sampling']
+    from score_data_generator.notation.guitar_goals import guitar_proposal_scale
     correction = allocation.get('correction')
+    scale = guitar_proposal_scale(len(chart['event_realizations'])) if correction else 0
     if correction is not None:
         require(type(correction) is dict and set(correction) == {
             'attempts','draws','delayed','target_path_mass'} and all(
                 type(correction[k]) is list and len(correction[k]) == len(chart['event_realizations'])
                 for k in ('attempts','draws','delayed')), 'GUITAR_HISTORY_CORRECTION_SHAPE')
     _selected_activity_counts(source,chart)
-    require(type(sampling) is dict and set(sampling)=={field.name for field in fields(PathSamplingResult)}
+    require(type(sampling) is dict and set(sampling)=={
+            f.name for f in fields(PathSamplingResult) if not f.metadata.get('omit_none')}
         and sampling['algorithm']==(ALGORITHM if correction is None else 'complete-proposal-with-shape-rejection')
         and sampling['sampling_unit']=='semantic-sounding-pitch-tuple-path','GUITAR_SAMPLING_RECEIPT_SCOPE')
     events={event['event_id']:event for event in source['events']}
@@ -351,7 +423,15 @@ def _sampled_goal_trace(source,chart):
                     and type(delayed) is list and all(type(i) is int and i in eligible for i in delayed)
                     and delayed == sorted(set(delayed)), 'GUITAR_HISTORY_CORRECTION_OWNER')
             extra = 18 * sum(eligible[i] == pitches for i in delayed)
-            if extra:
+            if scale and law != 'free':
+                seed = source['score_variation']['policy']['root_seed']
+                base = (12 + local - extra)**2
+                proposal = Fraction(-(-(144*scale)//base), scale)
+                ratio = Fraction(144, (12 + local)**2) / proposal
+                expected = -1 if ratio == 1 else _mass_integer(['guitar_shape_accept', seed,
+                    index, attempt, sampling['path'][:index+1]], ratio.denominator)
+                require(draw == expected and draw < ratio.numerator, 'GUITAR_HISTORY_REJECTION_DRAW')
+            elif extra:
                 seed = source['score_variation']['policy']['root_seed']
                 require(draw == _mass_integer(['guitar_shape_accept', seed, index, attempt,
                         sampling['path'][:index+1]], (12 + local)**2)
@@ -359,7 +439,7 @@ def _sampled_goal_trace(source,chart):
             else:
                 require(draw == -1, 'GUITAR_HISTORY_UNUSED_DRAW')
             local -= extra
-        edge_mass=Fraction(1) if law=='free' else Fraction(12,12+local)**2
+        edge_mass=Fraction(1) if law=='free' else (proposal if scale else Fraction(12,12+local)**2)
         completion=_ratio(step['completion_mass']);state_mass=_ratio(step['state_mass'])
         require(type(sampling['path'][index]) is int and sampling['path'][index]>=0
             and step['candidate_index']==sampling['path'][index]

@@ -85,6 +85,78 @@ def _clip(index, element, owner, neighbor, owner_id, neighbor_id):
     return True
 
 
+def _restore_tab_endpoint(index, relation, carriers, stems, shapes):
+    """Follow a displaced duration stem only when two native levels still
+    terminate at its original fret column. Never move a fret or stem.
+    """
+    from score_data_generator.visual.beams import _levels_at
+
+    polygons = [shape.points for shape in shapes]
+    if len(stems) < 3 or any(len(p) != 4 or len(set(p)) != 4 or
+            len({x for x,_ in p}) != 2 or len({y for _,y in p}) != 2 for p in polygons):
+        return False
+    observed = [_levels_at(polygons, s[0]) for s in stems]
+    missing = [i for i,n in enumerate(relation.beam_levels) if n != observed[i]]
+    if len(missing) != 1 or missing[0] not in (0, len(stems)-1):
+        return False
+    j, = missing
+    if observed[j] != 0 or relation.beam_levels[j] != 2:
+        return False
+    side = 1 if j else -1
+    x, half, low, high, _ = stems[j]
+    edges = {side * max(side*u for u,_ in p) for p in polygons}
+    if len(edges) != 1 or half <= 0:
+        return False
+    edge, = edges
+    gap = side*(x-edge)
+    if gap <= 0 or gap+half >= abs(x-stems[j-side][0])/2:
+        return False
+    # Verify the common signed stem inset from independent, visible digit
+    # baselines. This excludes multi-fret chords and ambiguous columns.
+    centers = []
+    for carrier in carriers:
+        outlines = [g for g in carrier.iter() if g.get('class') == 'omr-text-outline'
+                    and not index.hidden[g]]
+        if len(outlines) != 1 or not outlines[0].get('data-text','').isdigit():
+            return False
+        g, = outlines
+        xy = tuple(map(float, g.get('data-baseline','').split()))
+        if len(xy) != 4 or xy[0] >= xy[2]:
+            return False
+        centers.append(index.matrices[g].apply((xy[0]+xy[2])/2, (xy[1]+xy[3])/2)[0])
+    offset = stems[1][0] - centers[1]
+    if (any(a >= b for a,b in zip(centers, centers[1:]))
+            or not 0.9*half <= abs(offset) <= half+1e-7
+            or any(abs(s[1]-half) > 1e-7 or (i != j and abs(s[0]-centers[i]-offset) > 1e-7)
+                   for i,s in enumerate(stems))
+            or abs(side*(edge-centers[j]-offset)-abs(offset)) > 1e-7):
+        return False
+    target = x + side*half
+    proposed = [tuple((target if u == edge else u,v) for u,v in p) for p in polygons]
+    primary = [p for p in proposed if all(_at_tip(p, s) for s in stems)]
+    if len(primary) != 1 or [_levels_at(proposed,s[0]) for s in stems] != list(relation.beam_levels):
+        return False
+    secondary = next(p for p in proposed if p is not primary[0])
+    if not all(low <= v <= high for _,v in secondary):
+        return False
+    left, right = sorted((edge,target))
+    for shape in index.shapes:
+        if not shape.visible or not shape.bbox or shape in shapes:
+            continue
+        a,b,c,d = shape.bbox
+        if (a < right and left < c and any(b < max(v for _,v in p) and min(v for _,v in p) < d
+                                          for p in polygons)):
+            if (index.ancestor(shape.element,'tabGrp') is not carriers[j]
+                    or index.ancestor(shape.element,'stem') is None):
+                return False
+    for shape,points in zip(shapes,proposed,strict=True):
+        element = shape.element
+        inv = index.matrices[element].inverse()
+        element.set('points', ' '.join(f'{u:.17g},{v:.17g}' for u,v in (inv.apply(*p) for p in points)))
+        element.set('data-omr-tab-displaced-stem', relation.event_ids[j])
+    return True
+
+
 def _join_tab_secondary(index, group, relation):
     """Close a short under-run of an existing hook or a two-sixteenth beam."""
     from score_data_generator.visual.beams import _levels_at
@@ -113,7 +185,7 @@ def _join_tab_secondary(index, group, relation):
         return False
     primary = [s for s in shapes if all(_at_tip(s.points, stem) for stem in stems)]
     if len(primary) != 1:
-        return False
+        return _restore_tab_endpoint(index, relation, carriers, stems, shapes)
     secondary = next(s for s in shapes if s is not primary[0])
     polygons = [s.points for s in shapes]
     observed = [_levels_at(polygons, stem[0]) for stem in stems]

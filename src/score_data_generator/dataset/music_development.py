@@ -26,6 +26,8 @@ def validate(source):
     require(len(sections)==len(purposes) and 2<=len(sections)<=16,'DEVELOPMENT_SECTION_COUNT')
     form=source['grammar_plan']['policy']['section_form'];materials=form['motives'];resolved={}
     voices={v['voice_id']:v for v in source['voices']}
+    from score_data_generator.notation.phrase_texture import support_motives
+    support = support_motives(plan,form)
     from score_data_generator.notation.music_development import answering_dynamic
     reply=answering_dynamic(plan)
     held={n for r in source['relations'] if r['kind']=='tie' for n in r.get('note_ids',[])[1:]}
@@ -33,8 +35,29 @@ def validate(source):
     for sec,p in zip(sections,purposes,strict=True):
         require(sec['section_id']==p['section_id'] and sec['start_measure']==cursor,'DEVELOPMENT_CONTIGUOUS_SOURCE_TIME')
         end=cursor+sec['measure_count'];cursor=end
-        require(p['lead_voice'] in voices and voices[p['lead_voice']]['role'] not in ('bass','rhythm','broken_chord'),
-            'DEVELOPMENT_LEAD_ROLE')
+        require(p['lead_voice'] in voices, 'DEVELOPMENT_LEAD_ROLE')
+        role = voices[p['lead_voice']]['role']
+        if role == 'broken_chord':
+            from score_data_generator.notation.music_development import compatible_flexible_harmony
+            sampling = variation['policy']['sampling']
+            choices = sampling['variety']
+            require(sentence_selected(variation) and sampling['logical_family']=='grouped_piano'
+                and choices['accompaniment']=='auto' and sampling['harmony_mode']=='auto'
+                and compatible_flexible_harmony(sampling) and not choices['repetition_windows']
+                and choices.get('phrase_interaction')!='ostinato'
+                and p['purpose'] in ('response','contrast','development','transition','climax'),
+                'DEVELOPMENT_CHORD_FOREGROUND_AUTHORITY')
+            lanes = [b for b in variation['bars'] if b['section_id']==sec['section_id']
+                     and b['phrase_role']=='lead']
+            require(len(lanes)==sec['measure_count'] and all(b['voice_id']==p['lead_voice']
+                and b['development']['rhythm_relation']=='material' for b in lanes)
+                and all(r['responder']==p['lead_voice'] for r in plan.get('interactions',())
+                        if r['section_id']==sec['section_id']), 'DEVELOPMENT_CHORD_FOREGROUND_BINDING')
+        elif role=='bass':
+            from .guitar_surface import check_bass_lead
+            check_bass_lead(source,sec,p,voices)
+        else:
+            require(role!='rhythm', 'DEVELOPMENT_LEAD_ROLE')
         require(p['reference'] is None or p['reference'] in resolved,'DEVELOPMENT_EARLIER_REFERENCE')
         require(p['material_ref']==('develop_'+p['reference'] if p['reference'] else p['material_ref']) and (p['reference'] is not None or not p['material_ref'].startswith('develop_'))
             and p['material_ref'] in materials,'DEVELOPMENT_MATERIAL_REFERENCE')
@@ -43,6 +66,11 @@ def validate(source):
             kind=op['kind']
             if kind=='fragment':
                 require(2<=op['value']<=len(values),'DEVELOPMENT_FRAGMENT_SCOPE');values=values[:op['value']]
+            elif kind=='sequence':
+                step=op.get('value')
+                require(len(values)==3 and type(step) is int and step in (-2,-1,1,2),
+                        'DEVELOPMENT_SEQUENCE_SCOPE')
+                values=values+[n+step for n in values]
             elif kind=='retrograde':values=list(reversed(values))
             elif kind=='inversion':values=[2*op['value']-v for v in values]
             elif kind=='rotate':
@@ -70,11 +98,18 @@ def validate(source):
                 pitched=[e for e in pitched if _ratio(e['onset']) in anchors or
                     (e['measure_index'],_ratio(e['onset'])) in harmonic]
             directions=[]
+            phase_start = 0
             for ordinal,(a,b) in enumerate(zip(pitched,pitched[1:]),1):
+                if (identity,b['measure_index']) in support:
+                    current,planned = support[identity,b['measure_index']]
+                    if support[identity,a['measure_index']][0] != current:
+                        phase_start = ordinal
+                        continue
                 if b['notes'][0]['note_id'] in held:continue
                 pa,pb=(e['notes'][0]['written_pitch'] for e in (a,b))
                 actual_delta=7*(pb['octave']-pa['octave'])+'cdefgab'.index(pb['step'])-'cdefgab'.index(pa['step'])
-                wanted=planned[ordinal%len(planned)]-planned[(ordinal-1)%len(planned)]
+                index=ordinal-phase_start
+                wanted=planned[index%len(planned)]-planned[(index-1)%len(planned)]
                 directions.append((wanted,actual_delta))
             moving=[(a,b) for a,b in directions if a]
             voice_rows.append(dict(voice_id=identity,role=voice['role'],new_leaf_attacks=attacks,
@@ -129,7 +164,16 @@ def _validate_phrases(source):
     phrases=development.get('phrases')
     require(type(phrases) is list and phrases,'DEVELOPMENT_PHRASE_PLAN')
     required={'phrase_id','voice_id','section_id','start_measure','end_measure','minimum_attack_bars'}
-    require(all(type(p) is dict and set(p)==required for p in phrases),'DEVELOPMENT_PHRASE_FIELDS')
+    from score_data_generator.notation.music_development import evolving
+    from score_data_generator.notation.phrase_texture import MOTIVE_TRANSFORMS
+    support = {v['voice_id'] for v in source['voices'] if v['role']=='support'} if evolving(variation) else set()
+    for p in phrases:
+        require(type(p) is dict and type(p.get('voice_id')) is str,'DEVELOPMENT_PHRASE_FIELDS')
+        if p['voice_id'] in support:
+            require(set(p)==required|{'motive_transform'} and p['motive_transform'] in MOTIVE_TRANSFORMS,
+                'DEVELOPMENT_SUPPORT_MOTIVE_TRANSFORM')
+        else:
+            require(set(p)==required,'DEVELOPMENT_PHRASE_FIELDS')
     by_id={p['phrase_id']:p for p in phrases}
     require(len(by_id)==len(phrases),'DEVELOPMENT_PHRASE_IDENTITY')
     rows={(r['voice_id'],r['measure_index']):r for r in variation['bars']}
@@ -219,10 +263,25 @@ def _validate_phrase_packets(source,rows):
     from score_data_generator.notation.rule_music import roll_measure
     from score_data_generator.notation.advanced_tonality import held_measure
     from .grammar_plan import _active
+    from .phrase_flow import entry_audit
+    entry_audit(source)
     variation=source['score_variation'];policy=source['grammar_plan']['policy']
     metric=policy.get('metric_rhythm')
     if metric is None:return
     theory=variation['theory'];selection=variation['policy']
+    # A cadence can now land on beat one. Recover its preceding melody
+    # obligation by reference, independently of the producer descriptor.
+    from score_data_generator.notation.music_development import evolving
+    approaches = set()
+    if evolving(variation):
+        origins = {c['from_harmony'] for c in theory['cadences']}
+        approaches = {h['measure_index'] for h in theory['intervals']
+                      if h['harmony_ref'] in origins}
+        arrivals = {c['to_harmony'] for c in theory['cadences']}
+        landings = {h['measure_index'] for h in theory['intervals']
+                    if h['harmony_ref'] in arrivals}
+    else:
+        landings = {s['start_measure']+s['measure_count']-1 for s in variation['sections']}
     voices={v['voice_id']:v for v in source['voices']}
     ties=(policy.get('state_context') or {}).get('ties',())
     for (voice,number),row in rows.items():
@@ -234,7 +293,8 @@ def _validate_phrase_packets(source,rows):
         state=_active(source['state_timeline'],voices[voice]['semantic_staff_id'],number,Fraction(0))
         if any(s['staff_id']==voices[voice]['semantic_staff_id'] and s['measure_index']==number
                 and _ratio(s['onset']) for s in source['state_timeline']):continue
-        force=(any(number==s['start_measure']+s['measure_count']-1 for s in variation['sections'])
+        force=(number in approaches
+            or number in landings
             or any(t['voice_id']==voice and number in (t['from_measure'],t['from_measure']+1) for t in ties)
             or any(s['voice_id']==voice and s['measure_index']==number for s in metric.get('slurs') or ()))
         d=row['development'];factor=Fraction(*d['duration_factor'])
@@ -251,6 +311,19 @@ def _validate_phrase_packets(source,rows):
             if windows:at=end;continue
             minimum=2 if group==0 and any(t['voice_id']==voice and t['from_measure']+1==number
                 for t in theory.get('suspensions',())) else 1
+            if minimum == 2:
+                # Reconstruct the need for a departing attack from the actual
+                # meter, dominant duration and cadence endpoint, not a receipt.
+                incomplete = {c['from_harmony'] for c in theory['cadences']
+                              if c['kind'] in ('IAC', 'modal_IAC')}
+                if any(h['measure_index'] == number and h['degree'] == 5
+                       and h['harmony_ref'] in incomplete and Fraction(*h['onset']) == at
+                       and Fraction(*h['duration']) == span for h in theory['intervals']):
+                    minimum = 3
+            if not force and minimum==1 and d.get('entry_plan') and d['entry_plan'][group]!='material':
+                # Both melodic and inner entries were checked above.
+                at=end
+                continue
             material,rests,_=_expected_phrase_packet(selection,reference,span/factor,group,role='melody',
                 force_attacks=force,min_atoms=minimum,material_scale=factor,reserve_carrier=False)
             durations=tuple(Fraction(2**(dots+1)-1,2**dots)/base*factor for base,dots,_ in material)
@@ -263,6 +336,26 @@ def _validate_phrase_packets(source,rows):
             cursor=at;expected=[]
             for index,duration in enumerate(durations):
                 expected.append((cursor,duration,index in rests));cursor+=duration
+            if evolving(variation) and len(rests)>1 and not force and minimum==1:
+                # Rebuild silent intervals from absolute boundaries. They
+                # may contract only inside this group, with no lost attack.
+                from score_data_generator.notation.binary_rhythm import split_binary
+                from itertools import groupby
+                result=[]
+                for resting,rows_ in groupby(expected,key=lambda v:v[2]):
+                    run=list(rows_)
+                    if resting and len(run)>1:
+                        t=run[0][0]
+                        atoms=split_binary(run[-1][0]+run[-1][1]-t,max_dots=1)
+                        limit=(8,16,16,32,32)[int(selection['difficulty'][1])-1]
+                        if (len(atoms)<len(run) and ((t-at)*atoms[0][0]).denominator==1
+                                and all(a[0]<=limit for a in atoms)):
+                            run=[]
+                            for base,dots,_ in atoms:
+                                duration=Fraction(2**(dots+1)-1,base*2**dots)
+                                run.append((t,duration,True));t+=duration
+                    result.extend(run)
+                expected=result
             require(cursor==end and [(_ratio(e['onset']),_ratio(e['duration']),not bool(e['notes'])) for e in events]==expected,
                 'DEVELOPMENT_PHRASE_LITERAL_PACKET')
             at=end

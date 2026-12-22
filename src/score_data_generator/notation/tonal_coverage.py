@@ -35,6 +35,34 @@ def required(context):
     return tuple(sorted(t for t,d in tones.items() if d in degrees))
 
 
+def impossible_interval(contexts, frozen, options):
+    """Check exact one-choice-per-attack masks before building history states.
+
+    Ignoring cross-attack restrictions gives a superset. Exhausting it proves
+    impossibility. Passing it never certifies voicing or replaces the graph.
+    """
+    missing = {}
+    for key, context in contexts.items():
+        sounded = {(p[1] % 7, p[2]) for p in frozen.get(key, ())}
+        tones = tuple(t for t in required(context) if t not in sounded)
+        if tones:
+            missing[key] = (tones, {0})
+    for key, candidates in options:
+        if key not in missing:
+            continue
+        tones, prior = missing[key]
+        masks=set()
+        for pitches in candidates:
+            played = {(p[1] % 7, p[2]) for p in pitches}
+            masks.add(sum(1<<i for i,t in enumerate(tones) if t in played))
+        reachable = {a | b for a in prior for b in masks}
+        if (1<<len(tones))-1 in reachable:
+            del missing[key]
+        else:
+            missing[key] = (tones, reachable)
+    return next(iter(missing), None)
+
+
 def prepare(contexts, frozen, groups):
     """Inputs are harmony IDs and sounding (MIDI, diatonic, alter) tuples."""
     duties={key:tones for key,value in contexts.items() if (tones:=required(value))}

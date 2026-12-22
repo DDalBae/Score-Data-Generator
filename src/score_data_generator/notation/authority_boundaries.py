@@ -100,6 +100,49 @@ def field_requirements(sections, fifths, selection=None):
     return result
 
 
+def _episode_pick(mode, seed, section_id, *path, values, costs):
+    from .composition_strategy import POLICY
+    from .selection_law import laws_for, draw
+    law, = laws_for(mode or 'context_weighted', seed, 'harmonic_section', (section_id,))
+    return draw(law, [POLICY, seed, *path], values, costs=costs)
+
+
+def _functional_route(selection, seed, identity, length, *, incoming, outgoing, previous):
+    """A boundary owns its tendency notes, not necessarily the same two roots."""
+    from .tonal_grammar import TRANSITIONS
+    mode = selection.get('selection_mode')
+    def choose(*path, values, costs):
+        return _episode_pick(mode, seed, identity, *path, values=values, costs=costs)
+
+    if selection.get('development_scope') == 'independent':
+        # Incoming tonic and mediant can resolve over I or vi. V7 and vii°
+        # both supply the leading tone and fourth required at the other end.
+        starts = (1, 6) if incoming else TRANSITIONS[previous] if previous else (1, 3, 4, 6)
+        ends = ((5,), (7,)) if outgoing else ((5, 1), (4, 1), (5, 6), (2, 5))
+        pairs = []
+        for end in ends:
+            if len(end) == length:
+                if end[0] in starts:
+                    pairs.append((end[0], end[1:]))
+                continue
+            reachable = {end[0]}
+            for _ in range(length-len(end)):
+                reachable = {d for d, next_ in TRANSITIONS.items() if reachable.intersection(next_)}
+            pairs.extend((start, end) for start in starts if start in reachable)
+        if not pairs:
+            # A two-slot incoming resolution may leave room for only one
+            # closing degree. Keep the resolution and an admitted successor.
+            pairs = [(d, (e,)) for d in starts for e in TRANSITIONS[d] if e in (1, 5)]
+        first, terminal = choose('functional_goals', identity, values=pairs,
+            costs=[int(d != 1) + int(end[-1] not in (1, 5)) for d,end in pairs])
+    else:
+        first = 1
+        terminal = (5,) if outgoing else (5, 1) if length >= 3 else (1,)
+    return (first, *degree_path(length-1, previous=first, terminal=terminal,
+        select=lambda i,legal,prior:choose('functional',identity,i,values=legal,
+                                           costs=[3*(d==prior) for d in legal])))
+
+
 def harmonic_intervals(sections, metric, seed, fifths, selection=None):
     from .composition_strategy import pick
     if type(fifths) is not int or not -7<=fifths<=7:
@@ -120,13 +163,13 @@ def harmonic_intervals(sections, metric, seed, fifths, selection=None):
             intervals.append((bar,Fraction(0),midpoint))
             if split: intervals.append((bar,midpoint,row.duration-midpoint))
         outgoing=index+1<len(sections) and sections[index+1].pitch_authority!='functional'
-        terminal=(5,) if outgoing else (5,1) if len(intervals)>=3 else (1,)
-        degrees=(1,*degree_path(len(intervals)-1,previous=1,terminal=terminal,
-            select=lambda i,legal,previous:pick(seed,'functional',section.section_id,i,
-                values=legal,costs=[3*(d==previous) for d in legal])))
+        incoming = index > 0 and sections[index-1].pitch_authority != 'functional'
+        degrees = _functional_route(selection or {}, seed, section.section_id, len(intervals),
+            incoming=incoming, outgoing=outgoing,
+            previous=result[-1].degree if index and not incoming else None)
         for i,(degree,(bar,onset,duration)) in enumerate(zip(degrees,intervals,strict=True)):
             local,mode,minor=tonal_at(selection or {},fifths,bar)
-            seventh=outgoing and i==len(intervals)-1
+            seventh=outgoing and i==len(intervals)-1 and degree==5
             recipe,alter=diatonic_recipe(degree,fifths=local,mode=mode,minor=minor,seventh=seventh)
             tonic=(4*local+(5 if mode=='minor' else 0))%7; root=scale_spell(28+tonic+degree-1,local,mode,minor)
             from .structured_harmony import BASE_DEGREES
@@ -202,7 +245,9 @@ def reserve(plan, metric, voices, parts):
                 (coverage|bit[c[0]]|future)&required==required for future in suffix[index+1]))
             # All selected tendency voices own actual preparation and arrival;
             # list position no longer assigns the tendency or discards a voice.
-            kind,pitch,step=pick(plan.component_seed,'boundary',left.section_id,right.section_id,line.voice_id,
+            kind,pitch,step=_episode_pick(plan.selection.selection_mode,plan.component_seed,
+                left.section_id if left.pitch_authority=='functional' else right.section_id,
+                'boundary',left.section_id,right.section_id,line.voice_id,
                 values=tuple(candidates),costs=[abs(p-line.center)+(12 if kind in represented else 0)
                     for kind,p,step in candidates])
             represented.add(kind)

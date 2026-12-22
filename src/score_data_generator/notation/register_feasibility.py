@@ -117,9 +117,9 @@ def topology(context, instrumentation, policy, measures):
 
 
 def support_domains(context, selection, harmony_policy, harmonies, voicing, parts, voices,
-                    measures, phrases, bass_windows):
+                    measures, phrases, bass_windows, *, guides=None):
     """Necessary local order domains; the full voice-leading graph stays final."""
-    from .constrained_voicing import candidates, slot_for
+    from .constrained_voicing import candidates, slot_for, requires_melody_ceiling
     from .developed_bass import selected as developed, joint_member_domain
     from .voicing import pitch
     from .register_plan import window_for
@@ -136,6 +136,8 @@ def support_domains(context, selection, harmony_policy, harmonies, voicing, part
             and ratio(h['anchor']['onset']) <= ratio(cell['onset'])
             < ratio(h['anchor']['onset']) + ratio(h['duration']))
     bass, support, counts = [], [], {}
+    guide_pair = (guides is not None and sum(v['role'] == 'support' for v in voices) >= 2
+        and selection.get('policy', selection).get('sampling', {}).get('harmony_mode') == 'auto')
     for cell in context['cells']:
         if cell['rest']:
             continue
@@ -175,16 +177,66 @@ def support_domains(context, selection, harmony_policy, harmonies, voicing, part
             recipe = harmony_policy['symbols'][declaration['recipe_ref']]
             values = candidates(harmony['root_step'], harmony['root_alter'], recipe, harmony_policy['policy_id'], spec)
             bounds = part['declared_range']; offset = part['transposition_semitones']
-            values = tuple(tuple(p[0] for p in candidate.pitches) for candidate in values if all(
+            valid = tuple(candidate for candidate in values if all(
                 bounds['sounding_min'] <= p[0] <= bounds['sounding_max']
                 and bounds['written_min'] <= p[0] - offset <= bounds['written_max'] for p in candidate.pitches))
-            support.append((voice['voice_id'], number, start, end, values))
+            values = tuple(tuple(p[0] for p in candidate.pitches) for candidate in valid)
+            notes = ()
+            if (guide_pair and spec['placement'] == 'single'
+                    and not requires_melody_ceiling(voicing, role, part['instrument_id'])):
+                notes = tuple((degree, p[0]) for candidate in valid
+                    for _, degree, p in candidate.leaves if degree in (3, 7))
+            support.append((voice['voice_id'], number, start, end, values, harmony['harmony_id'], notes))
     result = {}
-    for voice, number, start, end, values in support:
+    for voice, number, start, end, values, harmony_id, notes in support:
         floor = max((minimum for a, b, minimum in bass if a < end and start < b), default=None)
         eligible = tuple(value for value in values if floor is None or min(value) > floor)
+        if notes and floor is not None:
+            lane = guides.setdefault((number, harmony_id), {}).setdefault(voice, set())
+            lane.update((degree, midi) for degree, midi in notes if midi > floor)
         result.setdefault(voice, []).append((number, eligible))
     return result
+
+
+def prefer_support_pairs(windows, legal, guides):
+    """Keep a third and seventh reachable on distinct lanes before allocation.
+
+    The melody has not sounded yet, so this is a preference, never a new
+    coverage requirement. Try only a single existing legal window at a time.
+    Keep earlier reachable pairs and leave all actual resolutions to the graph.
+    """
+    pairs = []
+    for (number, _), lanes in guides.items():
+        group = {i: lanes[w['voice_id']] for i, w in enumerate(windows)
+            if i in legal and w['voice_id'] in lanes and w['start_measure'] <= number <= w['end_measure']}
+        if len(group) >= 2 and any(d == 7 for notes in group.values() for d, _ in notes):
+            pairs.append(group)
+
+    def reachable(group, moved=None, delta=0):
+        owners = {3: set(), 7: set()}
+        for i, notes in group.items():
+            w = windows[i]
+            shift = delta if i == moved else 0
+            for degree, midi in notes:
+                if w['sounding_min'] + shift <= midi <= w['sounding_max'] + shift:
+                    owners[degree].add(i)
+        return bool(owners[3] and owners[7] and len(owners[3] | owners[7]) >= 2)
+
+    for group in pairs:
+        if reachable(group):
+            continue
+        protected = [other for other in pairs if reachable(other)]
+        moves = []
+        for i in group:
+            for center in legal[i]:
+                delta = center - windows[i]['center_midi']
+                if (delta and reachable(group, i, delta) and
+                        all(reachable(other, i, delta) for other in protected if i in other)):
+                    moves.append((abs(delta), i, delta))
+        if moves:
+            _, index, delta = min(moves)
+            for key in ('written_min', 'written_max', 'sounding_min', 'sounding_max', 'center_midi'):
+                windows[index][key] += delta
 
 
 def filter_centers(centers, width, offset, region, domains):

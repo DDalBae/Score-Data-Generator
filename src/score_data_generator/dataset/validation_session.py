@@ -193,7 +193,7 @@ class ValidationSession:
     # Only expensive independently computed results get a protected share.
     # Raw snapshots and inexpensive JSON markers compete with payload bytes.
     # Both classes may borrow unused capacity; neither class can pin an entry.
-    _PROOF_NAMESPACES = frozenset({"invariant", "validated_json", "operation_computation",
+    _PROOF_NAMESPACES = frozenset({"invariant", "validated_json", "render_observations", "operation_computation",
         "independent_feature_reference_v1", "optical_geometry_v1"})
 
     def __init__(self, *, max_bytes=64 * 1024 * 1024, max_entries=256, counters=None):
@@ -212,6 +212,21 @@ class ValidationSession:
     @classmethod
     def _entry_class(cls, key):
         return "proof" if key[0] in cls._PROOF_NAMESPACES else "payload"
+
+    def transfer_voicing_calculations(self, target):
+        """Move only exact, immutable reader arithmetic within one capture.
+
+        The page reads and validates its own bytes, reassembles the graph
+        problem, looks up the exact key and checks the actual path receipt.
+        No payload, source success, geometry or producer entry crosses over.
+        """
+        require(type(target) is ValidationSession and target is not self,
+                "VALIDATION_GRAPH_DESTINATION")
+        prefix = ("operation_computation", VALIDATOR_REVISION, "reader_constrained_voicing_graph")
+        for key in tuple(self.entries):
+            if key[:3] == prefix and key[4] == 'json':
+                value, _ = self._remove(key)
+                target._put(key, value)
 
     def clear(self, *, reason="explicit"):
         require(reason in {"explicit", "scope_exit", "payload_clear"}, "VALIDATION_CACHE_CLEAR_REASON")
@@ -241,8 +256,23 @@ class ValidationSession:
             if (bytes_full and self._class_bytes[kind] + added * incoming_size > self.max_bytes // 2
                     or entries_full and self._class_entries[kind] + added > self.max_entries // 2):
                 borrowing.add(kind)
-        return next((key for key in self.entries if self._entry_class(key) in borrowing),
-            next(iter(self.entries)))
+        # Short per-group rhythm cells can fill the entry budget several
+        # times in one score. Prefer the producer and independent reader
+        # graph within their existing class before evicting either for a
+        # cheap cell. Byte pressure and single-entry sessions keep plain LRU.
+        oldest = None
+        def expensive(key):
+            return (len(key) > 2 and key[0] == 'operation_computation'
+                    and key[2] in ('producer_constrained_voicing_graph',
+                                   'reader_constrained_voicing_graph'))
+        for key in self.entries:
+            if self._entry_class(key) not in borrowing:
+                continue
+            if oldest is None:
+                oldest = key
+            if (bytes_full or not entries_full or not expensive(key)):
+                return key
+        return oldest if oldest is not None else next(iter(self.entries))
 
     def _get(self, key):
         entry = self.entries.get(key)
@@ -344,6 +374,38 @@ class ValidationSession:
             self._count("source_document_validation_computes")
         else:
             self._count("source_document_validation_hits")
+        return value
+
+    def render_observations(self, inputs, mei, compute):
+        """Bind a render's common checks to actual reader values and MEI.
+
+        Each caller has already resolved its own source, projection and
+        engraving payloads. A custom reader can supply changed JSON even
+        when its file descriptors are unchanged. Fingerprint its actual
+        arguments separately so peak encoding space is bounded by the
+        largest single graph. Non-JSON values never alias a valid hit.
+        """
+        if type(mei) is not bytes or not _plain_json_containers(inputs):
+            return compute()
+
+        def binding():
+            # Already decoded JSON. Keep even key order for a conservative
+            # identity, without producing a second normalized graph.
+            return tuple((name, digest(json.dumps(value, ensure_ascii=False,
+                allow_nan=False, separators=(',', ':')).encode('utf-8')))
+                for name, value in inputs.items())
+
+        signature = binding()
+        key = ('render_observations', VALIDATOR_REVISION, signature, len(mei), digest(mei))
+        value = self._get(key)
+        if value is not None:
+            self._count('render_validation_hits')
+            return deepcopy(value)
+        value = compute()
+        require(_plain_json_containers(inputs) and binding() == signature,
+            'RENDER_VALIDATION_INPUT_MUTATED')
+        self._put(key, deepcopy(value))
+        self._count('render_validation_computes')
         return value
 
     def validated_json(self, key, compute):

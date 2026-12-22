@@ -1,0 +1,54 @@
+{
+  "accompaniment": "auto",
+  "advanced_harmony": {
+    "development": true,
+    "modal_collection": "none",
+    "modulation": "common_chord_pivot",
+    "nonchords": [],
+    "policy_id": "advanced-functional-vocabulary-v1",
+    "productions": [
+      "applied_V7"
+    ]
+  },
+  "body_measures": 16,
+  "budgets": {
+    "max_attempts": 1,
+    "max_clean_pages": 8,
+    "max_images": 16,
+    "max_pages_per_parent": 4,
+    "max_parents": 1,
+    "max_payload_bytes": 134217728,
+    "max_retries": 0,
+    "max_total_score_pixels": 72000000,
+    "max_workers": 1
+  },
+  "composition_strategy": "functional",
+  "concert_fifths": 0,
+  "development": true,
+  "difficulty": "D2",
+  "expression": true,
+  "family": "grouped_piano",
+  "instrument": "piano",
+  "meter": [
+    3,
+    4
+  ],
+  "minor_policy": "natural",
+  "mode": "major",
+  "music_style": "chromatic-instrumental-v1",
+  "phrase_form": "evolving",
+  "phrase_interaction": "handoff",
+  "piano_inner_voice": false,
+  "policy_id": "shared-music-request",
+  "presentation": "auto",
+  "primary_pages": 2,
+  "quarter_bpm": 120,
+  "root_seed": 4663367124572134006,
+  "selection_mode": "mixed",
+  "tempo_change": "none",
+  "texture_palette": [
+    "offbeat_chords",
+    "voiced_arpeggio",
+    "sustained_chords"
+  ]
+}

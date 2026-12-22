@@ -1,5 +1,28 @@
 # Public preview scope
 
+## 0.1.0a2
+
+The public checkout passed 179 tests on Windows x64 with CPython 3.13.9. The [example index](../examples/README.md) includes 16 automatic requests and five advanced inputs. We checked selection and explanation for the automatic inputs and parsed the advanced requests.
+
+The four documented compositions below ran with Python site packages disabled. Each command read back the typed score, engraving plan and MIDI timing. We checked the saved file hashes.
+
+| Request | Written note leaves | MIDI attacks | MEI views |
+| --- | ---: | ---: | --- |
+| [Piano D3](../examples/piano.json) | 177 | 176 | Full score |
+| [Piano D4](../examples/piano-d4.json) | 242 | 241 | Full score |
+| [Flute, clarinet and cello](../examples/trio.json) | 194 | 171 | Full score |
+| [Guitar](../examples/guitar.json) | 102 | 102 | Staff and TAB |
+
+A tie can connect several written notes to one attack. In the D3 piano example, one note continues from bar four into bar five. The guitar command now uses the ensemble MIDI scope for the two independent voices. Its standard and TAB views refer to the same sounding events.
+
+The [piano walkthrough](../README.md#quick-start) also passed the installed-wheel preview. We checked both PNG pages and their source binding. The evolving piano and independent quintet examples were checked through selection and explanation only in this checkout.
+
+The local preview does not qualify an exported dataset. We did not rerun the locked package workflow, the full development suite or cross-platform checks for this update. Human playability, musical quality and exact ink overlap have no computed score. Generated files stay outside the repository.
+
+## Earlier 0.1.0a1 checks
+
+These observations refer to the previous public source and examples.
+
 | Area | Checked locally | Limit |
 | --- | --- | --- |
 | Request selection | All 14 automatic requests resolve and explain their choices. All five advanced inputs pass their respective input parsers. | Selection alone cannot predict page fit. |
@@ -9,7 +32,3 @@
 | Standalone preview | The extracted checkout composed the piano example and printed two pages matching the prior local reference bytes in a separate directory with spaces and non-ASCII characters. | The extraction ran on the same Windows machine. |
 | Locked generation | A Windows x64 CPython 3.13.9 run rendered the trio, matching both original pages. A separate reader validated the exported two-page package with six staff masks. | This run requested no image children. No cross-host parity claim. |
 | Coverage | The included tests exercise public input, owner selection, JSON, typed score, beat-repeat semantics and the documented command inputs. | A complete historical regression and independent tests on other operating systems remain deferred. |
-
-This source distribution contains [editable requests](../examples/README.md). Generate scores locally following the [piano walkthrough](../README.md#quick-start). The table reports observations from runs with the same generator and input files. Rendered pages, MIDI files and the test dataset are kept outside the repository.
-
-Human playability, musical quality and exact ink overlap have no computed score in this preview. No training admission, model evaluation or recognition result follows from package verification.

@@ -92,11 +92,19 @@ def band_document_source(source):
         and policy.get('form') is not None)
 
 
-@lru_cache(maxsize=64)
-def _form_bars(seed, form, measures):
+def _band_sections(policy):
+    # The accompaniment and the two speakers must use exactly the same graph.
+    # Only the automatic line request owns the choice of an earlier idea.
     from .strategy_materials import _sections
+    mode = 'mixed' if policy.form == 'auto' and policy.melody_strategy == 'line_first' else None
+    return _sections(policy.form_seed, policy.form_measures, policy.form, mode=mode)
+
+
+@lru_cache(maxsize=64)
+def _form_bars(policy):
     from .rule_sampling import choose
-    sections = _sections(seed, measures, form)
+    seed = policy.form_seed
+    sections = _band_sections(policy)
     result = []
     for section in sections:
         role = {'statement': 'verse', 'return': 'return'}.get(section.function, 'contrast')
@@ -114,7 +122,7 @@ def _form_bars(seed, form, measures):
 @lru_cache(maxsize=64)
 def band_line_materials(policy, density):
     """One section graph supplies the sung statement and the keyboard answer."""
-    from .strategy_materials import _fresh_material, _sections, transform_atoms
+    from .strategy_materials import _fresh_material, transform_atoms
     from .rule_sampling import choose
     from score_data_generator.contracts.composition_strategy import StrategyMaterialOperation
     if policy.melody_strategy != 'line_first':
@@ -123,7 +131,7 @@ def band_line_materials(policy, density):
     unit, max_atoms = {'sparse': (4, 3), 'medium': (8, 5), 'dense': (16, 8)}[density]
     materials = []
     bars = []
-    for section in _sections(policy.form_seed, policy.form_measures, policy.form):
+    for section in _band_sections(policy):
         if section.reference is None:
             atoms = _fresh_material(policy.form_seed, section, length, unit, 'spare',
                                     max_atoms=max_atoms).atoms
@@ -132,12 +140,28 @@ def band_line_materials(policy, density):
             argument = 1 if section.transformation == 'rotate' else 0
             atoms = transform_atoms(parent, (StrategyMaterialOperation(section.transformation, argument),))
         materials.append(atoms)
+        # Share a section clock with the bass, kit and guitar. Draw the
+        # opening player and the handoff time before resolving any pitches.
+        players = ('voice_soprano', 'piano')
+        key = ['band_exchange', policy.form_seed, section.section_id]
+        first = choose([*key, 'statement'], players)
+        other = players[1-players.index(first)]
+        duration = section.end_measure-section.start_measure+1
+        change = choose([*key,'answer'], range(1,duration)) if duration>1 else 1
         for bar in range(section.start_measure, section.end_measure + 1):
             offset = bar - section.start_measure
-            speaker = ('voice_soprano' if offset == 0 else 'piano' if offset == 1 else
-                       choose(['band_line_speaker', policy.form_seed, section.section_id, bar],
-                              ('voice_soprano', 'piano')))
-            answer = transform_atoms(atoms, (StrategyMaterialOperation('inversion'),)) if speaker == 'piano' else atoms
+            speaker = first if offset < change else other
+            if offset > change:
+                speaker = choose([*key,'extension',bar],players)
+            if bar == policy.form_measures and all(name == bars[0][0] for name,_ in bars):
+                speaker = players[1-players.index(bars[0][0])]
+            answer = atoms
+            if offset:
+                operation = choose([*key,'development',bar,speaker],
+                    ('retrograde','inversion','rotate','identity'),
+                    weights=(2,3,2,1) if speaker!=first else (1,1,2,3))
+                argument = choose([*key,'phase',bar],range(1,len(atoms))) if operation=='rotate' else 0
+                answer = transform_atoms(atoms,(StrategyMaterialOperation(operation,argument),))
             bars.append((speaker, answer))
     return tuple(bars)
 
@@ -149,7 +173,7 @@ def phrase_section(policy, measure_number):
     if policy.form is not None:
         if not 1 <= measure_number <= policy.form_measures:
             raise ValueError('RHYTHM_SECTION_FORM_MEASURES')
-        return _form_bars(policy.form_seed, policy.form, policy.form_measures)[measure_number - 1]
+        return _form_bars(policy)[measure_number - 1]
     return ("verse", "verse", "contrast", "contrast", "fill", "break",
             "return", "return")[(measure_number - 1) % 8]
 
@@ -183,6 +207,71 @@ def role_for_part(instrument, voice_number):
             "kit_upper" if voice_number == 1 else "kit_lower"}.get(instrument)
 
 
+def _speaker_accents(atoms):
+    """Exact eighth positions, without moving sixteenths onto nearby attacks."""
+    accents = set()
+    pos = Fraction()
+    for atom in atoms:
+        if atom.rank_offset is not None:
+            accents.add(pos * 8)
+        pos += atom.duration
+    return accents
+
+
+def _phrase_attacks(policy, density, role, bar, base, ticks):
+    """Choose a response to the actual speaker, on the existing eighth grid.
+
+    Each half-bar is a quarter pair or a dotted quarter. One free vote is
+    a complete attack set for that half, subject to its anchors. The bass
+    retains the approach to the next harmony; gaps never exceed four ticks.
+    """
+    if policy.form != 'auto' or policy.melody_strategy != 'line_first':
+        return base
+    from itertools import combinations
+    from .selection_law import draw, laws_for
+
+    materials = band_line_materials(policy, density)
+    speaker, atoms = materials[bar-1]
+    line = _speaker_accents(atoms)
+    # At a handoff, let bass, kick or guitar recall actual attacks of the
+    # preceding player in gaps left by the new one. The pulse anchors stay
+    # fixed. A free draw on this bar retains all complete half-bar choices.
+    echoes = set()
+    relay = None
+    if bar > 1 and materials[bar-2][0] != speaker:
+        echoes = _speaker_accents(materials[bar-2][1]) - line
+        if echoes:
+            relay = draw('free', ['band_relay', policy.form_seed, speaker, bar],
+                         ('guitar', 'bass', 'kit_lower'))
+    step = ticks//2
+    result = set()
+    law, = laws_for('mixed', policy.form_seed, 'ensemble_support', ((speaker, bar),))
+    for start in range(0, ticks, step):
+        grid = range(start, start+step)
+        # The full-kit contract declares the first pitched entry at zero.
+        opening = bar == 1 and start == 0
+        locked = {start} if role != 'guitar' or opening else set()
+        if role == 'bass' and ticks-1 in grid and ticks-1 in base:
+            locked.add(ticks-1)
+        target = len(set(grid).intersection(base))
+        lower = max(1, target-1, len(locked))
+        upper = min(step, target + int(density != 'sparse'))
+        choices = [row for size in range(lower, upper+1)
+                   for row in combinations(grid, size) if locked.issubset(row)]
+        # Guitar answers the voice in the gaps. Bass and kick support
+        # the melodic accents, with a preference for the groove's pulse.
+        def cost(row):
+            overlap = sum(t in line for t in row)
+            conflict = overlap if role == 'guitar' else len(row)-overlap
+            answer = sum(t in echoes for t in row)
+            return (6*abs(len(row)-target) + 3*conflict + len(set(row).difference(base))
+                    + (-7 if relay == role else 2) * answer)
+
+        result.update(draw(law, ['band_support', policy.form_seed, bar, speaker, role, start],
+                           choices, costs=[cost(row) for row in choices]))
+    return result
+
+
 def beat_cells(policy, density, role, measure_number):
     """(onset, duration, rest, hit instruments, connecting bass) in whole notes.
 
@@ -204,6 +293,7 @@ def beat_cells(policy, density, role, measure_number):
             attacks = {(i + 1) % ticks for i in attacks}
         elif section == "return":
             attacks = attacks | {ticks - 1}
+        attacks = _phrase_attacks(policy, density, role, measure_number, attacks, ticks)
         return tuple((Fraction(i, 8), Fraction(1, 8), i not in attacks, (), False)
                      for i in range(ticks))
     if role == "bass":
@@ -214,6 +304,7 @@ def beat_cells(policy, density, role, measure_number):
             starts = [0, 1, 3, 4, 5] if compound else [0, 2, 4, 6, 7]
         if section == "contrast":
             starts = sorted({0, ticks // 2, ticks - 2, *starts})
+        starts = sorted(_phrase_attacks(policy, density, role, measure_number, starts, ticks))
         return tuple((Fraction(i, 8), Fraction(j-i, 8), False, (),
                       policy.bass_connecting_notes and density != "sparse" and i == ticks-1)
                      for i, j in zip(starts, starts[1:] + [ticks]))
@@ -223,6 +314,7 @@ def beat_cells(policy, density, role, measure_number):
             attacks |= {5} if compound else {3, 7}
         if section == "contrast":
             attacks |= {2} if compound else {5}
+        attacks = _phrase_attacks(policy, density, role, measure_number, attacks, ticks)
         return tuple((Fraction(i, 8), Fraction(1, 8), i not in attacks,
                       ("kick",) if i in attacks else (), False) for i in range(ticks))
     if role != "kit_upper":

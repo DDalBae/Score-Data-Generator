@@ -13,18 +13,23 @@ def balanced_token_lines(tokens, pressures, line_count):
     prefix = [0]
     for weight in weights:
         prefix.append(prefix[-1] + weight)
-    states = {(0, 0): (0, ())}
+    states = {0: (0, ())}
     for lines in range(1, line_count + 1):
-        for end in range(lines, min(count, 6 * lines) + 1):
+        # Every remaining line consumes 1..6 whole tokens. Prefixes that
+        # cannot finish never enter the next layer, even on long documents.
+        remaining = line_count - lines
+        current = {}
+        for end in range(max(lines, count - 6 * remaining), min(count - remaining, 6 * lines) + 1):
             choices = []
             for size in range(1, min(6, end) + 1):
-                prior = states.get((lines - 1, end - size))
+                prior = states.get(end - size)
                 if prior is not None:
                     load = prefix[end] - prefix[end - size]
                     choices.append((prior[0] + load * load, prior[1] + (size,)))
             if choices:
-                states[lines, end] = min(choices)
-    sizes = states[line_count, count][1]
+                current[end] = min(choices)
+        states = current
+    sizes = states[count][1]
     offset, result = 0, []
     for size in sizes:
         result.append(tuple(n for token in tokens[offset:offset + size] for n in token))

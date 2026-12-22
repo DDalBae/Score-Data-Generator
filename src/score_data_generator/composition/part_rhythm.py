@@ -59,6 +59,12 @@ def metric_cells(policy, voice, measure, start, duration, state, *, section_form
                 boundaries.append(q - metric_phase)
         from score_data_generator.notation.advanced_tonality import held_measure
         if held_measure((controlled or {}).get('theory'),voice.voice_id,measure):boundaries=[]
+        if segmented_development:
+            from score_data_generator.notation.phrase_flow import sustained
+            if sustained(controlled, voice.voice_id, measure):
+                require(not rows and not force_attacks and not cursor and not metric_phase,
+                        'PHRASE_SUPPORT_HOLD_WINDOW')
+                boundaries = []
         for boundary in [*boundaries, end]:
             remaining = boundary - cursor
             if not remaining:

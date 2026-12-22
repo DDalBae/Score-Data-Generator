@@ -35,7 +35,14 @@ def execute_clean_capture(request, destination, *, protected=(), workers=1, resu
     protected = (*protected, *(root for root, _ in selections))
     output = validate_external_root(Path(destination).absolute(), protected)
     require(resume or not output.exists(), "CLEAN_CAPTURE_OUTPUT_EXISTS")
-    source = RunSourceSet(selections).collect()
+    # Run admission and the page worker reconstruct the same large allocation
+    # graph for a single score. Share only its calculation in this process.
+    transfer = None
+    if (workers == 1 and not resume and extension is None
+            and len(selections) == 1 and len(selections[0][1]) == 1):
+        from score_data_generator.dataset.validation_session import ValidationSession
+        transfer = ValidationSession()
+    source = RunSourceSet(selections).collect(_capture_calculations=transfer)
     require(all(type(row.get("raster_size")) is list and len(row["raster_size"]) == 2
         and all(type(v) is int and v > 0 for v in row["raster_size"])
         and row["raster_size"][0] * row["raster_size"][1] <= 16_000_000 for row in source.rows),
@@ -181,7 +188,8 @@ def execute_clean_capture(request, destination, *, protected=(), workers=1, resu
             for arguments in args:
                 queue_observation["peak_in_flight"] = 1
                 queue_observation["submitted_page_tasks"] += 1
-                reports.append(compute_page_key(*arguments))
+                reports.append(compute_page_key(*arguments, _capture_calculations=transfer))
+                transfer = None
         else:
             from concurrent.futures import ProcessPoolExecutor
             with ProcessPoolExecutor(max_workers=min(workers, len(tasks)), mp_context=process_context,

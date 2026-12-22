@@ -33,8 +33,58 @@ def metric_beaming_selected(selection):
     if not selection:
         return False
     sampling = selection.get('policy', selection).get('sampling', {})
-    return (sampling.get('logical_family') == 'grouped_piano'
-        and bool(sampling.get('variety', {}).get('phrase_interaction')))
+    from .phrase_texture import mobile_register
+    return (sampling.get('logical_family') == 'grouped_piano' and
+        (bool(sampling.get('variety', {}).get('phrase_interaction'))
+         or bool(sampling.get('variety', {}).get('development')) and mobile_register(selection)))
+
+
+def piano_spacing(candidates, start, end, melody, attacks=()):
+    """Hard voice order and a soft, duration-weighted upper-part distance.
+
+    Attacks are (lane, duration) on the actual arpeggio clock. A block chord
+    instead holds every member. No objective changes the free sampling law.
+    """
+    length = end - start
+    if length <= 0 or not candidates:
+        raise ValueError('PIANO_SPACING_DOMAIN')
+    intervals = []
+    cursor = start
+    for lane, duration in attacks or ((None, length),):
+        if duration <= 0:
+            raise ValueError('PIANO_SPACING_DURATION')
+        stop = cursor + duration
+        for a, b, pitches in melody:
+            if a < stop and cursor < b:
+                intervals.append((lane, min(pitches), min(stop,b)-max(cursor,a)))
+        cursor = stop
+    if cursor != end:
+        raise ValueError('PIANO_SPACING_CLOSURE')
+    occupied = {lane for lane, _ in attacks}
+    allowed, costs = [], []
+    for pitches in candidates:
+        if attacks and occupied != set(range(len(pitches))):
+            raise ValueError('PIANO_SPACING_LANE_COVERAGE')
+        pressure = Fraction()
+        valid = True
+        for lane, ceiling, overlap in intervals:
+            distance = ceiling - (max(pitches) if lane is None else pitches[lane])
+            if distance <= 0:
+                valid = False
+                break
+            # Prefer an inner line within an octave. A wider voicing is
+            # still legal, and silence contributes no vertical pressure.
+            pressure += overlap * (3*max(0, distance-11) + 2*max(0, 3-distance))
+        allowed.append(valid)
+        costs.append(int(pressure/length))
+    return tuple(allowed), tuple(costs)
+
+
+def occupancy_key(windows):
+    """Bind graph reuse to exact local attack order, clocks and ownership."""
+    return [[voice, bar, list(onset.as_integer_ratio()),
+             [[lane, *duration.as_integer_ratio()] for lane, duration in attacks]]
+            for (voice, bar, onset), attacks in sorted(windows.items())]
 
 
 def local_texture_selected(selection):
@@ -78,8 +128,18 @@ def interval_texture_choice(selection, meter, groups, measure, start, duration, 
     policy = selection.get('policy', selection)
     episode = (measure, str(start), str(duration))
     law = laws_for(mode_for(selection), policy['root_seed'], 'accompaniment_interval', (episode,))[0]
-    pattern = draw(law, address(selection,'texture','interval',*episode), tuple(candidates),
-        costs=[0 if candidate == intent_pattern else 8 for candidate in candidates])
+    from .music_development import evolving
+    # The multi-bar draw already committed this gesture. Use a local draw
+    # only if a short harmony cannot host the gesture's complete chord.
+    if 'development' in selection and evolving(selection) and intent_pattern in candidates:
+        candidates = [intent_pattern]
+        law, = laws_for(mode_for(selection),policy['root_seed'],'texture_phrase',(
+            next(b['development']['phrase_id'] for b in selection['bars']
+                 if b['texture']==intent_pattern and b['measure_index']==measure),))
+        pattern = intent_pattern
+    else:
+        pattern = draw(law, address(selection,'texture','interval',*episode), tuple(candidates),
+            costs=[0 if candidate == intent_pattern else 8 for candidate in candidates])
     return dict(measure_index=measure,onset=start,duration=duration,intent_pattern=intent_pattern,
         pattern=pattern,candidate_patterns=tuple(candidates),selection_law=law)
 
@@ -161,8 +221,14 @@ def grouped_cells(meter, groups, *, role, measure, start, duration, pattern=None
             count = duration * 8
             if count.denominator != 1:
                 raise ValueError('PLANNED_TEXTURE_EIGHTH_GRID')
-            return tuple(GroupedCell(((8, 0),) * min(2, int(count)-i), min(2, int(count)-i) > 1)
-                for i in range(0, int(count), 2))
+            if tuple(meter) == (3, 4) and count == 2:
+                # A 2+1 or 1+2 beat harmonic split still needs the three
+                # upper members in its short interval. Keep the downbeat
+                # and the next chord boundary fixed.
+                return (GroupedCell(((8, 0), (16, 0), (16, 0)), True),)
+            group = 3 if tuple(meter) == (6, 8) and len(intervals) == 2 else 2
+            return tuple(GroupedCell(((8, 0),) * min(group, int(count)-i), min(group, int(count)-i) > 1)
+                for i in range(0, int(count), group))
         from .binary_rhythm import split_binary
         return tuple(GroupedCell(((base, dots),)) for base, dots, ratio in split_binary(duration))
     holds = {Fraction(1, 4): (4, 0), Fraction(3, 8): (4, 1), Fraction(1, 2): (2, 0)}

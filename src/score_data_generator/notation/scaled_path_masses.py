@@ -1,4 +1,5 @@
 """Exact complete-path sums with one integer scale per harmonic graph layer."""
+from array import array
 from collections import OrderedDict
 from contextlib import nullcontext
 from fractions import Fraction
@@ -108,6 +109,8 @@ def _ram(pool, sizes, scales, bits, max_degree, q_bytes, graph_arithmetic_bytes)
     # Charge a full original-index key and a full-width contribution per
     # direct LRU entry, including a transient insertion prior to eviction.
     cache = (CACHE_ENTRIES + 1) * (512 + key + large)
+    # Representative lookup uses the cache allocation before the LRU opens.
+    cache += getsizeof(array('H')) + max(sizes) * array('H').itemsize
     # One row's grouping lists, positive CDF amplitudes and arithmetic
     # temporaries. Scales/coefficients are charged independently of the spool.
     row = (max_degree + 1) * (4 * large + 512)
@@ -159,6 +162,31 @@ class _Wire:
                 raise ValueError('PATH_SAMPLING_MASS_BITS_LIMIT')
 
 
+def _suffix_aliases(values, count):
+    """Within one common scale equal numerators have identical arithmetic.
+
+    Use the original state indices in the CDF. Dropping an alias on eviction
+    only costs a future addition, never a path or an occurrence of an edge.
+    """
+    indices = array('H', [0]) * count
+    seen = {}
+    dead = None
+    for j in range(count):
+        value = values[j]
+        if not value:
+            if dead is None:
+                dead = j
+            indices[j] = dead
+            continue
+        representative = seen.get(value)
+        if representative is None:
+            if len(seen) == CACHE_ENTRIES:
+                seen.clear()
+            representative = seen[value] = j
+        indices[j] = representative
+    return indices, dead
+
+
 def _build(graph, flags, tx, sizes, scales, bits, multipliers, work, wire):
     vectors = [None] * len(sizes)
     vectors[-1] = tx.vector(len(graph))
@@ -173,11 +201,14 @@ def _build(graph, flags, tx, sizes, scales, bits, multipliers, work, wire):
         cache = OrderedDict()
         values = vectors[i] = tx.vector(i)
         following = vectors[i+1]
+        aliases, dead = _suffix_aliases(following, sizes[i+1])
         for row in range(layer.row_count):
             portions = {}
             start, stop = layer.row_bounds(row)
             for _, successor, slot in layer.records(start,stop):
-                portions.setdefault(multipliers[i][slot],[]).append(successor)
+                index = aliases[successor]
+                if index != dead:
+                    portions.setdefault(multipliers[i][slot],[]).append(index)
             scans += stop-start
             groups += len(portions)
             total = None
@@ -185,12 +216,26 @@ def _build(graph, flags, tx, sizes, scales, bits, multipliers, work, wire):
                 key = q, tuple(sorted(successors))
                 contribution = cache.get(key)
                 if contribution is None:
-                    subtotal = following[successors[0]]
-                    for at in successors[1:]:
-                        work.charge('group_sum')
-                        subtotal += following[at]
+                    # Rows with different contextual costs can still have the
+                    # same suffix multiset. Share its unweighted sum using
+                    # the identity coefficient in the same bounded cache.
+                    plain = (1, key[1])
+                    subtotal = cache.get(plain)
+                    if subtotal is None:
+                        subtotal = following[successors[0]]
+                        for at in successors[1:]:
+                            work.charge('group_sum')
+                            subtotal += following[at]
+                        if q != 1 and len(successors) >= 3:
+                            cache[plain] = subtotal
+                            if len(cache) > CACHE_ENTRIES:
+                                cache.popitem(last=False)
+                    else:
+                        cache.move_to_end(plain)
                     if q == 1:
                         contribution = subtotal
+                    elif subtotal == 1:
+                        contribution = q
                     else:
                         work.charge('group_multiply')
                         contribution = q * subtotal
@@ -212,6 +257,7 @@ def _build(graph, flags, tx, sizes, scales, bits, multipliers, work, wire):
             wire.observe('state',i,row,total,scales[i],work)
             values[row] = total
         cache.clear()
+        del aliases
         work.emit('complete_layer',rows=layer.row_count,scanned_edges=scans,group_hits=hits)
     return vectors, dict(scanned_edges=scans,groups=groups,group_hits=hits)
 
@@ -223,7 +269,8 @@ def _fraction(numerator, denominator, work):
     return Fraction(numerator,denominator)
 
 
-def _draw(graph, vectors, scales, bits, multipliers, laws, address, work, wire):
+def _draw(graph, vectors, scales, bits, multipliers, laws, address, work, wire,
+          history=None, attempt=0):
     schedule_hash = sha256(json.dumps(laws,separators=(',',':')).encode('ascii')).hexdigest()
     path, trace = [], []
     state = cost = 0
@@ -278,6 +325,8 @@ def _draw(graph, vectors, scales, bits, multipliers, laws, address, work, wire):
         work.charge('cdf_total_quotient')
         upper = current // divisor
         draw_address = [ALGORITHM,address,schedule_hash,'edge',i,path]
+        if attempt:
+            draw_address.extend(('history_proposal', attempt))
         wide_work = lambda: work.charge('wide_draw_block')
         if wire.limit == MAX_PACKED_RECEIPT_BITS:
             draw = _mass_integer(draw_address,upper,work=wide_work,max_bits=cdf_limit)
@@ -305,6 +354,10 @@ def _draw(graph, vectors, scales, bits, multipliers, laws, address, work, wire):
             cursor -= width
         else:
             raise AssertionError('SCALED_PATH_CDF')
+        if history is not None:
+            work.charge('history_correction')
+            if not history.accept(i, path, layer.atoms[slot].cost, attempt):
+                return None
         work.emit('draw',candidate=path[-1])
     work.charge('path_probability')
     probability = path_mass / root
@@ -315,7 +368,7 @@ def _draw(graph, vectors, scales, bits, multipliers, laws, address, work, wire):
 
 def evaluate_scaled(graph, terminal_flags, *, pool, law_schedule, address,
         graph_mass_operations, graph_arithmetic_bytes, progress=None, diagnostic=False,
-        max_receipt_bits=MAX_MASS_BITS):
+        max_receipt_bits=MAX_MASS_BITS, history=None):
     """Use the supplied operation-local integer workspace and original CDF.
 
     Diagnostic mode records wide canonical values while continuing the exact
@@ -338,7 +391,11 @@ def evaluate_scaled(graph, terminal_flags, *, pool, law_schedule, address,
     edges = sum(layer.size for layer in graph)
     wire = _Wire(diagnostic,max_receipt_bits)
     from .mass_spool import mass_spool_bounds
-    bounds = mass_spool_bounds(sizes,edges,bits)
+    attempts = 512 if history is not None else 1
+    # Each rejected prefix starts again at the root. The suffix vectors
+    # are immutable. Reserve these reads up front in the same bounded pool.
+    extra = min(MAX_MASS_OPERATIONS, (attempts-1)*(1+len(graph)*(degree+1)))
+    bounds = mass_spool_bounds(sizes,edges,bits,replay_reads=extra)
     if pool is None:
         from .mass_spool import use_mass_spool
         storage = use_mass_spool(write_bytes=2+bounds['maximum_payload_bytes'],
@@ -352,11 +409,19 @@ def evaluate_scaled(graph, terminal_flags, *, pool, law_schedule, address,
             max_common_denominator_bits=max(s.bit_length() for s in scales),
             max_receipt_bits=max_receipt_bits, edges=edges, state_rows=sum(sizes),
             layers=len(graph)))
-        with workspace.open(sizes,edges,bits) as tx:
+        with workspace.open(sizes,edges,bits,**({'replay_reads':extra} if extra else {})) as tx:
             vectors, stats = _build(graph,terminal_flags,tx,sizes,scales,bits,q,work,wire)
             if stats['scanned_edges'] != edges:
                 raise ValueError('SCALED_EDGE_COUNT')
-            result = _draw(graph,vectors,scales,bits,q,law_schedule,address,work,wire)
+            for attempt in range(attempts):
+                result = _draw(graph,vectors,scales,bits,q,law_schedule,address,work,wire,
+                               history, attempt)
+                if result is not None:
+                    if history is not None:
+                        result['attempts'] = attempt + 1
+                    break
+            else:
+                raise ValueError('PATH_SAMPLING_HISTORY_PROPOSAL_LIMIT')
     result.update(storage_revision=REVISION, mass_operations=work.total, work=dict(work.counts),
         arithmetic_ram_reserved_bytes=ram, max_scaled_bits=max(bits),
         max_common_denominator_bits=max(d.bit_length() for d in scales),

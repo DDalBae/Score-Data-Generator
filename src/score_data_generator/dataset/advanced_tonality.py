@@ -115,6 +115,17 @@ def validate_modulation(source, relation, rows, old, new):
                 and function==roman(h,degree),'MODULATION_FUNCTION_AND_ROOT')
     if kind in ('common_chord_pivot','chromatic_pivot'):
         require(before is after,'MODULATION_PIVOT_SINGLE_EVENT')
+        if selected(source.get('score_variation')):
+            # A later V7-I elsewhere in the same key cannot attest the
+            # selected pivot. Reconstruct adjacency from actual anchor time.
+            ordered = sorted(rows, key=lambda ref: (rows[ref]['anchor']['measure_index'],
+                                                    _ratio(rows[ref]['anchor']['onset'])))
+            index = ordered.index(relation['before_harmony'])
+            start = rows[relation['cadence'][0]]['anchor']
+            require(before['anchor']['measure_index'] == number-1
+                    and start['measure_index'] == number and _ratio(start['onset']) == 0
+                    and ordered[index+1:index+3] == relation['cadence'],
+                    'MODULATION_PIVOT_DESTINATION_CONNECTION')
         if kind=='common_chord_pivot':
             for state in (old,new):
                 require(set(spelled_tones(before))<={root_in(state,d) for d in range(1,8)},

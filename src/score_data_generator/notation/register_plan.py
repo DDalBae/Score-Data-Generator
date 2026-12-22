@@ -13,7 +13,7 @@ POLICY = 'role-aware-register-plan-v1'
 PROFILE = 'existing-core-bounded-v1'
 CAPABILITY_PROFILE = 'declared-instrument-capabilities-v1'
 INSTRUMENTATION = 'declarative-instruments-register-v3'
-INSTRUMENTS = frozenset(('piano', 'flute', 'clarinet_bb', 'cello'))
+INSTRUMENTS = frozenset(('piano', 'flute', 'oboe', 'clarinet_bb', 'cello'))
 OBLIGATION_ALGORITHM = 'hard-obligation-register-plan-v1'
 
 
@@ -160,6 +160,8 @@ def resolve(policy, parts, voices, phrases, measure_count, *, obligations=None, 
     Omission preserves the original v1 choice and wire representation exactly.
     Selected ordinary instrumental material additionally filters support centers
     by actual overlapping bass domains; widths and bass/melody choices stay fixed.
+    If a shared register leaves no complementary third/seventh pair, prefer
+    the nearest legal support center before any pitches have been selected.
     """
     policy = normalize_policy(policy)
     require(type(measure_count) is int and 4 <= measure_count <= 128, 'LENGTH')
@@ -199,6 +201,7 @@ def resolve(policy, parts, voices, phrases, measure_count, *, obligations=None, 
     windows = []
     rows = policy['voices']
     timed_domains = None
+    support_centers, guides = {}, {}
     if joint_context is not None:
         from .register_feasibility import selected, topology
         require(type(joint_context) is dict and set(joint_context) == {'context', 'instrumentation',
@@ -225,7 +228,7 @@ def resolve(policy, parts, voices, phrases, measure_count, *, obligations=None, 
             from .register_feasibility import support_domains
             timed_domains = support_domains(joint_context['context'], joint_context['selection'],
                 joint_context['harmony_policy'], joint_context['harmonies'], joint_context['voicing'],
-                parts, voices, joint_context['measures'], phrases, windows)
+                parts, voices, joint_context['measures'], phrases, windows, guides=guides)
         wlo, whi, slo, shi = bounds(part['instrument_id'], policy['range_profile'])
         declared = part['declared_range']
         require(declared is not None and wlo <= declared['written_min'] <= declared['written_max'] <= whi,
@@ -273,6 +276,7 @@ def resolve(policy, parts, voices, phrases, measure_count, *, obligations=None, 
                 from .register_feasibility import filter_centers
                 centers = filter_centers(centers, width, offset, region,
                     timed_domains.get(voice['voice_id'], ()))
+                support_centers[len(windows)] = centers
             band = region['band']
             target = centers[0] if band == 'lower' else centers[-1] if band == 'upper' else (lo + hi) // 2
             # Select within the band's nearest third, bounded to eight centers.
@@ -287,6 +291,8 @@ def resolve(policy, parts, voices, phrases, measure_count, *, obligations=None, 
                 'sounding_min': center - width // 2 + offset, 'sounding_max': center + width // 2 + offset,
                 'center_midi': center})
     if joint_context is not None:
+        from .register_feasibility import prefer_support_pairs
+        prefer_support_pairs(windows, support_centers, guides)
         order = {r['voice_id']: i for i, r in enumerate(policy['voices'])}
         windows.sort(key=lambda w: (order[w['voice_id']], w['start_measure']))
     result = {'policy': policy, 'windows': windows}

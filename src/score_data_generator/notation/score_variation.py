@@ -354,6 +354,19 @@ def compiled(music, family):
     return result
 
 
+def _suspension_exit(resolved, number):
+    """Does a 4–3 resolution have to leave V before the next arrival?
+
+    On a single metric group the third of V would be the last sounded
+    attack. It must rise to the tonic, which an IAC deliberately excludes.
+    Reserve one departing attack while the dominant is still active.
+    """
+    from .tonal_grammar import needs_departure
+    theory = resolved['theory']
+    return any(h['measure_index'] == number and needs_departure(h, theory['cadences'], resolved['meter'])
+               for h in theory['intervals'])
+
+
 def rhythm_descriptor(base, resolved, voice, number):
     """Feed an owned stream into the existing sectional binary packet owner."""
     if resolved is None:
@@ -362,12 +375,27 @@ def rhythm_descriptor(base, resolved, voice, number):
     from .rule_sampling import selected as rule_selected
     if rule_selected(resolved):
         from .tonal_grammar import selected as tonal_selected
-        cadence = tonal_selected(resolved) and any(number == s['start_measure']+s['measure_count']-1 for s in resolved['sections'])
+        from .music_development import evolving, cadence_approaches, is_arrival_bar
+        cadence = tonal_selected(resolved) and is_arrival_bar(resolved,number)
+        approach = not cadence and evolving(resolved) and number in cadence_approaches(resolved['theory'])
         suspension = tonal_selected(resolved) and any(d['voice_id']==voice and d['from_measure']+1==number
             for d in resolved['theory']['suspensions'])
+        from .music_development import sentence_selected
+        departure = suspension and sentence_selected(resolved) and _suspension_exit(resolved, number)
         from .advanced_tonality import held_measure
         held=held_measure(resolved.get('theory'),voice,number)
+        duties = ()
+        if (sentence_selected(resolved) and resolved['policy']['sampling']['logical_family']=='wind_string_trio'
+                and not held and row['activity']!='silence'):
+            from .music_development import single_group_duties
+            duties = tuple(sorted(single_group_duties(resolved['theory']).get(number, ())))
+        elif evolving(resolved) and not held:
+            duties = tuple(j for j,entry in enumerate(row['development'].get('entry_plan', ()))
+                           if entry == 'cover')
         return {**base, 'rule_sampling': resolved['policy'], 'rule_row': row,
+            **({'suspension_departure':True} if departure else {}),
+            **({'support_duties':duties} if duties else {}),
+            **({'melodic_approach':True} if approach else {}),
             **({'tonal_held_measure':True} if held else {}),
             **({'tonal_cadence': True} if cadence else {}), **({'tonal_suspension':True} if suspension else {})}
     result = {**base,'rhythm_variant':row['rhythm_variant'],

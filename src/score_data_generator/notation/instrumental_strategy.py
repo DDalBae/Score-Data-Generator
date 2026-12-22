@@ -9,6 +9,23 @@ VOICES = 'bounded-instrumental-voices-v1'
 STRATEGIES = ('functional', 'line_first', 'sonority_process_first')
 
 
+def sample_organization(address, bars, mode, seed, *, lead_sheet=False):
+    """Condition one section at a time; a lead sheet needs a reachable chord row."""
+    from .selection_law import draw, laws_for
+    count = min(8, bars // 2)
+    result = []
+    for i, law in enumerate(laws_for(mode, seed, 'section_organization', range(count))):
+        domain = STRATEGIES
+        if i == 1:
+            domain = (('functional',) if lead_sheet and result[0] != 'functional'
+                      else tuple(s for s in STRATEGIES if s != result[0]))
+        # Contextual writing can prolong an authority without making the
+        # entire piece alternate between a fixed pair. Free has no such bias.
+        result.append(draw(law, [*address, i, tuple(result)], domain,
+                           costs=[result.count(s) + 2 * (result[-2:] == [s, s]) for s in domain]))
+    return result
+
+
 def check_selection(value):
     selected = value.get('instrumental_polyphony', False)
     if type(selected) is not bool:

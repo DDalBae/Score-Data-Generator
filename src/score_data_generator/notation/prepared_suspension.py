@@ -82,7 +82,7 @@ def _pitch_triplet_feasible(pair, contexts, windows, voice_id, offset, state, th
 
 
 def condition_theory(resolved, value):
-    from .tonal_grammar import harmony_policy, prepared_suspension_candidates
+    from .tonal_grammar import harmony_policy, prepared_suspension_candidates, suspension_capacity
     from .rule_sampling import address, choose
     selection = resolved['policy']
     if selection.get('sampling', {}).get('prepared_suspension_policy') != POLICY:
@@ -107,7 +107,8 @@ def condition_theory(resolved, value):
     state = dict(concert_key_fifths=music['concert_fifths'][0],
         key_mode=music['grammar']['mode'],minor_policy=music['grammar']['minor_policy'])
     def legal(pair):
-        return _pitch_triplet_feasible(pair,contexts,windows,voice_id,offset,state,theory)
+        return (suspension_capacity(selection, pair[1], theory['cadences'], resolved['meter'])
+                and _pitch_triplet_feasible(pair,contexts,windows,voice_id,offset,state,theory))
     if legal(chosen): return theory  # Preserve every already legal preference.
     feasible = [pair for pair in possible if pair != chosen and legal(pair)]
     if not feasible: raise ValueError('NO_FEASIBLE_DOMAIN:prepared_suspension_register')

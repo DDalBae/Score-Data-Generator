@@ -84,27 +84,50 @@ def _triplet_options(rows, domains, setup, checked):
     from .tonal_grammar import nonchord_domain, melody_edge
     a, b, c = rows
     held_domain = nonchord_domain(b, 'suspension', c)
+    # A held pitch occurs on exactly one course in the preparation.
+    # Index only that course's possible resolutions. Keep the order of
+    # preparation, resolution, spelling and fingering (including duplicates).
+    eligible = []
+    incoming = {}
     for preparation in domains[0]:
-        for resolution in domains[1]:
-            for held in held_domain:
+        checked()
+        keys = []
+        for held in held_domain:
+            if preparation.sounding_midi.count(held[0]) != 1:
+                continue
+            number = preparation.sounding_midi.index(held[0]) + 1
+            if _spelling(held[0], a['harmony']) != held or melody_edge(held, held, a, b) is None:
+                continue
+            key = (held, number)
+            keys.append(key)
+            if key not in incoming:
+                incoming[key] = []
+        eligible.append((preparation, keys))
+
+    # Spelling and fingering do not depend on the other preparation notes.
+    # Do not coalesce distinct structural bindings or their reserved bass.
+    if not incoming:
+        return
+    for index, resolution in enumerate(domains[1]):
+        checked()
+        for (held, number), matches in incoming.items():
+            resolved_midi = resolution.sounding_midi[number - 1]
+            if resolved_midi is None or held[0] - resolved_midi not in (1, 2):
+                continue
+            checked()
+            arrival = _spelling(resolved_midi, c['harmony'])
+            if melody_edge(held, arrival, b, c, held) is None:
+                continue
+            for delayed in delayed_shapes(resolution, setup, held, arrival, number,
+                    b['harmony'], (b['low'], b['high'])):
                 checked()
-                if sum(p == held[0] for p in preparation.sounding_midi) != 1:
-                    continue
-                number = preparation.sounding_midi.index(held[0]) + 1
-                if _spelling(held[0], a['harmony']) != held:
-                    continue
-                resolved_midi = resolution.sounding_midi[number - 1]
-                if resolved_midi is None:
-                    continue
-                arrival = _spelling(resolved_midi, c['harmony'])
-                if melody_edge(held, held, a, b) is None or melody_edge(held, arrival, b, c, held) is None:
-                    continue
-                for delayed in delayed_shapes(resolution, setup, held, arrival, number,
-                        b['harmony'], (b['low'], b['high'])):
-                    checked()
-                    if delayed.string_frets[number - 1] != preparation.string_frets[number - 1]:
-                        continue
-                    yield preparation,delayed,resolution,held,arrival,number
+                matches.append((index, delayed, resolution, held, arrival, number))
+    for preparation, keys in eligible:
+        ordered = (match for key in keys for match in incoming[key])
+        for _, delayed, resolution, held, arrival, number in sorted(ordered, key=lambda item: item[0]):
+            checked()
+            if delayed.string_frets[number - 1] == preparation.string_frets[number - 1]:
+                yield preparation, delayed, resolution, held, arrival, number
 
 
 def choose_triplet(rows, domains, setup, ordinary, *, optional_fifth=False, edge_limit=None,
@@ -137,7 +160,13 @@ def choose_triplet(rows, domains, setup, ordinary, *, optional_fifth=False, edge
                 occupied={position[1] for position in reserved}
                 upper=tuple((m,i+1,v.string_frets[i]) for i,m in enumerate(v.sounding_midi)
                     if m is not None and i+1 not in occupied)
-                if number in occupied or not upper or not all(_memoized(_memo,
+                # A triplet must clear the sounding bass as well as its course.
+                # Otherwise the later held-string graph loses its locked edge.
+                if number in occupied or not upper or any(
+                        pitch > min(n[0] for n in upper) for pitch, _, _ in reserved):
+                    compatible = False
+                    break
+                if not all(_memoized(_memo,
                         ('finger',held+upper),lambda p=held+upper:_finger_compatible(p))
                         for held in (tuple((p,) for p in reserved) or ((),))):
                     compatible=False;break
@@ -587,8 +616,7 @@ def _joint_structural_path(source, selection, base_path, base_cost):
     return tuple(path),cost,receipt
 
 
-def rows_for_chart(source, selection, structural):
-    allocated, _ = allocate(source, selection, structural)
+def rows_for_chart(source, allocated):
     result = []
     for event in source['events']:
         row = allocated.get(key(event))

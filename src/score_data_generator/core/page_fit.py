@@ -41,8 +41,11 @@ def require_scope(score, policy, pages=1, *, document=False):
     if ensemble_document:
         from score_data_generator.dataset.ensemble_context import validate_source
         validate_source(value)
-    from score_data_generator.notation.rule_sampling import selected as rule_selected, long_selected, validate_length
-    rule_document = document and (policy.document_context.policy_id == 'bounded-document-context-v3' or (score.family == 'drumset' and policy.document_context.policy_id == 'bounded-document-context-v1')) and rule_selected(value.get('score_variation')) and (len(score.measures) == 8 or long_selected(value.get('score_variation'))) and (meters <= {(4, 4), (6, 8)})
+    from score_data_generator.notation.rule_sampling import document_meters, long_selected, validate_length
+    rule_document = (document and (policy.document_context.policy_id == 'bounded-document-context-v3'
+        or (score.family == 'drumset' and policy.document_context.policy_id == 'bounded-document-context-v1'))
+        and document_meters(value.get('score_variation'), meters)
+        and (len(score.measures) == 8 or long_selected(value.get('score_variation'))))
     if rule_document:
         validate_length(value['score_variation'], len(score.measures))
         from score_data_generator.dataset.score_variation import validate_source

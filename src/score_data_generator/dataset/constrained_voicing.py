@@ -150,6 +150,52 @@ def _leaf(lane,degree,value,part):
     return {'lane_id':lane,'degree':degree,'written_pitch':{'step':'cdefgab'[dia%7],'octave':dia//7,'alter':alter},'sounding_midi':value[0]}
 
 
+def _observed_transfer(source, transfer):
+    """Read both real owners, attacks and metric proportions from the package."""
+    from itertools import pairwise
+    parts = {p['part_id']:p for p in source['parts']}
+    voices = {v['voice_id']:v for v in source['voices']}
+    events = {(e['voice_id'],e['measure_index'],_ratio(e['onset'])):e
+              for e in source['events'] if e['notes']}
+    tied = {n for r in source['relations'] if r['kind']=='tie' for n in r['note_ids'][1:]}
+    starts = {}
+    time = Fraction(0)
+    for bar in source['measures']:
+        starts[bar['number']] = time
+        time += _ratio(bar['duration'])
+    result = {}
+    for name, role in (('statement','melody'),('answer','support')):
+        keys = transfer[name]
+        voice = voices[keys[0][0]]
+        require(3 <= len(keys) <= 5 and voice['role']==role and
+                all(k in events and k[0]==voice['voice_id'] for k in keys), 'TRANSFER_OWNERS')
+        part = parts[voice['part_id']]
+        times, pitches, ids = [], [], []
+        for key in keys:
+            event = events[key]
+            require(len(event['notes'])==1 and event['notes'][0]['note_id'] not in tied,
+                    'TRANSFER_FRESH_ATTACKS')
+            note = event['notes'][0]
+            wp = note['written_pitch']
+            degree = 7*wp['octave'] + 'cdefgab'.index(wp['step']) + part['transposition_diatonic']
+            pitches.append((note['sounding_midi'],degree)[transfer['axis']])
+            ids.append(event['event_id'])
+            times.append(starts[event['measure_index']]+_ratio(event['onset']))
+        gaps = [b-a for a,b in pairwise(times)]
+        steps = [b-a for a,b in pairwise(pitches)]
+        require(min(gaps)>0 and all(steps), 'TRANSFER_ATTACK_SEQUENCE')
+        if name == 'statement':
+            call_gaps, call_steps = gaps, steps
+        else:
+            require(steps == [s*transfer['direction'] for s in call_steps], 'TRANSFER_INTERVALS')
+            scale = gaps[0]/call_gaps[0]
+            require(gaps==[g*scale for g in call_gaps], 'TRANSFER_TIMING')
+        result[name+'_events'] = ids
+    return dict(result, direction=transfer['direction'], steps=call_steps,
+                interval_unit=('semitone','diatonic')[transfer['axis']],
+                time_scale=[scale.numerator,scale.denominator])
+
+
 def validate(source):
     from .validation_session import source_validation_result
     return source_validation_result("constrained_voicing", "exact_source_selection_v2",
@@ -167,8 +213,9 @@ def _validate_uncached(source):
         source = origin_source(source)
     from score_data_generator.notation.planned_ottava import undisplaced_source
     source = undisplaced_source(source)
+    occupancy = {}
     if 'texture_groups' in source['voicing']:
-        source = _texture_graph_source(source)
+        source = _texture_graph_source(source, occupancy)
     plan=source['voicing'];hp=source['structured_harmony']['policy'];spec=plan['policy']
     from score_data_generator.notation.constrained_voicing import check_arrangement_binding, requires_melody_ceiling
     check_arrangement_binding(spec, source['family'], source.get('instrumentation'), source.get('score_variation'))
@@ -324,18 +371,25 @@ def _validate_uncached(source):
     if development:
         form=source['grammar_plan']['policy']['section_form'];ordinals={}
         from .grammar_plan import _active
+        from score_data_generator.notation.phrase_texture import support_motives
+        support = support_motives(source['score_variation']['development'],form)
         for key,start,end,voice,part,domain in decisions:
             if voice['role']!='support':continue
             sec=next(s for s in source['score_variation']['sections'] if s['start_measure']<=key[1]<s['start_measure']+s['measure_count'])
-            marker=voice['voice_id'],sec['section_id'];ordinal=ordinals.get(marker,0)
+            identifier,material = support.get(key[:2],
+                (sec['section_id'],form['motives']['develop_'+sec['section_id']]))
+            marker=voice['voice_id'],identifier;ordinal=ordinals.get(marker,0)
             ordinals[marker]=ordinal+int(not role_motion or structural[key])
-            material=form['motives']['develop_'+sec['section_id']]
             state=_active(source['state_timeline'],voice['semantic_staff_id'],key[1],key[2])
             response_targets[key]=((4*state['concert_key_fifths']+(5 if state['key_mode']=='minor' else 0))%7+material[ordinal%len(material)],
                 material[ordinal%len(material)]-material[(ordinal-1)%len(material)] if ordinal else None)
     # Reconstruct static sustain ceilings from the actual source, without the
     # producer's schedule/solver or any persisted validation authority.
     row_harmonies={};melody_allowed={}
+    from score_data_generator.notation.phrase_texture import mobile_register
+    from score_data_generator.notation.accompaniment_patterns import piano_spacing, occupancy_key
+    use_spacing = source['family'] == 'piano_grand_staff' and mobile_register(source.get('score_variation'))
+    piano_costs = {}
     if tonal:
         for key,start,end,voice,part,domain in decisions:
             row_harmonies[key]=next(h for h in source['harmonies'] if h['anchor']['measure_index']==key[1]
@@ -360,6 +414,11 @@ def _validate_uncached(source):
                 and _ratio(h['anchor']['onset'])<=key[2]<_ratio(h['anchor']['onset'])+_ratio(h['duration']))
             if (len(parts)>1 or form_graph(source.get('score_variation'))) and requires_melody_ceiling(
                     spec, voice['role'], part['instrument_id']):
+                if use_spacing and voice['role'] == 'broken_chord':
+                    melody_allowed[key], piano_costs[key] = piano_spacing(
+                        tuple(tuple(p[0] for p in c.pitches) for c in domain),
+                        start, end, melody, occupancy.get(key, ()))
+                    continue
                 ceiling=min((min(v) for a,b,v in melody if a<end and start<b),default=None)
                 melody_allowed[key]=tuple(ceiling is None or max(c.pitches)[0]<ceiling for c in domain)
     suffix_masks={}
@@ -382,9 +441,11 @@ def _validate_uncached(source):
         source.get('score_variation',{}).get('policy',{}).get('policy_id')=='rule-sampled-varied-tonal-music-v4' and any(
             h.get('advanced') or h.get('tendency_arrival') for h in contexts.values())))
     initial=()
+    transfer = None
     if coverage_enabled:
         from score_data_generator.notation.tonal_coverage import prepare, bind_attack_coverage
         heard={}
+        statement={}
         for event in source['events']:
             voice=voices[event['voice_id']]
             if voice['role']!='melody':continue
@@ -395,6 +456,16 @@ def _validate_uncached(source):
                 w=note['written_pitch'];dia=7*w['octave']+'cdefgab'.index(w['step'])+part['transposition_diatonic']
                 natural=pitch('cdefgab'[dia%7],dia//7,0)[0]
                 heard.setdefault(h['harmony_id'],[]).append((note['sounding_midi'],dia,note['sounding_midi']-natural))
+                if len(event['notes'])==1:
+                    statement[event['voice_id'],event['measure_index'],_ratio(event['onset'])] = heard[h['harmony_id']][-1]
+        if suffix_masks and spec.get('arrangement_order') == 'instrumental_roles':
+            from score_data_generator.notation.phrase_transfer import reserve_transfer
+            transfer = reserve_transfer(source['score_variation'], contexts, heard, statement,
+                ((key,start,end,voice['role'],row_harmonies[key]['harmony_id'],domain)
+                 for key,start,end,voice,part,domain in decisions), suffix_masks)
+            if transfer is not None:
+                require(all(actual[k] in suffix_masks[k] for k in transfer['answer']), 'TRANSFER_TARGET')
+                transfer = _observed_transfer(source, transfer)
         coverage,cover=prepare(contexts,heard,[{row_harmonies[r[0]]['harmony_id'] for r in g} for g in groups])
         initial=((),coverage)
     def compute_sampled_graph(graph_source):
@@ -504,6 +575,8 @@ def _validate_uncached(source):
                     updated[identifier]=(identifier,*p,end,h['harmony_id'],*memory);attack[identifier]=p
                 if role_motion:
                     if key in melody_allowed and not melody_allowed[key][choice]:valid=False
+                    if key in piano_costs:
+                        role_cost += piano_costs[key][choice]
                 elif (len(parts)>1 or form_graph(graph_source.get('score_variation'))) and requires_melody_ceiling(
                         spec, voice['role'], part['instrument_id']) and any(
                         a<end and start<b and max(candidate.pitches)[0]>=min(values) for a,b,values in melody):valid=False
@@ -540,6 +613,12 @@ def _validate_uncached(source):
                 next_state=(cached.canonicalize(next_state) if cached is not None
                     else canonical_history(next_state,future_history[layer]))
             return ((next_state,covered) if coverage_enabled else next_state),cost
+        instrumental = spec.get('arrangement_order') == 'instrumental_roles'
+        if cached is not None and coverage_enabled and (instrumental or 'free' in laws):
+            from score_data_generator.notation.role_motion import factor_repetition_memory
+            advance=factor_repetition_memory(advance, (
+                ((voice['voice_id'],voice['role'],end-start,role_context[key],domain)
+                 for key,start,end,voice,_,domain in group) for group in groups),future_history,suffix_only=not instrumental)
         kwargs=({'search_profile':search_profile} if search_profile is not None else
             {'limits':GRAPH_LIMITS} if role_motion else {})
         return result_mapping(sample_paths(tuple(layers),initial,advance,law=laws[0],
@@ -728,6 +807,8 @@ def _validate_uncached(source):
         # graph inputs; their own checks above are never skipped.
         from .validation_session import operation_computation_result
         problem=_graph_problem_inputs(source,search_profile,graph_limits)
+        if piano_costs:
+            problem['piano_occupancy'] = occupancy_key(occupancy)
         if observer is not None:
             observer(dict(owner='reader',event='computation_lookup',search_profile=search_profile,
                 bounds=graph_limits,checked_transitions=0,legal_transitions=0,total_states=0))
@@ -748,11 +829,12 @@ def _validate_uncached(source):
             for group,options in zip(groups,layers,strict=True)]
         require(observed_path==value['path'],'CONSTRAINED_ACTUAL_SAMPLED_PATH')
         matches = plan['sampling'] == value
-        if matches and 'integer_encoding' in value:
+        if matches and ('integer_encoding' in value or 'history_correction' in value):
             from score_data_generator.notation.path_receipt import exact_wire_equal
             matches = exact_wire_equal(plan['sampling'], value)
         require(matches,'CONSTRAINED_SAMPLING_RECEIPT_RECONSTRUCTED')
-        return {'status':'PASSED','policy_id':POLICY,'sampling':value,'actual_passings':len(expected_bridge)}
+        return {'status':'PASSED','policy_id':POLICY,'sampling':value,'actual_passings':len(expected_bridge),
+                **({'phrase_transfer':transfer} if transfer is not None else {})}
     cost,path,counts,total,checks,legal=(value['cost'],tuple(value['path']),value['counts'],
         value['total'],value['checks'],value['legal'])
     observed_path=[]
@@ -786,7 +868,7 @@ def _graph_problem_inputs(source, search_profile, graph_limits):
     components['voicing']={k:v for k,v in source['voicing'].items() if k not in ('optimization','sampling')}
     return dict(search_profile=search_profile,bounds=list(graph_limits),components=components)
 
-def _texture_graph_source(source):
+def _texture_graph_source(source, occupancy=None):
     """Independently recover full decision cells from actual arpeggio lanes."""
     from copy import deepcopy
     groups=source['voicing']['texture_groups']
@@ -830,6 +912,11 @@ def _texture_graph_source(source):
         notes=[notes[ids.index(p['lane_id'])] for p in leaves]
         require(cursor==_ratio(group['end']) and len(notes)==len(leaves)
             and receipt['note_ids']==[n['note_id'] for n in notes],'CONSTRAINED_TEXTURE_FULL_VOICING')
+        if occupancy is not None:
+            key = group['voice_id'], group['measure_index'], _ratio(group['onset'])
+            require(key not in occupancy, 'CONSTRAINED_TEXTURE_DUPLICATE_START')
+            occupancy[key] = tuple((lane, _ratio(event['duration']))
+                                   for lane, event in zip(order, members, strict=True))
         require(not any(r['kind']=='tie' and set(r['event_ids'])&set(group['event_ids']) for r in source['relations']),
             'CONSTRAINED_TEXTURE_NO_UNDECLARED_TIE')
         virtual=deepcopy(members[0]);duration=cursor-_ratio(group['onset'])

@@ -269,7 +269,18 @@ def _ensemble_scope(source):
             item.update(value=control['value'], span=dict(span), staff_id=control['staff_id'],
                         voice_id=control['voice_id'], continuous_pitch_motion='NOT_COMPUTED_PERFORMANCE')
         untimed.append(item)
+    tab = source.get('tablature')
+    if tab is not None:
+        from .instrumental_strategy import VOICES
+        if (source.get('instrumentation', {}).get('policy_id') != VOICES
+                or not source.get('composition_strategy') or list(parts.values()) != ['guitar']
+                or len(instrument_for_voice) != 2 or tab.get('view_kind') != 'standard'
+                or tab.get('policy_id') != 'modern-string-tab-v2'
+                or set(tab) != {'policy_id', 'view_kind', 'setups', 'assignments', 'diagrams'}
+                or source.get('instrument_techniques')):
+            raise ValueError('PERFORMANCE_ENSEMBLE_GUITAR_SCOPE')
     return {'policy_id': ENSEMBLE_PROFILE, 'excluded_graces':excluded,
+            **({'tablature_performance':'SOURCE_NOTE_PITCH_AND_METRICAL_TIME_ONLY'} if tab else {}),
             **({'printed_directions': directions} if directions else {}),
             **({'unperformed_notation': untimed} if untimed else {}),
             'notated_fermata_duration':'NOT_COMPUTED_WITHOUT_EXPLICIT_HOLD', 'locator_semantics': 'UNPITCHED_PLAYBACK_KEY_NOT_MELODIC_PITCH',
@@ -304,7 +315,7 @@ def validate_scope(source, *, profile=None):
         validate_curve_source(source)
     else:
         point_clock(source, profile=profile)
-    tab_reference = profile == REFERENCE_PROFILE and scope.get('tablature_performance') == 'SOURCE_NOTE_PITCH_AND_METRICAL_TIME_ONLY'
+    tab_reference = profile in (REFERENCE_PROFILE, ENSEMBLE_PROFILE) and scope.get('tablature_performance') == 'SOURCE_NOTE_PITCH_AND_METRICAL_TIME_ONLY'
     if source.get('grace_groups') and scope is None or (source.get('tablature') and (not tab_reference)) or any((c['kind'] not in {'dynamic', 'articulation', 'hairpin', 'fermata'} | ({'sticking', 'breath', 'ornament', 'arpeggio', 'pedal', 'glissando'} if profile == ENSEMBLE_PROFILE else {'sticking'} if profile == KIT_PROFILE else set()) and (not (c['kind'] == 'fingering' and c.get('control_id') in finger_controls)) for c in source.get('notation_controls', []))) or any((r['kind'] in {'gliss', 'glissando', 'trill', 'ottava', 'pedal'} for r in source.get('relations', []))):
         raise ValueError('PERFORMANCE_CONTROL_NOT_SUPPORTED')
     if profile not in (KIT_PROFILE, ENSEMBLE_PROFILE) and any((e.get('sound_kind', 'pitched') != 'pitched' for e in source['events'])):
@@ -319,7 +330,7 @@ def validate_scope(source, *, profile=None):
 
 
 def point_clock(source, *, profile=None):
-    """The selected timed-harmony source's existing single global tempo.
+    """Global tempo points for the metrical seconds grid.
 
     No annotation is inserted in the score and legacy unselected preview scope
     retains its refusal. The existing seconds-grid writer consumes this clock.
@@ -327,6 +338,24 @@ def point_clock(source, *, profile=None):
     if profile == VISIT_PROFILE:
         from .metrical_visits import scope, clock
         return clock(source, scope(source)['traversal']['visits'])
+    from .tempo_timeline import BAR_POLICY, timing_projection
+    if (profile == ENSEMBLE_PROFILE and source.get('family') == 'ensemble_score_bounded'
+            and source.get('tempo_timeline') == {'policy_id': BAR_POLICY}
+            and source.get('composition_strategy', {}).get('selection', {}).get('policy_id')
+            == 'instrumental-section-strategy-v1'):
+        # Use the existing global points. Neither the second printed tempo
+        # nor intervening rests can be dropped from the performance clock.
+        clock = timing_projection(source)
+        segments = []
+        for row in clock['segments']:
+            period = wire(60 / _q(row['quarter_equivalent_bpm']))
+            segments.append(dict(control_id=row['control_id'], transition_id=None,
+                law='linear_quarter_period', start_quarter=wire(4 * _q(row['start_whole_note'])),
+                end_quarter=wire(4 * _q(row['end_whole_note'])),
+                start_quarter_period_seconds=period, end_quarter_period_seconds=dict(period),
+                start_seconds=row['start_seconds'], end_seconds=row['end_seconds'],
+                duration_seconds=row['duration_seconds']))
+        return {**clock, 'segments': segments}
     beat_chain = source.get('beat_repeats', {}).get('policy', {}).get('policy_id') == 'previous-beat-repeat-v2'
     register = source.get('register_plan', {}).get('policy', {}).get('policy_id') == 'role-aware-register-plan-v1'
     reference = profile in (REFERENCE_PROFILE, KIT_PROFILE, ENSEMBLE_PROFILE)

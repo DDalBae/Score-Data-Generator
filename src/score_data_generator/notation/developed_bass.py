@@ -67,13 +67,13 @@ def rhythm(plan, voice, measure, duration, *, fixed=False, onset=Fraction(0)):
         # owner before events, split at the immutable harmonic boundaries.
         from .rule_sampling import packet
         from .tonal_grammar import metric_groups
-        from .music_development import sentence_selected
+        from .music_development import sentence_selected, is_arrival_bar
         from .advanced_tonality import held_measure
         phrase=sentence_selected(plan)
         protected=(held_measure(plan.get('theory'),voice,measure) or any(
             d['voice_id']==voice and measure in (d['from_measure'],d['from_measure']+1)
             for d in plan.get('theory',{}).get('suspensions',())))
-        cadence=any(measure==s['start_measure']+s['measure_count']-1 for s in plan['sections'])
+        cadence=is_arrival_bar(plan,measure)
         result=[];cursor=Fraction(0);end=onset+duration
         for group,span in enumerate(metric_groups(plan['meter'])):
             left=max(cursor,onset);right=min(cursor+span,end)

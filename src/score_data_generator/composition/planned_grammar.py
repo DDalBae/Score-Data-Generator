@@ -684,7 +684,7 @@ def compose_planned(identity, seed, intent, policy, parts, staves, voices, measu
                     'global-phrase-role-voice-leading-v1') else {}))
         voicing_allocation=allocate(intent['voicing'],intent['harmony'],continuity,voices,parts,measures,
             states,harmonies,phrases,hand_schedule,passings, grammar_policy=policy, register_plan=register_plan,
-            controlled=controlled)
+            controlled=controlled, texture=texture)
         hand_pitches=voicing_allocation.pitches
         if getattr(texture, 'planned_textures', False):
             from .constrained_voicing import realize_texture_cells

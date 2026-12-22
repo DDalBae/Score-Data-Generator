@@ -17,36 +17,19 @@ def _array(payload, mode, size):
         return np.array(image, dtype=np.uint8, copy=True)
 
 
-def load_sample(dataset, row, *, requested_targets=(), decode_images=True):
-    if getattr(dataset, 'temporal_package', False):
-        from .temporal_product import load_sample as load_temporal
-        return load_temporal(dataset, row, requested_targets=requested_targets, decode_images=decode_images)
-    if 'capture_kind' in row:
-        from .fold_contract import CAPTURE_KIND
-        require(row['capture_kind'] == CAPTURE_KIND, 'UNSUPPORTED_CAPTURE_KIND')
-        from .fold_capture import load_fold_sample
-        return load_fold_sample(dataset, row, requested_targets=requested_targets, decode_images=decode_images)
-    roles = row['roles']
-    parent = dataset.parents[row['parent_id']]
-    from .views_graph import selected_view, validate_source_projection
-    view = selected_view(parent, row.get('view_id'))
-    render = dataset.index.render(row) if hasattr(dataset, 'index') else next((r for r in view['renders'] if r['font_id'] == row['font_id']))
-    decoded = {}
-
-    def json(path):
-        if path not in decoded:
-            decoded[path] = dataset.json(path)
-        return decoded[path]
-    source = json(parent['semantic'])
-    semantic, document = (json(view['semantic']), json(render['document']))
+def _validate_render(provenance, parent, view, render, view_id, source, semantic, state_engraving, mei):
+    """Validate shared score/view authority, independently of any one page."""
+    from .views_graph import validate_source_projection
     from .percussion_techniques import validate_requested as validate_percussion_techniques, validate_mei as validate_percussion_mei
     validate_percussion_techniques(source, parent.get('source_percussion_technique_request'))
-    validate_percussion_techniques(semantic, parent.get('source_percussion_technique_request'))
+    if semantic is not source:
+        validate_percussion_techniques(semantic, parent.get('source_percussion_technique_request'))
     from .fretted_source import validate_requested as validate_fretted_request, validate_mei as validate_fretted_mei
     validate_fretted_request(source, parent.get('source_fretted_request'))
-    validate_fretted_request(semantic, parent.get('source_fretted_request'))
-    validate_percussion_mei(semantic, dataset.payload(render['mei']))
-    validate_fretted_mei(semantic, dataset.payload(render['mei']))
+    if semantic is not source:
+        validate_fretted_request(semantic, parent.get('source_fretted_request'))
+    validate_percussion_mei(semantic, mei)
+    validate_fretted_mei(semantic, mei)
     from .navigation import selected as navigation_selected, traversal as navigation_traversal
     if navigation_selected(semantic.get('navigation')):
         navigation_traversal(semantic)
@@ -54,23 +37,22 @@ def load_sample(dataset, row, *, requested_targets=(), decode_images=True):
     validate_cue_requested(source, semantic, view.get('source_cue_overlay'))
     from .page_policy import selected_page_policy
     from .piano_display import validate_requested as validate_display
-    validate_display(source, semantic, (selected_page_policy(parent, row.get('view_id')) or {}).get('piano_display'))
+    validate_display(source, semantic, (selected_page_policy(parent, view_id) or {}).get('piano_display'))
     from .state_display import algorithm_version, selected as state_display_selected
     from .harmony_source_authority import identity_for_parent
-    state_algorithms = identity_for_parent(dataset.manifest['source'], parent).get('algorithms', {})
+    state_algorithms = identity_for_parent(provenance, parent).get('algorithms', {})
     if algorithm_version(state_algorithms):
         require('engraving' in render, 'STATE_DISPLAY_ENGRAVING_REQUIRED')
-    state_engraving = json(render['engraving']) if 'engraving' in render else None
     from .sustain_carriers import validate_mei as validate_sustain_mei
-    validate_sustain_mei(semantic, state_engraving, dataset.payload(render['mei']))
+    validate_sustain_mei(semantic, state_engraving, mei)
     corrected_state_display = state_display_selected(state_engraving, algorithms=state_algorithms)
     if any((k in actual for actual in (source, semantic) for k in ('composition', 'harmony_response', 'harmony_bass', 'tempo_timeline', 'voicing', 'pitch_motion'))) or any((k in parent for k in ('source_composition', 'source_harmony_response', 'source_harmony_bass', 'source_tempo_timeline', 'source_voicing', 'source_pitch_motion'))):
         from .harmony_source_authority import identity_for_parent
         from .composition_source_authority import validate_sample_authority
-        validate_sample_authority(identity_for_parent(dataset.manifest['source'], parent), parent, source, semantic)
+        validate_sample_authority(identity_for_parent(provenance, parent), parent, source, semantic)
     if semantic.get('instrument_techniques', {}).get('policy_id') == 'instrument-techniques-v2':
         from .harmonics import validate_mei as validate_harmonic_mei
-        validate_harmonic_mei(semantic, dataset.payload(render['mei']))
+        validate_harmonic_mei(semantic, mei)
     from .piano_layout import validate_requested_layout
     validate_requested_layout(source, semantic, parent.get('source_piano_layout'))
     from .voicing import validate_requested_voicing
@@ -84,7 +66,7 @@ def load_sample(dataset, row, *, requested_targets=(), decode_images=True):
     if semantic.get('measure_repeats', {}).get('policy', {}).get('policy_id') in {'previous-measure-repeat-v2', 'previous-measure-repeat-v3'}:
         from .measure_repeat_mei import validate_repeat_mei
         require(state_engraving is not None, 'MEASURE_REPEAT_ENGRAVING_REQUIRED')
-        validate_repeat_mei(semantic, dataset.payload(render['mei']), state_engraving)
+        validate_repeat_mei(semantic, mei, state_engraving)
     from .beat_repeats import validate_requested_repeats as validate_requested_beat_repeats
     validate_requested_beat_repeats(source, semantic, parent.get('source_beat_repeats'))
     from .rhythm_slash import validate_requested as validate_requested_rhythm_slash
@@ -101,23 +83,23 @@ def load_sample(dataset, row, *, requested_targets=(), decode_images=True):
     validate_ossia(source, semantic, parent.get('source_ossia_plan'))
     if 'rhythm_slash' in semantic:
         from .rhythm_slash_ink import validate_rhythm_slash_mei
-        validate_rhythm_slash_mei(semantic, dataset.payload(render['mei']))
+        validate_rhythm_slash_mei(semantic, mei)
     if any(('logical_leaves' in r for r in semantic['relations'])):
         from .rational_boundaries import validate_mei as validate_global_tuplet_mei
-        validate_global_tuplet_mei(semantic, dataset.payload(render['mei']))
+        validate_global_tuplet_mei(semantic, mei)
     if semantic.get('beat_repeats', {}).get('policy', {}).get('policy_id') == 'previous-beat-repeat-v2':
         from .measure_repeat_mei import validate_repeat_mei
         require(state_engraving is not None, 'BEAT_REPEAT_ENGRAVING_REQUIRED')
-        validate_repeat_mei(semantic, dataset.payload(render['mei']), state_engraving)
-    from .meter_timeline import timeline_policy, validate_requested_meter_timeline
+        validate_repeat_mei(semantic, mei, state_engraving)
+    from .meter_timeline import validate_requested_meter_timeline
     validate_requested_meter_timeline(source, semantic, parent.get('source_meter_timeline'))
     if 'source_print_allocation' in parent:
         from .print_allocation import validate_sample_allocation
         require('engraving' in render, 'PRINT_ALLOCATION_ENGRAVING_REQUIRED')
-        validate_sample_allocation(parent, source, semantic, render, json(render['engraving']), row.get('view_id'))
+        validate_sample_allocation(parent, source, semantic, render, state_engraving, view_id)
         from .document_authority import validate_sample
         from .harmony_source_authority import identity_for_parent
-        validate_sample(identity_for_parent(dataset.manifest['source'], parent), parent, source)
+        validate_sample(identity_for_parent(provenance, parent), parent, source)
     require((source.get('polyphony') is not None) == ('source_polyphony_policy' in parent), 'SOURCE_POLYPHONY_POLICY_REQUIRED')
     if 'source_polyphony_policy' in parent:
         require(source['polyphony'].get('policy') == parent['source_polyphony_policy'] and semantic.get('polyphony') == source['polyphony'], 'SOURCE_POLYPHONY_POLICY_BINDING')
@@ -141,25 +123,75 @@ def load_sample(dataset, row, *, requested_targets=(), decode_images=True):
     from score_data_generator.notation.structured_harmony import EXTENSIONS_POLICY
     if (source.get('structured_harmony') or {}).get('policy', {}).get('policy_id') == EXTENSIONS_POLICY:
         from .harmony_source_authority import identity_for_parent, validate_sample_authority
-        validate_sample_authority(identity_for_parent(dataset.manifest['source'], parent), parent, source, semantic)
+        validate_sample_authority(identity_for_parent(provenance, parent), parent, source, semantic)
         from .harmony_mei import validate_harmony_mei
-        harmony_mei_observation = validate_harmony_mei(semantic, dataset.payload(render['mei']), engraving=state_engraving)
+        harmony_mei_observation = validate_harmony_mei(semantic, mei, engraving=state_engraving)
     elif 'harmony_response' in source or 'harmony_bass' in source or (source.get('structured_harmony') or {}).get('policy', {}).get('policy_id') == 'structured-harmony-timeline-v1':
         from .harmony_mei import validate_harmony_mei
-        harmony_mei_observation = validate_harmony_mei(semantic, dataset.payload(render['mei']), engraving=state_engraving)
+        harmony_mei_observation = validate_harmony_mei(semantic, mei, engraving=state_engraving)
     from .ensemble_interaction import validate_requested_interaction
     interaction_observation = validate_requested_interaction(source, semantic, parent.get('source_ensemble_interaction_request'))
     if interaction_observation is not None:
         from .quartet_authority import identity_for_parent, validate_sample_authority
-        validate_sample_authority(identity_for_parent(dataset.manifest['source'], parent), parent, source, semantic)
+        validate_sample_authority(identity_for_parent(provenance, parent), parent, source, semantic)
     if 'source_view_bundle_policy' in parent:
         from score_data_generator.notation.view_bundles import validate_manifest_selection
         validate_manifest_selection(parent, source)
         from .instrumental_authority import identity_for_parent, validate_sample_authority
-        validate_sample_authority(identity_for_parent(dataset.manifest['source'], parent), parent, source, semantic)
+        validate_sample_authority(identity_for_parent(provenance, parent), parent, source, semantic)
     if view is not parent:
         projection = validate_source_projection(source, semantic)
-        require(row.get('view_id') == projection['view_id'], 'VIEW_SAMPLE_SOURCE_BINDING')
+        require(view_id == projection['view_id'], 'VIEW_SAMPLE_SOURCE_BINDING')
+    return corrected_state_display, interaction_observation, harmony_observation, harmony_mei_observation
+
+
+def _render_observations(session, provenance, parent, view, render, view_id, source, semantic, engraving, mei):
+    def validate():
+        return _validate_render(provenance, parent, view, render, view_id, source, semantic, engraving, mei)
+
+    if session is None:
+        return validate()
+    # Include every actual argument. In particular a projected view with
+    # identical JSON is not the parent, and has extra projection checks.
+    inputs = dict(provenance=provenance, parent=parent, render=render, view_id=view_id,
+                  source=source, engraving=engraving)
+    if view is not parent:
+        inputs['view'] = view
+    if semantic is not source:
+        inputs['semantic'] = semantic
+    return session.render_observations(inputs, mei, validate)
+
+
+def load_sample(dataset, row, *, requested_targets=(), decode_images=True):
+    if getattr(dataset, 'temporal_package', False):
+        from .temporal_product import load_sample as load_temporal
+        return load_temporal(dataset, row, requested_targets=requested_targets, decode_images=decode_images)
+    if 'capture_kind' in row:
+        from .fold_contract import CAPTURE_KIND
+        require(row['capture_kind'] == CAPTURE_KIND, 'UNSUPPORTED_CAPTURE_KIND')
+        from .fold_capture import load_fold_sample
+        return load_fold_sample(dataset, row, requested_targets=requested_targets, decode_images=decode_images)
+    roles = row['roles']
+    parent = dataset.parents[row['parent_id']]
+    from .views_graph import selected_view
+    view = selected_view(parent, row.get('view_id'))
+    render = dataset.index.render(row) if hasattr(dataset, 'index') else next((r for r in view['renders'] if r['font_id'] == row['font_id']))
+    decoded = {}
+
+    def json(path):
+        if path not in decoded:
+            decoded[path] = dataset.json(path)
+        return decoded[path]
+    source = json(parent['semantic'])
+    semantic, document = (json(view['semantic']), json(render['document']))
+    from .meter_timeline import timeline_policy
+    state_engraving = json(render['engraving']) if 'engraving' in render else None
+    mei = dataset.payload(render['mei'])
+    (corrected_state_display, interaction_observation, harmony_observation,
+     harmony_mei_observation) = _render_observations(
+        getattr(dataset, 'render_session', getattr(dataset, 'session', None)),
+        dataset.manifest['source'], parent, view, render,
+        row.get('view_id'), source, semantic, state_engraving, mei)
     if score_profile(semantic) == 'musical':
         require(row.get('view_id') == (semantic['view_projection']['view_id'] if semantic['view_projection'] else 'full_score'), 'VIEW_SAMPLE_IDENTITY')
     else:
@@ -405,7 +437,7 @@ def load_sample(dataset, row, *, requested_targets=(), decode_images=True):
             else:
                 from .local_corner import replay_pixels
                 corner_result = replay_pixels(dataset, row, transform, optical_transform, paper_arrays, arrays['image'], corner_binding)
-    result = {**{k: row[k] for k in ('sample_id', 'parent_id', 'clean_parent_id', 'split_family', 'split', 'font_id', 'page_id', 'page_no', 'coordinate_frame')}, **arrays, 'image_sha256': dataset.files[roles['image']]['sha256'], 'semantic': semantic, 'mei': dataset.payload(render['mei']), 'visual': visual, 'alignment': alignment, 'alignment_coordinate_frame': 'CLEAN_PX', 'staff_truth': staff, 'staff_metadata': metadata, 'transform': transform, 'document': document, 'document_fragments': visual_payload.get('document_fragments', []), 'part_order': list(view['part_order']), 'page_order': list(render['page_order']), 'visible_staff_ink': {'status': 'NOT_COMPUTED', 'reason': 'not rendered contribution or segmentation prediction'}, 'rendered_staff_contribution': {'status': 'NOT_COMPUTED'}, 'target_diagnostics': {}, 'training_admitted': False, 'recognition_prediction': False}
+    result = {**{k: row[k] for k in ('sample_id', 'parent_id', 'clean_parent_id', 'split_family', 'split', 'font_id', 'page_id', 'page_no', 'coordinate_frame')}, **arrays, 'image_sha256': dataset.files[roles['image']]['sha256'], 'semantic': semantic, 'mei': mei, 'visual': visual, 'alignment': alignment, 'alignment_coordinate_frame': 'CLEAN_PX', 'staff_truth': staff, 'staff_metadata': metadata, 'transform': transform, 'document': document, 'document_fragments': visual_payload.get('document_fragments', []), 'part_order': list(view['part_order']), 'page_order': list(render['page_order']), 'visible_staff_ink': {'status': 'NOT_COMPUTED', 'reason': 'not rendered contribution or segmentation prediction'}, 'rendered_staff_contribution': {'status': 'NOT_COMPUTED'}, 'target_diagnostics': {}, 'training_admitted': False, 'recognition_prediction': False}
     if paper or sheet or optical:
         result['paper_appearance'] = paper_arrays
     if feature_result is not None:

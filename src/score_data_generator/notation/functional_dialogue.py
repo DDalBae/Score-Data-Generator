@@ -113,8 +113,10 @@ def bind(plan, voices):
             # same joint allocation used by both sounding voices.
             bass_bar = next(r for r in plan['bars'] if r['voice_id'] == responder and r['measure_index'] == m)
             if bass_bar.get('bass_pattern') in ('chord_member', 'pulse') and plan['policy']['sampling']['harmony_mode'] == 'auto':
-                upper_answers = draw(law, address(plan, 'activity', 'guitar_answering_role', sid, m),
-                    (False, True))
+                # An actual bass foreground states this call. Where the
+                # upper voice leads, either direction is still available.
+                upper_answers = bass_bar.get('phrase_role') == 'lead' or draw(
+                    law, address(plan, 'activity', 'guitar_answering_role', sid, m), (False, True))
                 if upper_answers:
                     caller, target, role = responder, donor, 'melody'
         if family == 'grouped_piano' and mode != 'ostinato':
@@ -152,13 +154,20 @@ def bind(plan, voices):
             if movable_phrases(plan):
                 # A handoff is a joint choice of voice, onset and goal. Do
                 # not give an easier-to-subdivide voice more probability.
-                destination = next(c['kind'] for c in theory['cadences'] if c['section_ref'] == sid)
+                from .music_development import section_arrival
+                destination = section_arrival(theory, sid) or 'continuation'
+                foreground = next(s['lead_voice'] for s in plan['development']['sections']
+                                  if s['section_id'] == sid)
+                if foreground == responder:
+                    # The foreground chord lane carries the answer itself,
+                    # rather than silently delegating it to a bass attack.
+                    slots = {slot: motifs for slot,motifs in slots.items() if slot[0] == foreground}
                 previous = rows[-1] if rows else {}
                 def cost(slot):
                     voice, _, start, function = slot
                     repeat = voice == previous.get('responder')
                     same_time = ratio(start) == previous.get('response_onset')
-                    pressure = destination in ('HC', 'deceptive')
+                    pressure = destination in ('HC', 'deceptive', 'continuation')
                     return (3 * repeat + 2 * same_time
                             + int((start > beat) != pressure)
                             + int((function == 'common_tone') == pressure))

@@ -3,6 +3,7 @@ from dataclasses import dataclass
 
 POLICY = 'fretted-instructions-v1'
 CHART_POLICY = 'fretted-instructions-v2'
+AUTO_FINGER = 'first-fresh-guitar-finger'
 POINTS = {'finger', 'string', 'fret', 'tapping'}
 CHART_POINTS = {'stroke', 'section'}
 SPANS = {'barre', 'palm_mute', 'let_ring'}
@@ -52,7 +53,7 @@ class GuitarInstruction:
 def normalize(value):
     import re
     if (type(value) is not dict or set(value) != {'policy_id','part_id','occurrences'}
-            or value['policy_id'] not in {POLICY, CHART_POLICY} or type(value['part_id']) is not str
+            or value['policy_id'] not in {POLICY, CHART_POLICY, AUTO_FINGER} or type(value['part_id']) is not str
             or type(value['occurrences']) is not list or not 1 <= len(value['occurrences']) <= 24):
         raise ValueError('GUITAR_INSTRUCTION_SELECTION')
     result = []
@@ -81,6 +82,12 @@ def normalize(value):
                         [('measure_index',1,128),('voice_number',1,2),('event_index',0,63),('note_index',0,5)])):
                 raise ValueError('GUITAR_INSTRUCTION_ANCHOR')
             row[name] = a
+        if row['start'] is None:
+            raise ValueError('GUITAR_INSTRUCTION_ANCHOR')
+        if value['policy_id'] == AUTO_FINGER and (
+                row['kind'] != 'finger' or row['start']['voice_number'] != 1
+                or row['start']['event_index'] or row['start']['note_index']):
+            raise ValueError('GUITAR_INSTRUCTION_AUTO_TARGET')
         result.append(row)
     if len({r['id'] for r in result}) != len(result):
         raise ValueError('GUITAR_INSTRUCTION_DUPLICATE')
@@ -95,7 +102,22 @@ def resolve(source, request):
     voices = {v['voice_id']:v for v in source['voices']}
     by_note = {r['note_id']:r for r in tab['assignments']}
     from .string_positions import q
+    held = {note for tie in source.get('relations', ()) if tie['kind'] == 'tie'
+            for note in tie['note_ids'][1:]}
     def anchor(a):
+        if value['policy_id'] == AUTO_FINGER:
+            # Prefer the first voice when active. A resting voice or an
+            # incoming tie has no new attack to carry the right-hand mark.
+            eligible = ((e, n) for e in source['events']
+                        if e['measure_index'] == a['measure_index']
+                        and voices[e['voice_id']]['part_id'] == part
+                        for n in e['notes'] if n['note_id'] not in held)
+            choice = min(eligible, key=lambda en: (
+                voices[en[0]['voice_id']]['number'], q(en[0]['onset'])), default=None)
+            if not choice:
+                raise ValueError('GUITAR_INSTRUCTION_MISSING_LEAF')
+            e, n = choice
+            return e, n, by_note[n['note_id']]
         events = sorted((e for e in source['events'] if e['measure_index']==a['measure_index']
             and voices[e['voice_id']]['part_id']==part and voices[e['voice_id']]['number']==a['voice_number']
             and e['notes']), key=lambda e:q(e['onset']))

@@ -54,6 +54,40 @@ def statistics(rows):
         maximum_equal_run=longest)
 
 
+def attack_motion(source):
+    """Rest-separated melodic motion from the upper fresh note of each attack.
+
+    A tied-only event carries the previous attack. Chords count once for
+    melodic motion and by fresh leaf for activity. Hits have a separate observer.
+    """
+    result = {}
+    for voice, rows in streams(source).items():
+        by_bar = [0] * len(source['measures'])
+        intervals = []
+        previous = None
+        longest = run = 0
+        classes = set()
+        for bar, _, _, kind, fresh, _ in rows:
+            if kind in ('rest','mrest'):
+                previous = None
+                run = 0
+            if not fresh:
+                continue
+            by_bar[bar-1] += len(fresh)
+            classes.update(p % 12 for p in fresh)
+            current = max(fresh)
+            if previous is not None:
+                intervals.append(abs(current-previous))
+            run = run+1 if current == previous else 1
+            longest = max(longest,run)
+            previous = current
+        result[voice] = dict(attack_leaves_per_bar=by_bar, pitch_classes=sorted(classes),
+            adjacent_pairs=len(intervals), same=intervals.count(0),
+            step=sum(1<=d<=2 for d in intervals), octave_or_more=sum(d>=12 for d in intervals),
+            longest_equal_run=longest)
+    return result
+
+
 def signature(rows, *, contour=False):
     origin=next((r[4][0] for r in rows if r[4]),0)
     return tuple((bar,at.numerator,at.denominator,duration.numerator,duration.denominator,kind,
@@ -135,7 +169,9 @@ def observe(source):
                 internal=sum(bool(r[4]) and r[1]>at for r in local)
                 bass.append(dict(voice_id=voice['voice_id'],harmony_id=h['harmony_id'],measure_index=bar,
                     onset=[at.numerator,at.denominator],internal_attack_events=internal,**statistics(local)))
+    from .phrase_flow import observe as observe_flow
     return dict(status='ACTUAL_EVENT_OBSERVATIONS_NOT_PRODUCT_QUALIFICATION',whole_voice=whole,
+        phrase_flow=observe_flow(source),
         **({'planned_cell_coverage':cell_coverage(source)} if selected(plan) else {}),
         fixed_two_bar_windows=fixed,moving_windows=moving,rhythm_relations=relations,bass_windows=bass,
         unpitched_voices=unpitched_observations(source),

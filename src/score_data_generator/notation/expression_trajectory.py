@@ -192,6 +192,37 @@ def _mallet_roll_anchors(strategy):
         and not s.get('tuplet_group') and Fraction(**s['duration']) >= Fraction(1, 4)} - ties
 
 
+def _phrase_pressure(strategy, slots, arrival, closing):
+    """Signed change in texture and pace across a real reserved gesture.
+
+    Compare sounding players rather than counting duration fragments. A held
+    instrument still contributes to the texture; its tied subdivisions never
+    imply acceleration. The motif itself has fresh, pre-reserved attacks.
+    """
+    owner = {v['voice_id']: v['part_id'] for v in strategy['topology']['voices']}
+
+    def accompaniment(at):
+        position = Fraction(**at['onset'])
+        active = set()
+        for row in strategy['rhythm_slots']:
+            if (row['rest'] or row['measure_index'] != at['measure_index']
+                    or owner[row['voice_id']] == owner[at['voice_id']]):
+                continue
+            begin = Fraction(**row['onset'])
+            if begin <= position < begin + Fraction(**row['duration']):
+                active.add(owner[row['voice_id']])
+        return len(active)
+
+    opening, ending = slots[0], slots[-1]
+    first_duration = Fraction(**opening['duration'])
+    last_duration = Fraction(**ending['duration'])
+    texture = accompaniment(ending) - accompaniment(opening)
+    return (max(-2, min(2, texture)) + int(last_duration < first_duration)
+            - int(last_duration > first_duration)
+            + 2*int(arrival == 'open_tension') - int(arrival == 'common_tone')
+            - 2*int(closing and arrival != 'open_tension'))
+
+
 def occurrences(source, selection):
     from .expression_plan import PART_POLICY, normalize_plan, _technique_capabilities, RESOURCE_CONTEXT
     strategy = source.get('composition_strategy', {})
@@ -222,6 +253,13 @@ def occurrences(source, selection):
         not (strategy['selection'].get('phrase_interaction') and s['start_measure'] == 1 and express_reply(s)),
         not express_reply(s), integer([*prefix, 'section', s['section_id']], 2**63), s['section_id']))[:maximum]
     points, spans = [], []
+    # Choose a shared arc as well as individual directions. In the more
+    # spacious reading a swell may be carried by the next statement, while
+    # each exchange keeps one exact entry dynamic on its original player.
+    independent = resource_context and strategy['selection'].get('development_scope') == 'independent'
+    spacious = (resource_context and not independent and selection['density']=='rich'
+                and strategy['selection'].get('selection_mode')
+                and choose([*prefix, 'dynamic_pacing'], (False, True), weights=(4,1)))
     for section in sorted(sections, key=lambda s: s['start_measure']):
         ident = section['section_id']
         interaction = exchanges[ident]
@@ -248,6 +286,7 @@ def occurrences(source, selection):
             else ('crescendo', 'crescendo', 'hold', 'contrast'))
         shape = None
         lifted = False
+        pressure = 0
         if resource_context and strategy['selection'].get('selection_mode'):
             # These are actual timed attacks, including displaced entries,
             # rather than the nominal end of the section or printed page.
@@ -259,16 +298,37 @@ def occurrences(source, selection):
             shape = ('release' if closing and arrival != 'open_tension'
                      else 'crescendo' if arrival == 'open_tension'
                      else 'release' if broadens else 'contrast' if lifted else 'hold')
-            trajectories = tuple(dict.fromkeys((*trajectories, shape)))
-        trajectory = choose([*prefix, ident, purpose, 'trajectory'], trajectories,
-            costs=[3 * int(t != shape) for t in trajectories] if shape else None)
+            if independent:
+                pressure = _phrase_pressure(strategy, slots, arrival, closing)
+                if pressure:
+                    shape = 'crescendo' if pressure > 0 else 'release'
+            # Harmonic tension can also arrive quietly, and an echo can
+            # swell. Keep the actual gesture as a preference in rich music.
+            palette = ('crescendo','release','hold','contrast') if selection['density']=='rich' else ()
+            trajectories = tuple(dict.fromkeys((*trajectories, shape, *palette)))
+        if independent:
+            from .selection_law import draw, laws_for
+            law, = laws_for(strategy['selection']['selection_mode'], strategy['component_seed'],
+                'phrase_expression', (ident,))
+
+        def select(address, values, costs):
+            if independent:
+                return draw(law, address, values, costs=costs)
+            return choose(address, values, costs=costs)
+
+        trajectory = select([*prefix, ident, purpose, 'trajectory'], trajectories,
+            [(3 + 3*abs(pressure)) * int(t != shape) for t in trajectories] if shape else None)
+        if spacious:
+            trajectory = 'hold'
         levels = ('pp','p','mp','mf','f','ff') if resource_context else ('p', 'mf', 'f')
         if trajectory == 'hold':
             first = choose([*prefix, ident, 'held_dynamic'], levels)
             last = None
         else:
             pairs = (('pp','mp'),('p','f'),('mp','ff'),('mf','f')) if resource_context else (('p', 'mf'), ('p', 'f'), ('mf', 'f'))
-            first, last = choose([*prefix, ident, 'dynamic_pair'], pairs)
+            first, last = select([*prefix, ident, 'dynamic_pair'], pairs,
+                [3*abs(levels.index(b) - levels.index(a) - 1 - abs(pressure))
+                 for a, b in pairs] if independent else None)
             if trajectory == 'release' or (trajectory == 'contrast'
                     and integer([*prefix, ident, 'contrast_direction'], 2)):
                 first, last = last, first
@@ -283,8 +343,8 @@ def occurrences(source, selection):
             emphasis = ('accent' if shape == 'crescendo' or (shape and lifted)
                         else 'tenuto' if shape == 'release'
                         else 'staccato' if duration <= Fraction(1,8) else None)
-            articulation = choose([*prefix, ident, 'articulation'], domain,
-                costs=[3 * int(t != emphasis) for t in domain] if shape else None)
+            articulation = select([*prefix, ident, 'articulation'], domain,
+                [3 * int(t != emphasis) for t in domain] if shape else None)
             if articulation is not None:
                 points.append(dict(id=ident+'_emphasis', target='articulation:'+articulation, anchor=a))
         part = part_at(parts[voice['part_id']], slots[-1])

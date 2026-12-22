@@ -338,9 +338,12 @@ def ordinary_packet(descriptor,voice_role,span,group_index,*,piano=False,force_a
             from .binary_rhythm import split_binary
             return split_binary(span),(),False
         from .rule_sampling import packet
+        cover = voice_role == 'support' and group_index in descriptor.get('support_duties', ())
+        departure = group_index == 0 and descriptor.get('suspension_departure', False)
         return packet(descriptor['rule_sampling'], descriptor['rule_row'], span, group_index,
-            role=voice_role, force_attacks=force_attacks or descriptor.get('tonal_cadence', False),
-            **({'min_atoms':2} if group_index==0 and descriptor.get('tonal_suspension') else {}))
+            role=voice_role, force_attacks=(force_attacks or cover or departure or descriptor.get('tonal_cadence', False)
+                or voice_role=='melody' and descriptor.get('melodic_approach', False)),
+            min_atoms=3 if departure else 2 if cover or group_index==0 and descriptor.get('tonal_suspension') else 1)
     if span<=0:raise ValueError('SECTION_FORM_PACKET_SPAN')
     if descriptor.get('policy_id') == V2_POLICY and descriptor['silent']:
         if force_attacks:

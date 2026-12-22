@@ -97,7 +97,8 @@ def compute_page(source, row, jobs, workspace, binding_sha256, provenance):
     started = time.perf_counter()
     metrics = CaptureMetrics()
     capture_index = getattr(source, "capture_index", None)
-    dataset = SourceDataset(source, capture_index=capture_index)
+    dataset = SourceDataset(source, capture_index=capture_index,
+        render_session=getattr(source, 'validation_session', None))
     corner_source = None
     if any(slot["preset"] == "local_corner_curl" for _, slot in jobs):
         from score_data_generator.dataset.local_corner import source_binding

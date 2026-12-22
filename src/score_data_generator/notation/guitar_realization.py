@@ -13,7 +13,7 @@ from .path_sampling import PathSamplingResult
 
 EVENT_ADDRESS = 'phrase-guitar-realization-v1'
 GOAL_POLICY = 'phrase-guitar-realization-v2'
-GOAL_ALGORITHM = 'tonal-state-bound-phrase-guitar-goals'
+GOAL_ALGORITHM = 'tonal-phrase-guitar-goals-cadence-edges'
 CHART_POLICY = 'guitar-harmony-chart-v4'
 KIND = 'guitar_phrase_realization'
 MAX_EVENTS = 16384
@@ -245,6 +245,25 @@ def plan(source, selection, structural, *, surface=None, _work=None, _memo=None)
     return goal_plan(source, selection, structural, surface=surface)[0]
 
 
+def _cadence_edges(rows, harmony_for, contexts, theory):
+    """Keep each voice's first and last sounded event in each destination.
+
+    Both callers provide the same chronological, rest-free allocation. A
+    cadence inside a bar must not consume the whole bar or its other harmony.
+    """
+    destinations = {c['to_harmony'] for c in theory.get('cadences', ())}
+    ids = {h['harmony_id'] for h in contexts.values() if h.get('harmony_ref') in destinations}
+    if not ids:
+        return set()
+    ends = {}
+    for event in rows:
+        harmony_id = harmony_for(event)['harmony_id']
+        if harmony_id in ids:
+            k = key(event)
+            ends.setdefault((k[0], harmony_id), [k, k])[1] = k
+    return {k for pair in ends.values() for k in pair}
+
+
 def structural_feasibility_plan(source, selection, structural, *, surface=None, _work=None, _memo=None):
     """Plan before events; readers recompute from rhythm and source authority.
 
@@ -309,14 +328,10 @@ def structural_feasibility_plan(source, selection, structural, *, surface=None, 
         from .tonal_grammar import harmonic_context
         contexts = _memoized(_memo,('harmonic_context',),lambda:harmonic_context(
             variation['theory'],source['harmonies'],source['structured_harmony']['policy'],selection=variation))
-        final_ids = {h['harmony_id'] for h in contexts.values()
-            if h['harmony_ref'] in {c['to_harmony'] for c in variation['theory']['cadences']}}
-        for voice in voices:
-            if voice['voice_id'] in bass:continue
-            for harmony_id in final_ids:
-                local = [e for e in rows if e['voice_id'] == voice['voice_id']
-                    and harmony_for(e)['harmony_id'] == harmony_id]
-                if local:cadence_keys.update((key(local[0]), key(local[-1])))
+        # This witness already fixes every bass position to the shape's low
+        # string. Only upper voices need a full-shape reservation here.
+        upper = (e for e in rows if e['voice_id'] not in bass)
+        cadence_keys = _cadence_edges(upper, harmony_for, contexts, variation['theory'])
     # All choices, including carry-in ties, are bounded by at most 63 subsets
     # of one six-string structural shape, never a new voicing search.
     for e in rows:
@@ -409,17 +424,25 @@ def structural_feasibility_plan(source, selection, structural, *, surface=None, 
     return selected_rows
 
 
-def rows_for_chart(source, selection, structural, *, surface=None):
-    planned = plan(source, selection, structural, surface=surface)
-    return [dict(event_id=e['event_id'], voice_id=e['voice_id'],
-        harmony_id=planned[key(e)]['harmony_id'], phrase_start=planned[key(e)]['phrase_start'],
-        phrase_end=planned[key(e)]['phrase_end'], pattern=planned[key(e)]['pattern'],
-        string_numbers=[s for _, s, _ in planned[key(e)]['positions']],
-        frets=[f for _, _, f in planned[key(e)]['positions']],
-        sounding_midi=[p for p, _, _ in planned[key(e)]['positions']],
-        **({'goal_id': planned[key(e)]['goal_id'],
-            'tonal_target': planned[key(e)]['tonal_target']} if selected_goal(selection) else {}))
-        for e in source['events'] if e['kind'] not in ('rest', 'mrest')]
+def rows_for_chart(source, selection, structural, *, surface=None, include_goals=False):
+    """Project the exact same calculation into attacks and their goal receipt."""
+    if not selected(selection):
+        raise ValueError('INVALID_GUITAR_REALIZATION')
+    from .guitar_goals import goal_plan
+    planned, goals, allocation = goal_plan(source, selection, structural, surface=surface)
+    rows = []
+    for event in source['events']:
+        if event['kind'] in ('rest', 'mrest'):
+            continue
+        attack = planned[key(event)]
+        positions = attack['positions']
+        rows.append(dict(event_id=event['event_id'], voice_id=event['voice_id'],
+            harmony_id=attack['harmony_id'], phrase_start=attack['phrase_start'],
+            phrase_end=attack['phrase_end'], pattern=attack['pattern'],
+            string_numbers=[s for _, s, _ in positions], frets=[f for _, _, f in positions],
+            sounding_midi=[p for p, _, _ in positions], goal_id=attack['goal_id'],
+            tonal_target=attack['tonal_target']))
+    return (rows, goals, allocation) if include_goals else rows
 
 
 def assignments(source, chart):

@@ -15,8 +15,10 @@ Start in the project root. Replace each output path with an unused directory out
 | [Band](band.json) · [Chamber score](chamber.json) | Mixed instruments and independent roles |
 | [Voice and piano](voice-and-piano.json) · [SATB](satb.json) | Wordless vocal parts, grand staff and compact choir layout |
 | [Lead sheet](lead-sheet.json) | Melodic line with a timed harmonic context |
+| [Evolving piano](piano-evolving.json) | Sixteen bars of 3/4 with a common-chord pivot and a handoff between voices |
+| [Independent wind quintet](quintet-independent.json) | A line-first score with independent development across parts |
 
-All 14 requests use `shared-music-request`. Start with [solo.json](solo.json) for a small editable input. Keep `root_seed` as an exact integer in the range 0 through 2⁶³ − 1. Some JavaScript JSON editors round large integers. A new seed can lead to a different piece or an infeasible request. Use `support` to inspect which choices are locked before generating events.
+All 16 requests use `shared-music-request`. Start with [solo.json](solo.json) for a small editable input. Keep `root_seed` as an exact integer in the range 0 through 2⁶³ − 1. Some JavaScript JSON editors round large integers. A new seed can lead to a different piece or an infeasible request. Use `support` to inspect which choices are locked before generating events.
 
 ```sh
 python -B tools/source_python.py support --explain --request examples/solo.json
@@ -29,12 +31,12 @@ python -B tools/source_python.py compose --request examples/solo.json --output .
 python -B tools/source_python.py compose --request examples/piano.json --options examples/options/two-pages.json --midi notes --output ../piano-demo
 python -B tools/source_python.py compose --request examples/piano-d4.json --options examples/options/two-pages.json --midi notes --output ../piano-d4
 python -B tools/source_python.py compose --request examples/trio.json --options examples/options/two-pages.json --midi ensemble --output ../trio-demo
-python -B tools/source_python.py compose --request examples/guitar.json --options examples/options/guitar.json --midi reference --output ../guitar-demo
+python -B tools/source_python.py compose --request examples/guitar.json --options examples/options/guitar.json --midi ensemble --output ../guitar-demo
 ```
 
 [Two-page options](options/two-pages.json) set the primary layout candidates. [Guitar options](options/guitar.json) explicitly assign two pages to `tab_001` and supply the view-specific break candidates. The guitar files include `score.mei` and `views/tab_001/score.mei`. A native layout can select a later candidate. Use the final per-view MEI under the rendered folder to inspect that choice.
 
-The MIDI flag selects a specific performance scope. Omit it for notation alone. A refused MIDI scope does not authorize approximating an unresolved performance. See [the output guide](../README.md#output-files) for the files produced by each run.
+The MIDI flag selects a specific performance scope. Use `ensemble` for this guitar request. Its two voices have separate rhythmic activity and the staff and TAB share one performance. Omit it for notation alone. A refused MIDI scope does not authorize approximating an unresolved performance. See [the output guide](../README.md#output-files) for the files produced by each run.
 
 ## Advanced inputs
 

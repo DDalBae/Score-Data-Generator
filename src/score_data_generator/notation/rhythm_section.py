@@ -3,7 +3,7 @@
 Cells describe musical time, never native display pitch. The legacy standalone
 kit and declarative ensemble policies retain their own unchanged contracts.
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from functools import lru_cache
 
@@ -22,6 +22,8 @@ class RhythmSectionPolicy:
     form_seed: int | None = field(default=None, metadata={'omit_none': True})
     form_measures: int | None = field(default=None, metadata={'omit_none': True})
     melody_strategy: str | None = field(default=None, metadata={'omit_none': True})
+    phrase_activity: str | None = field(default=None, metadata={'omit_none': True})
+    selection_mode: str | None = field(default=None, metadata={'omit_none': True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +51,14 @@ def normalize_rhythm_section(value, *, instrumentation=None, meter=None):
             if value['melody_strategy'] != 'line_first':
                 raise ValueError('BAND_MELODY_STRATEGY')
             fields.add('melody_strategy')
+            if 'selection_mode' in value:
+                from .selection_law import normalize_mode
+                normalize_mode(value['selection_mode'])
+                fields.add('selection_mode')
+            if 'phrase_activity' in value:
+                if value['phrase_activity'] != 'reduced':
+                    raise ValueError('BAND_PHRASE_ACTIVITY')
+                fields.add('phrase_activity')
     if type(value) is not dict or set(value) - fields or value.get("policy_id") not in {POLICY, PHRASE_POLICY}:
         raise ValueError("RHYTHM_SECTION_POLICY_FIELDS")
     row = {"groove": "straight_backbeat", "fill_every_measures": 4,
@@ -76,6 +86,11 @@ def rhythm_section_plan(value, density, parts, measure_count):
         lookup["drumset"], fill_measures(policy, measure_count))
 
 
+def timed_band(value):
+    """Only the sectional rhythm owner declares its full notation horizon."""
+    return type(value) is dict and value.get('policy_id') == PHRASE_POLICY and 'form_measures' in value
+
+
 def validate_band_document(intent, family):
     value = normalize_rhythm_section(intent['rhythm_section'], instrumentation=intent['instrumentation'],
                                     meter=(intent['meter_count'], intent['meter_unit']))
@@ -97,7 +112,8 @@ def _band_sections(policy):
     # Only the automatic line request owns the choice of an earlier idea.
     from .strategy_materials import _sections
     mode = 'mixed' if policy.form == 'auto' and policy.melody_strategy == 'line_first' else None
-    return _sections(policy.form_seed, policy.form_measures, policy.form, mode=mode)
+    return _sections(policy.form_seed, policy.form_measures, policy.form,
+                     mode=policy.selection_mode or mode, independent=bool(policy.selection_mode))
 
 
 @lru_cache(maxsize=64)
@@ -119,22 +135,70 @@ def _form_bars(policy):
     return tuple(result)
 
 
+def _band_answer_entry(seed, section, atoms, minimum, *, bar, mode='mixed'):
+    """Keep every sounding atom, its rank, and the end of the opening gesture."""
+    from .strategy_materials import ORDINARY, response_entry
+    head = atoms[0]
+    if head.rank_offset is None:
+        return atoms
+    entries = {Fraction(): atoms}
+    for delay in ORDINARY:
+        if delay > Fraction(1, 4) or (delay / minimum).denominator != 1:
+            continue
+        # Keep the first release where possible. A short pickup may instead
+        # move intact into the next long attack. Never consume a written rest.
+        for index, atom in enumerate(atoms[:2]):
+            if atom.rank_offset is None:
+                break
+            remaining = atom.duration - delay
+            if remaining >= minimum and remaining in ORDINARY:
+                rest = replace(head, duration=delay, rank_offset=None, emphasis=False)
+                entries[delay] = (rest, *atoms[:index], replace(atom, duration=remaining),
+                                  *atoms[index+1:])
+                break
+    delay = response_entry(seed, mode, section, entries, ('band_attack', bar))
+    return entries[delay]
+
+
 @lru_cache(maxsize=64)
 def band_line_materials(policy, density):
     """One section graph supplies the sung statement and the keyboard answer."""
-    from .strategy_materials import _fresh_material, transform_atoms
+    from .strategy_materials import _fresh_material, response_entry, transform_atoms
     from .rule_sampling import choose
+    from .selection_law import draw, laws_for
     from score_data_generator.contracts.composition_strategy import StrategyMaterialOperation
     if policy.melody_strategy != 'line_first':
         raise ValueError('BAND_MELODY_STRATEGY_REQUIRED')
     length = Fraction(3, 4) if policy.groove == 'compound_backbeat' else Fraction(1)
     unit, max_atoms = {'sparse': (4, 3), 'medium': (8, 5), 'dense': (16, 8)}[density]
+    # The pulse grid stays unchanged. A less active line uses fewer
+    # material atoms on that grid, before any derivations or expressions.
+    if policy.phrase_activity == 'reduced':
+        max_atoms = min(max_atoms, 4 if density == 'medium' else 6)
     materials = []
     bars = []
+    from .development_arc import pacing
+    from .strategy_materials import _completion_problem
+    palette = {
+        'sparse': ('spare', 'spare', 'punctuated'),
+        'medium': ('spare', 'punctuated', 'punctuated', 'flow'),
+        'dense': ('spare', 'punctuated', 'flow', 'flow'),
+    }[density]
+    def feasible(activity):
+        _, _, possible = _completion_problem(length, unit, activity, None)
+        return any(possible(length, count) for count in range(2, max_atoms+1))
+    available = tuple(a for a in palette if feasible(a))
+    rate = 'spare'
     for section in _band_sections(policy):
         if section.reference is None:
-            atoms = _fresh_material(policy.form_seed, section, length, unit, 'spare',
-                                    max_atoms=max_atoms).atoms
+            if policy.selection_mode:
+                law, = laws_for(policy.selection_mode, policy.form_seed, 'band_material',
+                                 (section.section_id,))
+                rate = pacing(law, ['band', policy.form_seed, 'activity', section.section_id],
+                              section.function, available, rate if materials else None)
+            atoms = _fresh_material(policy.form_seed, section, length, unit, rate,
+                                    max_atoms=max_atoms, mode=policy.selection_mode,
+                                    independent=bool(policy.selection_mode)).atoms
         else:
             parent = materials[section.reference]
             argument = 1 if section.transformation == 'rotate' else 0
@@ -147,7 +211,10 @@ def band_line_materials(policy, density):
         first = choose([*key, 'statement'], players)
         other = players[1-players.index(first)]
         duration = section.end_measure-section.start_measure+1
-        change = choose([*key,'answer'], range(1,duration)) if duration>1 else 1
+        change = 1
+        if duration > 1:
+            change = (response_entry(policy.form_seed, policy.selection_mode or 'mixed', section, range(1, duration), 'band_bar')
+                      if policy.form == 'auto' else choose([*key, 'answer'], range(1, duration)))
         for bar in range(section.start_measure, section.end_measure + 1):
             offset = bar - section.start_measure
             speaker = first if offset < change else other
@@ -157,11 +224,20 @@ def band_line_materials(policy, density):
                 speaker = players[1-players.index(bars[0][0])]
             answer = atoms
             if offset:
-                operation = choose([*key,'development',bar,speaker],
+                law, = laws_for(policy.selection_mode or 'context_weighted', policy.form_seed,
+                                'band_development', (bar,))
+                operation = draw(law, [*key,'development',bar,speaker],
                     ('retrograde','inversion','rotate','identity'),
                     weights=(2,3,2,1) if speaker!=first else (1,1,2,3))
                 argument = choose([*key,'phase',bar],range(1,len(atoms))) if operation=='rotate' else 0
                 answer = transform_atoms(atoms,(StrategyMaterialOperation(operation,argument),))
+                if policy.selection_mode:
+                    from .band_development import redevelop
+                    answer = redevelop(policy, bar, law, answer, unit)
+            if (policy.form == 'auto' and
+                    (bars and speaker != bars[-1][0] or not bars and policy.selection_mode)):
+                answer = _band_answer_entry(policy.form_seed, section, answer, Fraction(1, unit),
+                                            bar=bar, mode=policy.selection_mode or 'mixed')
             bars.append((speaker, answer))
     return tuple(bars)
 
@@ -182,7 +258,26 @@ def band_line_bar(policy, density, instrument_id, voice_role, bar):
     if policy.melody_strategy is None or voice_role == 'bass':
         return ()
     speaker, atoms = band_line_materials(policy, density)[bar - 1]
+    if policy.selection_mode and speaker == 'piano' and instrument_id == 'voice_soprano':
+        from .band_development import backing_line
+        return backing_line(policy, bar, atoms)
     return atoms if instrument_id == speaker else ()
+
+
+def entry_offset(policy, density, instrument_id, voice_role, number, bar):
+    '''First attack by the same pre-event owners that allocate the score.'''
+    role = role_for_part(instrument_id, number)
+    if role is not None:
+        return next(at for at, _, rest, _, _ in beat_cells(policy, density, role, bar) if not rest)
+    atoms = band_line_bar(policy, density, instrument_id, voice_role, bar)
+    if not atoms:
+        return Fraction()
+    at = Fraction()
+    for atom in atoms:
+        if atom.rank_offset is not None:
+            return at
+        at += atom.duration
+    raise ValueError('BAND_NO_SOUNDING_ENTRY')
 
 
 def line_pitch_ranks(atoms, legal_pitches, center):
@@ -245,17 +340,19 @@ def _phrase_attacks(policy, density, role, bar, base, ticks):
                          ('guitar', 'bass', 'kit_lower'))
     step = ticks//2
     result = set()
-    law, = laws_for('mixed', policy.form_seed, 'ensemble_support', ((speaker, bar),))
+    law, = laws_for(policy.selection_mode or 'mixed', policy.form_seed, 'ensemble_support', ((speaker, bar),))
     for start in range(0, ticks, step):
         grid = range(start, start+step)
-        # The full-kit contract declares the first pitched entry at zero.
-        opening = bar == 1 and start == 0
+        # The rhythm engine still owns the bass, kick and the half-bar
+        # pulse. In automatic lines a guitar can enter on an actual gap.
+        opening = bar == 1 and start == 0 and not policy.selection_mode
         locked = {start} if role != 'guitar' or opening else set()
         if role == 'bass' and ticks-1 in grid and ticks-1 in base:
             locked.add(ticks-1)
         target = len(set(grid).intersection(base))
         lower = max(1, target-1, len(locked))
-        upper = min(step, target + int(density != 'sparse'))
+        extra = density != 'sparse' and policy.phrase_activity != 'reduced'
+        upper = min(step, target + int(extra))
         choices = [row for size in range(lower, upper+1)
                    for row in combinations(grid, size) if locked.issubset(row)]
         # Guitar answers the voice in the gaps. Bass and kick support
@@ -278,6 +375,7 @@ def beat_cells(policy, density, role, measure_number):
     Bass and comping use different sustain/rest patterns. Two kit voices share
     the same exact beat domain; upper backbeats are simultaneous hat/snare hits.
     """
+    from .band_development import answer_pulse
     compound = policy.groove == "compound_backbeat"
     ticks = 6 if compound else 8
     section = phrase_section(policy, measure_number)
@@ -294,8 +392,9 @@ def beat_cells(policy, density, role, measure_number):
         elif section == "return":
             attacks = attacks | {ticks - 1}
         attacks = _phrase_attacks(policy, density, role, measure_number, attacks, ticks)
-        return tuple((Fraction(i, 8), Fraction(1, 8), i not in attacks, (), False)
-                     for i in range(ticks))
+        cells = tuple((Fraction(i, 8), Fraction(1, 8), i not in attacks, (), False)
+                      for i in range(ticks))
+        return answer_pulse(policy, density, measure_number, role, cells)
     if role == "bass":
         starts = [0, 3] if compound else [0, 4]
         if density == "medium":
@@ -305,8 +404,10 @@ def beat_cells(policy, density, role, measure_number):
         if section == "contrast":
             starts = sorted({0, ticks // 2, ticks - 2, *starts})
         starts = sorted(_phrase_attacks(policy, density, role, measure_number, starts, ticks))
+        may_connect = (not policy.selection_mode or measure_number < policy.form_measures
+                       and phrase_section(policy, measure_number + 1) != 'break')
         return tuple((Fraction(i, 8), Fraction(j-i, 8), False, (),
-                      policy.bass_connecting_notes and density != "sparse" and i == ticks-1)
+                      may_connect and policy.bass_connecting_notes and density != "sparse" and i == ticks-1)
                      for i, j in zip(starts, starts[1:] + [ticks]))
     if role == "kit_lower":
         attacks = {0, 3} if compound else {0, 4}
@@ -322,6 +423,10 @@ def beat_cells(policy, density, role, measure_number):
     subdivision = 16 if density == "dense" else 8
     size = ticks * subdivision // 8
     backbeats = {3} if compound else {2, 6}
+    held = set()
+    if policy.selection_mode and policy.form == 'auto':
+        from .band_development import hat_gaps
+        held = hat_gaps(policy, measure_number, density, size, backbeats, subdivision)
     result = []
     for i in range(size):
         eighth = Fraction(i * 8, subdivision)
@@ -333,9 +438,13 @@ def beat_cells(policy, density, role, measure_number):
             hits = ["cymbal"]
         if eighth in backbeats:
             hits.append("snare")
+        if i in held:
+            rest = True
         if fill and eighth >= ticks - (3 if compound else 2):
             hits = ["snare" if i % 2 == 0 else "tom"]
             rest = False
         result.append((Fraction(i, subdivision), Fraction(1, subdivision), rest,
                        () if rest else tuple(hits), False))
-    return tuple(result)
+    from .band_development import hat_trajectory
+    return answer_pulse(policy, density, measure_number, role,
+                        hat_trajectory(policy, density, measure_number, tuple(result)))

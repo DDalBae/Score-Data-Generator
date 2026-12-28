@@ -41,3 +41,16 @@ resources-cache/
 *.midi
 *.svg
 *.mei
+
+# Generated choices and receipts belong outside the source checkout.
+resolved.json
+selection.json
+composition.json
+request.json
+source.json
+engraving.json
+timing.json
+plan.json
+preview.json
+run_result.json
+*-plan.json

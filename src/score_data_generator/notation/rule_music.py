@@ -72,6 +72,13 @@ def normalize(value, *, root_seed=None, canonical=True):
         if result != value or root_seed is not None and root_seed != value['root_seed']:
             raise ValueError('RULE_MUSIC_CANONICAL_BINDING')
         return result
+    if 'selection_mode' in value:
+        from .selection_law import normalize_mode
+        if value['policy_id'] != POLICY or value.get('logical_family') not in (
+                'sustained_piano', 'two_voice_drum_kit'):
+            raise ValueError('RULE_MUSIC_RHYTHMIC_MODE_AUTHORITY')
+        raw_fields.add('selection_mode')
+        normalize_mode(value['selection_mode'])
     if set(value) not in (raw_fields, raw_fields | {'stream_offsets'}):
         raise ValueError('RULE_MUSIC_FIELDS')
     validate_length(value, value.get('body_measures', 8))
@@ -92,6 +99,8 @@ def normalize(value, *, root_seed=None, canonical=True):
         'variation_seed': 0, 'register_seed': 0,
         'sampling': {k: deepcopy(value[k]) for k in ('logical_family', 'seed_index', 'candidate_index', 'harmony_mode')}}
     result['sampling']['stream_offsets'] = deepcopy(offsets)
+    if 'selection_mode' in value:
+        result['sampling']['selection_mode'] = value['selection_mode']
     if prepared is not None:
         result['sampling']['prepared_suspension_policy'] = prepared
     if profile is not None:
@@ -106,6 +115,12 @@ def normalize(value, *, root_seed=None, canonical=True):
         result['sampling']['advanced_harmony']=advanced_normalize(value['advanced_harmony'],value['music_style'])
     if varied_selected(value):
         result['sampling']['variety']=variety_normalize(value['variety'],policy=value['policy_id'])
+        if 'form_scope' in result['sampling']['variety']:
+            from .music_development import allows_outline
+            from .musical_variety import FUNCTIONAL_POLICY
+            if (value['policy_id'] != FUNCTIONAL_POLICY or value['music_style'] == 'strict-four-part-v1'
+                    or not allows_outline(result['sampling'])):
+                raise ValueError('ROLE_FORM_OUTLINE_CONTEXT')
         if advanced_selected(value) and result['sampling']['variety']['development'] != value['advanced_harmony']['development']:
             raise ValueError('MUSICAL_VARIETY_DEVELOPMENT_AUTHORITY')
     result['register_seed'] = integer(address(result, 'register', 'register_owner_seed'), 65536)
@@ -115,6 +130,12 @@ def normalize(value, *, root_seed=None, canonical=True):
     result.update(form={'kind': choose(address(result, 'structure', 'form'), forms), 'body_lengths': None},
         register_style='balanced', bass_style='preserve')
     if development_selected(result):result['form']={'kind':'purpose_development','body_lengths':None}
+    if ('selection_mode' in result['sampling'] and value['logical_family'] in
+            ('sustained_piano','two_voice_drum_kit')):
+        from .selection_law import episode, draw
+        if draw(episode(result, 'structure', 'clock'), address(result, 'structure', 'clock'),
+                (False, True), weights=(1, 4)):
+            result['form']['kind'] = 'pulse_phrases'
     from .role_motion import selected as role_selected
     if role_selected(result) and result['sampling']['harmony_mode']=='auto':
         result['bass_style']='developed'
@@ -125,11 +146,32 @@ def stream(selection, kind, count, axis, *parts):
     return integer(address(selection, axis, kind, count, *parts), 2**64)
 
 
-def roll_measure(selection):
-    if (selection['sampling']['logical_family'] == 'pitched_marimba'
-            and int(selection['difficulty'][1]) >= 3):
-        return choose(address(selection, 'rhythm', 'roll_intent'), tuple(range(2, selection['sampling'].get('body_measures', 8))))
-    return None
+def roll_measure(selection, theory=None):
+    """Choose a fresh roll carrier after reserving any held arrivals.
+
+    The first draw is a preference until the suspension clock is known.
+    Keep both obligations even when the only prepared tie arrives on that
+    beat. The producer and portable reconstruction use the same exact bars.
+    """
+    if (selection['sampling']['logical_family'] != 'pitched_marimba'
+            or int(selection['difficulty'][1]) < 3):
+        return None
+    domain = tuple(range(2, selection['sampling'].get('body_measures', 8)))
+    key = address(selection, 'rhythm', 'roll_intent')
+    preferred = choose(key, domain)
+    tied = {h['from_measure'] + 1 for h in (theory or {}).get('suspensions', ())}
+    if preferred not in tied:
+        return preferred
+    legal = tuple(m for m in domain if m not in tied)
+    if not legal:
+        raise ValueError('NO_FEASIBLE_DOMAIN:prepared_suspension_roll_attack')
+    return choose([*key, 'fresh'], legal)
+
+
+def roll_attack(selection, row):
+    if 'reserved_roll' in row:
+        return row['reserved_roll']
+    return row['measure_index'] == roll_measure(selection)
 
 
 def fretted_harmonic_measure(selection):
@@ -145,6 +187,9 @@ def sections(s, kind, count):
     if development_selected(s):return development_sections(s,count)[0]
     from .form_variation import FUNCTIONS
     validate_length(s, count)
+    if s['form']['kind'] == 'pulse_phrases':
+        from .development_arc import short_phrases
+        return short_phrases(s, count)
     functions = FUNCTIONS[s['form']['kind']]
     lengths = [1] * len(functions)
     lengths[-1] = 2  # Two actual harmony intervals for the final V-I cadence.
@@ -201,8 +246,10 @@ def plan(selection, kind, count, meter, voices, *, music_context=None):
     rows = []
     for voice, role in voices:
         previous_texture = None
+        prior_activity = None
+        by_bar = {}
         for i, sec in enumerate(spans):
-            ref = reference(s['form']['kind'], i)
+            ref = sec.get('origin_index', reference(s['form']['kind'], i))
             root = spans[ref]['section_id'] if ref is not None else sec['section_id']
             band = choose(address(s, 'register', voice, sec['section_id']), ('lower', 'middle', 'upper'), weights=(1, 4, 1))
             textures = ('offbeat_chords', 'voiced_arpeggio', 'sustained_chords')
@@ -232,8 +279,20 @@ def plan(selection, kind, count, meter, voices, *, music_context=None):
             for local in range(sec['measure_count']):
                 bar = sec['start_measure'] + local
                 grade = int(s['difficulty'][1])
-                activity = choose(address(s, 'activity', voice, root, local),
-                    ('sparse', 'dense', 'response', 'release'), weights=(6-grade, grade, 4, 2))
+                if s['form']['kind'] == 'pulse_phrases':
+                    from .development_arc import pulse_activity
+                    if sec['function'] == 'return' and local < spans[ref]['measure_count']:
+                        source = by_bar[spans[ref]['start_measure']+local]
+                        activity = source['activity']
+                        variant = source['rhythm_variant']
+                    else:
+                        activity = pulse_activity(s, voice, role, sec, local, root, prior_activity)
+                        variant = stream(s, kind, count, 'rhythm', voice, root, local, sec['function'])
+                    prior_activity = activity
+                else:
+                    activity = choose(address(s, 'activity', voice, root, local),
+                        ('sparse', 'dense', 'response', 'release'), weights=(6-grade, grade, 4, 2))
+                    variant = stream(s, kind, count, 'rhythm', voice, root, local)
                 if strict:activity='sparse'
                 phrase_role = phrase_roles.get((voice, sec['section_id']))
                 if phrase_role is not None:
@@ -245,9 +304,10 @@ def plan(selection, kind, count, meter, voices, *, music_context=None):
                         activity = 'silence'
                 rows.append(dict(voice_id=voice, measure_index=bar, section_id=sec['section_id'],
                     reference_section=root, activity=activity,
-                    rhythm_variant=stream(s, kind, count, 'rhythm', voice, root, local),
+                    rhythm_variant=variant,
                     texture=texture, register_band=band, bass_pattern='preserve',
                     **({'phrase_role': phrase_role} if phrase_role else {})))
+                by_bar[bar] = rows[-1]
     unconditioned_rows = deepcopy(rows) if 'prepared_suspension_policy' in s['sampling'] else None
     result = dict(policy=s, kind=kind, measure_count=count, meter=list(meter), sections=spans, bars=rows)
     if development is not None:
@@ -268,10 +328,18 @@ def plan(selection, kind, count, meter, voices, *, music_context=None):
             result['bars'] = condition_bars(s,spans,voices,unconditioned_rows,result['development'],conditioned)
             if phrase_selected(s):
                 result['bars'] = condition_rows(s,result['bars'],spans,voices,conditioned,result.get('development'))
+    roll = roll_measure(s, result.get('theory'))
+    if roll is not None:
+        for row in result['bars']:
+            row['reserved_roll'] = row['measure_index'] == roll
     from .functional_dialogue import bind as bind_dialogue
     bind_dialogue(result, voices)
+    from .phrase_texture import bind_register_contact
+    bind_register_contact(result, voices)
     from .phrase_flow import bind_entries
     bind_entries(result, voices)
+    from .pulse_plan import bind_contours
+    bind_contours(result, voices)
     return result
 
 
@@ -389,16 +457,31 @@ def components(music, family, r):
             form['sections'][-1]['cadence'] = {'kind': 'authentic', 'harmony_refs': endings}
     windows, slurs = [], []
     grade = int(s['difficulty'][1])
+    from .pulse_plan import selected as pulse_selected, metric_intents
+    phrase_pulses = pulse_selected(r)
+    roll = roll_measure(s, r.get('theory'))
     for voice, role in voices:
         if voice in unpitched:
             continue  # Typed hit rhythm uses the shared metric cells, not pitched spans.
         if kind == 'grouped' and role != 'melody':
             continue
+        if phrase_pulses:
+            tuplets, links = metric_intents(r, voice, role, eligible, 16-len(slurs))
+            windows.extend(tuplets)
+            slurs.extend(links)
+            continue
         from .advanced_tonality import held_measure
         held={bar for bar in range(1,n+1) if held_measure(r.get('theory'),voice,bar)}
         if grade >= 3:
             suspended={d['from_measure']+1 for d in r.get('theory',{}).get('suspensions',[]) if d['voice_id']==voice}
-            legal_bars = tuple(b for b in range(2, n) if b != roll_measure(s) and b not in suspended|held and eligible(voice, b))
+            legal_bars = tuple(b for b in range(2, n) if b != roll and b not in suspended|held and eligible(voice, b))
+            if variable and role == 'support' and legal_bars:
+                from .phrase_flow import PAIR_ENTRIES
+                # A delayed harmonic answer owns its complete first group.
+                # A flat triplet cannot replace its rest or either degree.
+                answers = {b['measure_index'] for b in r['bars'] if b['voice_id'] == voice
+                           and b['development'].get('entry_plan', ['material'])[0] in PAIR_ENTRIES}
+                legal_bars = tuple(m for m in legal_bars if m not in answers)
             if not legal_bars:
                 continue
             bar = choose(address(s, 'rhythm', voice, 'tuplet_intent'), legal_bars)
@@ -407,7 +490,11 @@ def components(music, family, r):
         if grade >= 2:
             # A slur reserves a continuous attack group in the existing metric
             # owner. It is structural intent, independent of point/hairpin display.
-            legal_bars = tuple(b for b in range(2, n) if b != roll_measure(s) and b not in held and eligible(voice, b))
+            legal_bars = tuple(b for b in range(2, n) if b != roll and b not in held and eligible(voice, b))
+            if variable and legal_bars:
+                waits = {b['measure_index'] for b in r['bars'] if b['voice_id']==voice
+                         and any(e.startswith('wait_') for e in b['development'].get('entry_plan', ()))}
+                legal_bars = tuple(m for m in legal_bars if m not in waits) or legal_bars
             if legal_bars:
                 bar = choose(address(s, 'rhythm', voice, 'slur_intent'), legal_bars)
                 slurs.append({'voice_id': voice, 'measure_index': bar})
@@ -477,7 +564,7 @@ def components(music, family, r):
                 'anchored-piano-expression-plan-v1' if kind == 'grouped' and phrase_selected(s) else 'anchored-expression-plan-v1',
                 'points': points, 'hairpins': hairpins}, measure_count=n),
             'spans': [], 'fingering': None, 'attachments': {}}
-    if roll_measure(s) is not None:
+    if roll is not None:
         # The first metric group was reserved as one ungrouped held attack.
         # Reuse the common occurrence owner for both expression and the roll.
         occurrences = []
@@ -491,7 +578,7 @@ def components(music, family, r):
                 anchors=[at(span['start']), at(span['end'])]))
         occurrences.append(dict(id='mallet_roll', target='tremolo_single:unmeasured', strokes=3,
             anchors=[dict(part_id=route.parts[0].part_id, voice_role=route.parts[0].role,
-                measure_index=roll_measure(s), event_selector='pitched_attack', index=0)]))
+                measure_index=roll, event_selector='pitched_attack', index=0)]))
         from .occurrences import normalize as occurrence_plan
         targets = sorted({r['target'] for r in occurrences})
         result['notation'] = dict(policy='common-pitched-notation-v1', targets=targets, joints=[],
@@ -511,6 +598,7 @@ def components(music, family, r):
                 voice_ranges[declaration['voice_id']]=[v+shift for v in declaration['written_range']]
         result['voicing'] = voicing_policy(harmony, voices, ranges,
             joint=mode_for(s) is not None,
+            auto_context=music if s['sampling']['harmony_mode']=='auto' else None,
             **({'role_plan':r} if s['policy_id'] in ('rule-sampled-varied-tonal-music-v3','rule-sampled-varied-tonal-music-v4') else {}),
             **({'theory':r['theory']} if advanced_selected(s) else {}),
             **({'algorithm':DEVELOPMENT_ALGORITHM,'voice_ranges':voice_ranges,
@@ -523,6 +611,8 @@ def components(music, family, r):
             if r['theory']['style']=='strict-four-part-v1':
                 raise ValueError('ROLE_MOTION_STRICT_COUNTERPOINT_UNSELECTED')
             result['voicing']['algorithm']=ROLE_ALGORITHM
+            from .constrained_voicing import plan_inner_turns
+            plan_inner_turns(result['voicing']['slots'], s, r, harmony, voices)
         from .constrained_voicing import instrumental_arrangement
         if instrumental_arrangement(family, music.get('instrumentation'), s):
             result['voicing']['arrangement_order'] = 'instrumental_roles'
@@ -583,8 +673,8 @@ def register_components(music, family, r, harmony):
     if mobile and kind == 'grouped':
         # Let the two upper lines share a register. The actual timed
         # ceiling belongs to the voicing graph, not to these outer bounds.
-        ranges['melody'] = [62, 92]
-        ranges['broken_chord'] = [48, 74]
+        from .phrase_texture import PIANO_RANGES
+        ranges.update({role:list(domain) for role, domain in PIANO_RANGES.items()})
     if phrase_selected(s) and kind=='grouped':
         ranges['support']=[48,60]
     if tonal and r['theory']['style']=='strict-four-part-v1':
@@ -667,6 +757,11 @@ def register_components(music, family, r, harmony):
     return policy, ranges, registered
 
 
+def cross_staff_run(selection):
+    """Decide which voice owns the inter-staff corridor before placing marks."""
+    return bool(stream(selection, 'sustained', 8, 'texture') % 2)
+
+
 def rhythmic_components(music, family, resolved):
     """Connect the existing sustained and two-voice percussion allocators."""
     from .score_variation import voice_rows
@@ -675,21 +770,25 @@ def rhythmic_components(music, family, resolved):
         return {'percussion.phrase_distribution': {
             'policy_id': 'role-aware-phrase-distribution-v1', 'level': s['level'],
             'variation_seed': stream(s, kind, 8, 'rhythm') % 16}}
-    cross = bool(stream(s, kind, 8, 'texture') % 2)
+    cross = cross_staff_run(s)
+    from .phrase_variation import gesture_form
+    form = gesture_form(s)
     result = {
         'grammar.phrase_variation': {'policy_id': 'phrase-variation-v1',
-            'form': 'statement_contrast_return',
+            'form': form,
             'variation_seed': stream(s, kind, 8, 'rhythm') % 2**32},
         'grammar.rhythm_targets': ['rhythm:tuplet_3_2'] if cross else [],
         'polyphony': {'policy_id': 'sustained-piano-polyphony-v3',
             'texture': 'cross_staff_run' if cross else 'chordal_melody',
             'piano_voice_count': 3 if cross else 4, 'fast_base': 32,
+            # Sampled D4 and D5 both cap the written base at 32.
             'climax_64': False, 'partial_ties': not cross, 'chord_size': 3,
             'min_fast_per_mille': 750, 'min_overlap_per_mille': 750}}
-    domains = {'melody': [72,100], 'broken_chord': [50,70], 'bass': [28,48], 'support': [44,64]}
+    from .phrase_texture import sustained_ranges
+    domains = sustained_ranges(s)
     rows = []
     for voice, role in voice_rows(family, music):
-        rows.append({'part_id': 'part_1', 'voice_id': voice, 'written_range': domains[role],
+        rows.append({'part_id': 'part_1', 'voice_id': voice, 'written_range': list(domains[role]),
             'regions': [{'start_measure': sec['start_measure'],
                 'end_measure': sec['start_measure'] + sec['measure_count'] - 1,
                 'width': 12 if role == 'bass' else 18,

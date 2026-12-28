@@ -37,6 +37,7 @@ MAX_STORED_EDGES = 1048576
 # Start reducing only future frontiers after one quarter of object capacity.
 # The remaining three quarters must still admit every stored candidate edge.
 _ROLE_FOLD_AT = MAX_STORED_EDGES // 4
+_PACKED_FREE_FOLD_AT = MAX_STORED_EDGES
 MAX_MASS_OPERATIONS = 8388608
 MAX_EDGE_BITS = 4096
 # The original 4096-bit completion guard stopped a declared 245-layer mixed
@@ -116,10 +117,20 @@ class _Edge:
     atom: _CostWeight
 
 
-def instrumental_edge_storage(policy):
-    """Select physical edge storage from the already declared role/search policy."""
-    if (policy.get('arrangement_order') == 'instrumental_roles'
-            and policy.get('search_profile') == 'role-history-exact-64k-v1'):
+def role_edge_storage(policy):
+    """Use the same bounded edge blocks for large instrumental and chord DAGs.
+
+    Strict-register rows keep every chord leaf and their literal transition
+    evaluator. The selected role plan shares the bounded integer codec.
+    Packing never enables instrumental proposals for chord rows.
+    """
+    if policy.get('search_profile') != 'role-history-exact-64k-v1':
+        return None
+    if policy.get('arrangement_order') == 'instrumental_roles':
+        return PACKED_STORAGE_REVISION
+    from .constrained_voicing import POLICY, ROLE_ALGORITHM
+    if (policy.get('arrangement_order', 'strict_register') == 'strict_register'
+            and policy.get('policy_id') == POLICY and policy.get('algorithm') == ROLE_ALGORITHM):
         return PACKED_STORAGE_REVISION
     return None
 
@@ -133,6 +144,7 @@ _REFERENCE_BYTES = Struct('P').size
 _EMPTY_LIST_BYTES = getsizeof([])
 _EDGES_PER_BLOCK = 1024
 _SHARED_EDGE_THRESHOLD = MAX_MASS_OPERATIONS // 2
+_ORDINARY_REUSE_AT = 32768
 _TERM_SLOTS = 512
 _ROW_SLOTS = 512
 _VALUE_SLOTS = 1024
@@ -317,7 +329,7 @@ class _PackedLayer:
 
 
 def _wide_receipt_selected(policy):
-    if type(policy) is not dict or instrumental_edge_storage(policy) is None:
+    if type(policy) is not dict or role_edge_storage(policy) is None:
         return False
     from .constrained_voicing import POLICY
     from .role_motion import ALGORITHM as ROLE_ALGORITHM
@@ -601,6 +613,152 @@ def _mass_chunk_bound(rows):
     return 1 + rows * (1 + _MASS_SIZES.size + 2 * ((MAX_MASS_BITS + 7) // 8))
 
 
+def _integer_columns(atoms, size, following):
+    """Bound every product and every partial sum before using integer units."""
+    from math import lcm
+    scale = common = 1
+    extra = 0
+    for atom in atoms:
+        if not 0 <= atom.weight.numerator <= atom.weight.denominator:
+            return None
+        common = lcm(common, atom.weight.denominator)
+        if common.bit_length() > MAX_MASS_BITS:
+            return None
+    for mass in following:
+        if mass.numerator < 0:
+            return None
+        scale = lcm(scale, mass.denominator)
+        if scale.bit_length() + common.bit_length() > MAX_MASS_BITS:
+            return None
+        extra = max(extra, mass.numerator.bit_length() - mass.denominator.bit_length() + 1)
+    # Each edge weight is <= 1. Nonnegative numerators share a denominator,
+    # hence every prefix is bounded by the sum of all terms in this layer.
+    denominator = scale * common
+    if denominator.bit_length() + extra + size.bit_length() > MAX_MASS_BITS:
+        return None
+    suffix = [None] * len(following)
+    for index, mass in enumerate(following):
+        suffix[index] = mass.numerator * (scale // mass.denominator)
+    return denominator, suffix, common
+
+
+def _complete_literal_layer(layer, following, space, work, retain):
+    """Share a denominator within one ordinary, non-packed melody layer.
+
+    No new probability model. Through the last term the sum is nonnegative
+    and its numerator and denominator are bounded even before reduction.
+    Fall back before doing work if there is no such proof, including room
+    for every retained result and the live columns. Keep the literal trace
+    path when an observer needs intermediate *reduced* bit widths.
+    """
+    if type(layer) is not tuple or not following:
+        return None
+    size = sum(map(len, layer))
+    if size < 12 or max(m.denominator.bit_length() for m in following) < 64:
+        return None
+    integer = getsizeof((1 << MAX_MASS_BITS) - 1)
+    scratch = (len(following) + 32) * (integer + _REFERENCE_BYTES)
+    retained = len(layer) * (getsizeof(Fraction()) + 2 * integer)
+    if scratch > _MASS_CODEC_SCRATCH or scratch + retained > space:
+        return None
+    units = _integer_columns((e.atom for row in layer for e in row), size, following)
+    if units is None:
+        return None
+    denominator, suffix, common = units
+    values = []
+    for edges in layer:
+        numerator = 0
+        for edge in edges:
+            work()
+            work()
+            weight = edge.atom.weight
+            numerator += suffix[edge.successor] * (weight.numerator * (common // weight.denominator))
+        value = Fraction(numerator, denominator)
+        retain(value)
+        values.append(value)
+    return tuple(values)
+
+
+def _common_units(layer, following):
+    """Prove one exact integer unit for all products *and* prefix sums.
+
+    Use only the layer's existing codec scratch. If the LCM or the largest
+    possible row could exceed the ordinary bound, keep the original checked
+    rational operations. Suffixes may be zero. We never divide by a mass.
+    """
+    if (type(layer) is not _PackedLayer or layer.size < 512 or not layer.atoms
+            or len(layer.atoms) > 1024):
+        return None
+    # Upper bound the integer columns before allocating them. Each entry
+    # uses one reference and at most one ordinary-width integer.
+    unit = getsizeof((1 << MAX_MASS_BITS)-1) + _REFERENCE_BYTES
+    if (len(following) + len(layer.atoms) + 32) * unit > _MASS_CODEC_SCRATCH:
+        return None
+    units = _integer_columns(layer.atoms, layer.size, following)
+    if units is None:
+        return None
+    denominator, suffix, common = units
+    weights = [None] * len(layer.atoms)
+    for index, atom in enumerate(layer.atoms):
+        weights[index] = atom.weight.numerator * (common // atom.weight.denominator)
+    return denominator, suffix, weights
+
+
+def _complete_ordinary_layer(layer, following, values, add, multiply, work, retain):
+    """Evaluate the literal recurrence with a bounded, exact arithmetic cache.
+
+    Unlike graph state merging, a hit here means both operands and the
+    existing sum are numerically identical. The original traversal order,
+    logical work, bit guards and stored-result charges are retained. Only
+    use the already reserved codec scratch, before sealing the next layer.
+    """
+    units = _common_units(layer, following)
+    if units is not None:
+        denominator, suffix, weights = units
+        for row in range(layer.row_count):
+            numerator = 0
+            for _, successor, slot in layer.records(*layer.row_bounds(row)):
+                work()
+                work()
+                numerator += suffix[successor] * weights[slot]
+            value = Fraction(numerator, denominator)
+            retain(value)
+            values[row] = value
+        return
+    largest = getsizeof(Fraction()) + 2 * getsizeof((1<<MAX_MASS_BITS)-1)
+    # following and graph own suffix and weight. At most two more reduced
+    # rationals (prefix and result) are kept by each entry.
+    capacity = min(240, (_MASS_CODEC_SCRATCH-8192)//(2*largest+256))
+    memo = [None]*capacity
+    zero = Fraction(0)
+    for row,edges in enumerate(layer):
+        value = zero
+        for edge in edges:
+            suffix = following[edge.successor]
+            weight = edge.atom.weight
+            if not suffix:
+                work()
+                work()
+                continue
+            if capacity<=0 or suffix.denominator.bit_length()<128:
+                value = add(value,multiply(weight,suffix))
+                continue
+            pos = hash((value.numerator, value.denominator, weight.numerator,
+                        weight.denominator, suffix.numerator, suffix.denominator)) % capacity
+            cache = memo[pos]
+            if (cache is not None and cache[0]==value and cache[1]==weight
+                    and cache[2]==suffix):
+                work()
+                work()
+                value = cache[3]
+                continue
+            old = value
+            value = add(value,multiply(weight,suffix))
+            memo[pos] = (old,weight,suffix,value)
+        retain(value)
+        values[row] = value
+
+
 def _complete_shared_layer(layer, following, next_class, values, *, add, multiply,
         retain, scan, stats, zero):
     """Evaluate original ordered sums, sharing equal exact terms and rows."""
@@ -692,8 +850,20 @@ class _HistoryAcceptance:
         self.initial, self.layers, self.literal = initial, layers, literal
         self.laws, self.address, self.allowance = laws, address, allowance
         self.evaluated = 0
+        self.rejections = []
+        self.prechecked = None
 
     def accept(self, j, path, lower, attempt):
+        if self.prechecked is not None:
+            # A different literal decision required fresh CDF evaluation.
+            # Its deterministic prefix has already consumed its exact checks.
+            decision = next(self.prechecked, None)
+            if decision is not None:
+                choice, accepted = divmod(decision, 2)
+                if choice != path[j]:
+                    raise ValueError('PATH_SAMPLING_SELECTED_PATH_INCONSISTENT')
+                return bool(accepted)
+            self.prechecked = None
         if j == 0:
             self.state = self.initial
             self.lower, self.costs, self.draws = [], [], []
@@ -713,7 +883,44 @@ class _HistoryAcceptance:
         self.lower.append(lower)
         self.costs.append(cost)
         self.draws.append(draw)
-        return draw < (12+lower)**2
+        accepted = draw < (12+lower)**2
+        if not accepted and self.rejections is not None:
+            # Only candidate indices, never a success bit or a literal cost.
+            # The bounded prefix log fits in the scaled scratch allowance.
+            # Longer retries still run normally but cannot share this draw.
+            if self.evaluated + attempt + 1 <= 512:
+                self.rejections.append(list(path))
+            else:
+                self.rejections = None
+        return accepted
+
+    def replay(self, graph, rejected, selected):
+        """Recheck every literal acceptance decision on the local caller.
+
+        An identical ordered proposal DAG fixes all CDF draws up to the
+        first changed literal decision. Its lower costs do not identify the
+        exact repetition costs. On divergence the conditional draw must be
+        evaluated afresh with the original address and local history.
+        """
+        decisions = array('Q')
+        for attempt, prefix in enumerate((*rejected, selected)):
+            state, path = 0, []
+            for j, choice in enumerate(prefix):
+                layer = graph[j]
+                for candidate, target, slot in layer.records(*layer.row_bounds(state)):
+                    if candidate == choice:
+                        break
+                else:
+                    raise ValueError('PATH_SAMPLING_SELECTED_PATH_INCONSISTENT')
+                path.append(choice)
+                state = target
+                expected = attempt == len(rejected) or j + 1 < len(prefix)
+                accepted = self.accept(j, path, layer.atoms[slot].cost, attempt)
+                decisions.append(2 * choice + accepted)
+                if accepted != expected:
+                    self.prechecked = iter(decisions)
+                    return False
+        return True
 
     def receipt(self, attempts):
         return HistoryCorrection(attempts, self.evaluated, tuple(self.lower),
@@ -937,6 +1144,8 @@ def sample_paths(layers, initial_state, advance, *, law, address, limits=None,
     # possible pitches in each of two lanes can already carry three attacks
     # of context, i.e. 36**3 histories before duration and coverage.
     suffix_keys = None
+    role_fold = False
+    domain_folded = False
     if (packed is not None and terminal is None and hasattr(advance, 'repetition_proposal')
             and any(len(row) >= 32 and weight != 'free'
                     for row, weight in zip(layers, laws, strict=True))):
@@ -969,20 +1178,50 @@ def sample_paths(layers, initial_state, advance, *, law, address, limits=None,
     emit('start', layers=len(layers))
     for index, candidates in enumerate(layers):
         active_layer = index
-        # A literal role graph with chord attacks uses ordinary storage.
-        # Keep small receipts untouched. Under pressure, merge successors
+        if (history is None and terminal is None and correction is None
+                and packed is not None and search_profile is not None
+                and hasattr(advance, 'timed_proposal') and len(states) >= max_layer_states // 8
+                and any(law != 'free' for law in laws[index:])):
+            # Keep every prior edge. A long held chord can multiply the two
+            # independent repetition histories even at single-note onsets.
+            # Select the lower envelope before expanding this entire layer;
+            # replay includes its literal prefix, with acceptance ratio one.
+            history = _HistoryAcceptance(initial_state, layers, advance, laws, address, max_checks)
+            advance = advance.timed_proposal()
+            emit('timed_history_proposal', phase='graph', layer=index, frontier=len(states))
+        if history is not None and hasattr(advance, 'reserve_frontier'):
+            advance.reserve_frontier(index, len(states), len(candidates), max_layer_states)
+        # Keep small receipts untouched in either storage representation.
+        # Under pressure, merge successors
         # only by their proven future costs, including weighted re-entry
         # after a free episode. The first full musical state survives.
         # Retain every prefix edge and charge literal_cost at the end.
-        if (packed is None and suffix_keys is None and legal >= _ROLE_FOLD_AT
+        if (history is None and suffix_keys is None and legal >= _ROLE_FOLD_AT
                 and terminal is None and correction is None and search_profile is not None
                 and hasattr(advance, 'role_suffix_keys') and 'free' in laws[index:]):
             suffix_keys = advance.role_suffix_keys(laws)
+            role_fold = True
             emit('role_suffix_fold', phase='graph', layer=index)
+        elif (packed is not None and history is None and suffix_keys is None
+              and terminal is None and correction is None and legal >= _PACKED_FREE_FOLD_AT
+              and hasattr(advance, 'free_suffix_keys')
+              and all(law == 'free' for law in laws[index:])):
+            # A long sequence can exhaust packed storage without any single
+            # frontier reaching the state cap. With no weighted re-entry,
+            # repetition memory has no remaining effect on the distribution.
+            # Keep hard fields, prefix multiplicities and selected literal cost.
+            suffix_keys = advance.free_suffix_keys(laws)
+            emit('free_suffix_fold', phase='graph', layer=index, retained=len(states))
         # Visibility depends on the *following* attacks. At a weighted to
         # free boundary this can already remove invisible successor memory.
         key_of = suffix_keys(index) if suffix_keys is not None and (
-            packed is None or history is not None or laws[index] == 'free') else None
+            role_fold or history is not None or laws[index] == 'free') else None
+        # An entirely weighted passage has no free suffix. It can still
+        # index the exact lane tuples so that simultaneous attacks share
+        # neutral templates, without folding any different histories.
+        if (key_of is None and history is not None and len(candidates) >= 32
+                and hasattr(advance, 'exact_lane_keys')):
+            key_of = advance.exact_lane_keys()
         following = {}
         next_states = []
         outgoing = [] if packed is None else _PackedLayer(
@@ -1021,7 +1260,9 @@ def sample_paths(layers, initial_state, advance, *, law, address, limits=None,
             prepared = (prepare(state, candidates, index, key_of)
                         if prepare is not None and before % 4096 + width < 4096
                         and before + width <= max_checks else None)
-            for candidate_index, candidate in (enumerate(candidates) if prepared is None else prepared):
+            lazy = getattr(prepared, 'indexed', None)
+            row = enumerate(candidates) if prepared is None else (lazy() if lazy else prepared)
+            for candidate_index, candidate in row:
                 if prepared is None:
                     if isinstance(candidate, bool):
                         raise ValueError('PATH_SAMPLING_CANDIDATE_INVALID')
@@ -1059,6 +1300,18 @@ def sample_paths(layers, initial_state, advance, *, law, address, limits=None,
                         outgoing.fold_successors(next_states, following, key_of)
                         successor_index = following.setdefault(key_of(successor), len(next_states))
                         emit('free_suffix_fold', layer=index, retained=len(next_states))
+                    if (successor_index == max_layer_states and not domain_folded
+                            and history is None and terminal is None and laws[index] == 'free'
+                            and hasattr(advance, 'domain_suffix_keys')):
+                        # Escalate only where the ordinary free fold would
+                        # still reject. Preserve all incoming choices, costs
+                        # and masses, including the unfinished predecessor.
+                        domain_folded = True
+                        suffix_keys = advance.domain_suffix_keys(laws)
+                        key_of = suffix_keys(index)
+                        outgoing.fold_successors(next_states, following, key_of)
+                        successor_index = following.setdefault(key_of(successor), len(next_states))
+                        emit('domain_suffix_fold', layer=index, retained=len(next_states))
                 if type(cost) is not int or cost < 0:
                     raise ValueError('PATH_SAMPLING_COST_INVALID')
                 if cost.bit_length() > MAX_EDGE_BITS:
@@ -1073,7 +1326,9 @@ def sample_paths(layers, initial_state, advance, *, law, address, limits=None,
                         fail('PATH_SAMPLING_TOTAL_STATES_LIMIT')
                     if packed is None:
                         following[key] = len(next_states)
-                    next_states.append(successor)
+                    # A joint row supplies a neutral template index. Construct
+                    # its full history only for a new, exact suffix key.
+                    next_states.append(prepared.materialize(successor) if lazy else successor)
                 stored = cost_weights.get(cost)
                 if stored is None:
                     if laws[index] == 'free':
@@ -1195,22 +1450,39 @@ def sample_paths(layers, initial_state, advance, *, law, address, limits=None,
                 'arithmetic_ram_reserved_bytes','root_numerator_bits','root_denominator_bits')}
         reused = False
         try:
-            if history is None and pool is None and legal > shared_threshold:
+            # Adjacent wide layers can exceed RAM below the shared-edge threshold.
+            # Their arithmetic is just as deterministic. Explicit workspaces
+            # still execute and verify their entire own transaction.
+            if pool is None:
                 from score_data_generator.dataset.validation_session import operation_computation_result
                 from score_data_generator.contracts.typed_wire import _wire_value
                 from .path_receipt import convert
                 binding = dict(dag=_packed_identity(graph, flags), laws=list(laws), address=address,
                     bounds=list(bounds), profile=storage_profile, algorithm=ALGORITHM, counts=counts,
                     checked=checked, legal=legal, terminal=terminal_checks, arithmetic_bytes=arithmetic_bytes,
-                    initial_work=mass_operations, max_bits=MAX_PACKED_RECEIPT_BITS,
+                    initial_work=mass_operations, history_proposal=history is not None,
+                    max_bits=MAX_PACKED_RECEIPT_BITS,
                     max_storage=MAX_MASS_STORAGE_BYTES, max_operations=MAX_MASS_OPERATIONS)
                 def calculate():
                     result, stats = arithmetic()
-                    return dict(result=_encode_result(result, True), stats=stats)
+                    summary = {k:stats[k] for k in ('peak_reduced_bits_observed',
+                        'storage_revision','arithmetic_ram_reserved_bytes',
+                        'root_numerator_bits','root_denominator_bits')}
+                    rejected = None
+                    if history is not None:
+                        summary['attempts'] = stats['attempts']
+                        rejected = history.rejections
+                    return dict(result=_encode_result(result, True), stats=summary, rejected=rejected)
                 cached, reused = operation_computation_result('packed_dag_arithmetic',scaled_revision,
                     binding, calculate)
                 sampled = _wire_value(PathSamplingResult, convert(cached['result'], encode=False), 'dag.sample')
                 scaled = cached['stats']
+                if reused and history is not None:
+                    history.allowance = max_checks - checked
+                    rejected = cached['rejected']
+                    if rejected is None or not history.replay(graph, rejected, sampled.path):
+                        reused = False
+                        sampled, scaled = arithmetic()
             else:
                 sampled, scaled = arithmetic()
         except ValueError as error:
@@ -1234,286 +1506,359 @@ def sample_paths(layers, initial_state, advance, *, law, address, limits=None,
         return sampled
     seal_ordinary = not shared and _ordinary_sealing_needed(total_states + 1, arithmetic_bytes)
     store_layers = shared or seal_ordinary
-    if store_layers:
-        # Below the original impossible-completion threshold run the original
-        # recurrence verbatim, preserving prior receipts including work counts.
-        sharing_scratch = _sharing_scratch_bytes(max(counts)) if shared else _MASS_CODEC_SCRATCH
-        storage(sharing_scratch)
-        arithmetic_bytes += sharing_scratch
-        if shared:
-            zero, one = Fraction(0), Fraction(1)
-            retain(zero)
-            retain(one)
-        previous_raw_charge = arithmetic_bytes
-        final_masses = shared_vector(len(states))
-        if shared:
-            classes = array('I', [0]) * len(states)
-            terminal_representatives = {}
-    else:
-        final_masses = []
-    for position, state in enumerate(states):
-        accepted = True
-        if terminal is not None:
-            terminal_checks += 1
-            accepted = terminal(state)
-            if type(accepted) is not bool:
-                raise ValueError('PATH_SAMPLING_TERMINAL_RESULT_INVALID')
-            if terminal_checks % 4096 == 0:
-                emit('progress', phase='terminal')
-        if shared:
-            final_masses[position] = one if accepted else zero
-            classes[position] = terminal_representatives.setdefault(accepted, position)
+    def finish():
+        nonlocal phase, active_layer, terminal_checks, arithmetic_bytes, sharing_scratch
+        if store_layers:
+            # Below the original impossible-completion threshold run the original
+            # recurrence verbatim, preserving prior receipts including work counts.
+            sharing_scratch = _sharing_scratch_bytes(max(counts)) if shared else _MASS_CODEC_SCRATCH
+            storage(sharing_scratch)
+            arithmetic_bytes += sharing_scratch
+            if shared:
+                zero, one = Fraction(0), Fraction(1)
+                retain(zero)
+                retain(one)
+            previous_raw_charge = arithmetic_bytes
+            final_masses = shared_vector(len(states))
+            if shared:
+                classes = array('I', [0]) * len(states)
+                terminal_representatives = {}
         else:
-            value = Fraction(int(accepted))
-            retain(value)
-            if seal_ordinary:
-                final_masses[position] = value
+            final_masses = []
+        for position, state in enumerate(states):
+            accepted = True
+            if terminal is not None:
+                terminal_checks += 1
+                accepted = terminal(state)
+                if type(accepted) is not bool:
+                    raise ValueError('PATH_SAMPLING_TERMINAL_RESULT_INVALID')
+                if terminal_checks % 4096 == 0:
+                    emit('progress', phase='terminal')
+            if shared:
+                final_masses[position] = one if accepted else zero
+                classes[position] = terminal_representatives.setdefault(accepted, position)
             else:
-                final_masses.append(value)
-    masses = [None] * (len(layers) + 1)
-    masses[-1] = final_masses if store_layers else tuple(final_masses)
-    if store_layers:
-        previous_raw_charge = arithmetic_bytes - previous_raw_charge
-        del final_masses
-    phase = 'completion_mass'
-    for index in range(len(layers) - 1, -1, -1):
-        active_layer = index
-        if shared:
-            layer = graph[index]
-            initial_bytes = arithmetic_bytes
-            values = shared_vector(layer.row_count)
-            next_classes = _complete_shared_layer(layer, masses[index + 1], classes, values,
-                add=add, multiply=multiply, retain=retain, scan=scan, stats=sharing_stats, zero=zero)
-            masses[index] = values
-        else:
-            initial_bytes = arithmetic_bytes
-            width = counts[index-1] if index else 1
-            values = shared_vector(width) if seal_ordinary else []
-            for row, edges in enumerate(graph[index]):
-                value = Fraction(0)
-                for edge in edges:
-                    value = add(value, multiply(edge.atom.weight, masses[index + 1][edge.successor]))
+                value = Fraction(int(accepted))
                 retain(value)
                 if seal_ordinary:
-                    values[row] = value
+                    final_masses[position] = value
                 else:
-                    values.append(value)
-            masses[index] = values if seal_ordinary else tuple(values)
+                    final_masses.append(value)
+        masses = [None] * (len(layers) + 1)
+        masses[-1] = final_masses if store_layers else tuple(final_masses)
         if store_layers:
-            current_raw_charge = arithmetic_bytes - initial_bytes
-            sealed, size = _seal_mass_layer(masses[index + 1], classes if shared else None, previous_raw_charge,
-                MAX_MASS_STORAGE_BYTES - arithmetic_bytes, seal_visit)
-            if sealed is not None:
-                masses[index + 1] = sealed
-                arithmetic_bytes += size - previous_raw_charge
-                sharing_stats['sealed_layers'] += 1
-                sharing_stats['sealed_mass_bytes'] += size
-                sharing_stats['sealed_raw_bytes_released'] += previous_raw_charge
-            previous_raw_charge = current_raw_charge
+            previous_raw_charge = arithmetic_bytes - previous_raw_charge
+            del final_masses
+        phase = 'completion_mass'
+        for index in range(len(layers) - 1, -1, -1):
+            active_layer = index
             if shared:
-                classes = next_classes
-                del next_classes
-        emit('layer_end', phase='completion_mass', layer=index)
-    if shared:
-        del classes
-        arithmetic_bytes -= sharing_scratch - _MASS_CODEC_SCRATCH
-    total_mass = masses[0][0]
-    if not total_mass:
-        fail('PATH_SAMPLING_NO_PATH')
+                layer = graph[index]
+                initial_bytes = arithmetic_bytes
+                values = shared_vector(layer.row_count)
+                next_classes = _complete_shared_layer(layer, masses[index + 1], classes, values,
+                    add=add, multiply=multiply, retain=retain, scan=scan, stats=sharing_stats, zero=zero)
+                masses[index] = values
+            else:
+                initial_bytes = arithmetic_bytes
+                width = counts[index-1] if index else 1
+                if seal_ordinary:
+                    values = shared_vector(width)
+                    _complete_ordinary_layer(graph[index],masses[index+1],values,
+                                             add,multiply,mass_work,retain)
+                    masses[index] = values
+                elif (observer is None and packed is None
+                      and (exact := _complete_literal_layer(graph[index], masses[index + 1],
+                            MAX_MASS_STORAGE_BYTES - arithmetic_bytes - retry_bytes,
+                            mass_work, retain)) is not None):
+                    masses[index] = exact
+                else:
+                    values = []
+                    for edges in graph[index]:
+                        value = Fraction(0)
+                        for edge in edges:
+                            value = add(value, multiply(edge.atom.weight, masses[index + 1][edge.successor]))
+                        retain(value)
+                        values.append(value)
+                    masses[index] = tuple(values)
+            if store_layers:
+                current_raw_charge = arithmetic_bytes - initial_bytes
+                sealed, size = _seal_mass_layer(masses[index + 1], classes if shared else None, previous_raw_charge,
+                    MAX_MASS_STORAGE_BYTES - arithmetic_bytes, seal_visit)
+                if sealed is not None:
+                    masses[index + 1] = sealed
+                    arithmetic_bytes += size - previous_raw_charge
+                    sharing_stats['sealed_layers'] += 1
+                    sharing_stats['sealed_mass_bytes'] += size
+                    sharing_stats['sealed_raw_bytes_released'] += previous_raw_charge
+                previous_raw_charge = current_raw_charge
+                if shared:
+                    classes = next_classes
+                    del next_classes
+            emit('layer_end', phase='completion_mass', layer=index)
+        if shared:
+            del classes
+            arithmetic_bytes -= sharing_scratch - _MASS_CODEC_SCRATCH
+        total_mass = masses[0][0]
+        if not total_mass:
+            fail('PATH_SAMPLING_NO_PATH')
 
-    path = []
-    trace = []
-    current = total_cost = 0
-    path_mass = Fraction(1)
-    phase = 'sampling'
-    index = attempt = 0
-    if correction is not None:
-        crosses = getattr(correction, 'coupled_to_prefix', None)
-        if crosses:
-            # Only references to the existing edge costs are retained.
-            deferred = shared_vector(len(layers))
-            # Reserve both checkpoint fractions and the temporary prefix.
-            arithmetic_bytes += 2*(getsizeof(Fraction()) + 2*getsizeof(1 << MAX_MASS_BITS))
-            arithmetic_bytes += _EMPTY_LIST_BYTES + len(layers)*_REFERENCE_BYTES
-            storage()
-        restart = local_start = (0, total_cost, path_mass, arithmetic_bytes)
-
-    def distribution(index, current, next_layer, next_values):
-        """Only this immutable DAG's row is reusable. Every draw stays fresh."""
-        nonlocal retry_bytes
-        cacheable = attempt and not store_layers and packed is None and _RETRY_CDF_BYTES
-        if cacheable and (index, current) in retry_rows:
-            options, integer_weights, integer_mass, cdf_bytes, logical = retry_rows[index, current]
-            # Retain the original arithmetic work limit and receipt, including
-            # logical work from proposals that will subsequently be rejected.
-            storage(cdf_bytes)
-            for _ in range(logical):
-                mass_work()
-            return options, integer_weights, integer_mass, cdf_bytes
-        before = mass_operations
-        options = []
-        denominator = 1
-        cdf_bytes = 0
-        for edge in graph[index][current]:
-            if packed is not None:
-                charge_read('cdf_edge_scans', 1)
-            completion = next_values[edge.successor]
-            if not completion:
-                continue
-            branch = multiply(edge.atom.weight, completion)
-            cdf_bytes += _arithmetic_bytes(branch)
-            mass_work()
-            denominator = bounded_integer(
-                denominator // gcd(denominator, branch.denominator) * branch.denominator)
-            storage(cdf_bytes + _arithmetic_bytes(denominator))
-            # The packed table owns all edges. Keep only the existing CDF
-            # masses and recover its chosen edge by positive-branch rank.
-            options.append((edge if packed is None else None,
-                None if isinstance(next_layer, _SealedMassLayer) else completion, branch))
-        if packed is not None:
-            edge = None
-        integer_weights = []
-        integer_mass = 0
-        for _edge, _completion, branch in options:
-            mass_work()
-            value = branch.numerator * (denominator // branch.denominator)
-            integer_weights.append(value)
-            integer_mass += value
-            bounded_integer(integer_mass)
-            cdf_bytes += _arithmetic_bytes(value)
-            storage(cdf_bytes + _arithmetic_bytes(denominator) + _arithmetic_bytes(integer_mass))
-        cdf_bytes += _arithmetic_bytes(denominator) + _arithmetic_bytes(integer_mass)
-        if integer_mass > 1 << MAX_EDGE_BITS:
-            # Cancel a common suffix factor only beyond the former draw domain.
-            # Every previously supported addressed draw therefore stays exact.
-            common = 0
-            for value in integer_weights:
-                mass_work()
-                common = gcd(common, value)
-            if common > 1:
-                for position, value in enumerate(integer_weights):
-                    mass_work()
-                    integer_weights[position] = value // common
-                integer_mass //= common
-        if cacheable:
-            # cdf_bytes includes every branch fraction and integer. The DAG
-            # already owns edges and completions. Reserve list and row headers,
-            # keys and dictionary growth conservatively inside the same cap.
-            charge = (cdf_bytes + getsizeof(options) + getsizeof(integer_weights)
-                      + sum(map(getsizeof, options)) + 640)
-            if (retry_bytes + charge <= _RETRY_CDF_BYTES
-                    and arithmetic_bytes + cdf_bytes + retry_bytes + charge <= MAX_MASS_STORAGE_BYTES):
-                retry_rows[index, current] = (
-                    options, integer_weights, integer_mass, cdf_bytes, mass_operations - before)
-                retry_bytes += charge
-        return options, integer_weights, integer_mass, cdf_bytes
-
-    while index < len(layers):
-        active_layer = index
-        next_layer = masses[index + 1]
-        state_layer = masses[index]
-        if packed is not None or seal_ordinary:
-            start, stop = (graph[index].row_bounds(current) if packed is not None
-                           else (0, len(graph[index][current])))
-            # Build once and scan at most once again to recover the chosen
-            # positive edge. One additional successor and state mass enter the
-            # trace. Each sealed lookup can open at most one bounded chunk.
-            row_scans = 2 * (stop - start)
-            cdf['cdf_edge_scan_limit'] += row_scans
-            for table, reads in ((next_layer, row_scans + 1), (state_layer, 1)):
-                if isinstance(table, _SealedMassLayer):
-                    cdf['cdf_sealed_lookup_limit'] += reads
-                    cdf['cdf_decoded_byte_limit'] += reads * _mass_chunk_bound(min(table.size, _MASS_BLOCK_ROWS))
-        next_values = _MassReader(next_layer, charge_read) if isinstance(next_layer, _SealedMassLayer) else next_layer
-        state_values = _MassReader(state_layer, charge_read) if isinstance(state_layer, _SealedMassLayer) else state_layer
-        options, integer_weights, integer_mass, cdf_bytes = distribution(index, current, next_layer, next_values)
-        key = [ALGORITHM, address, schedule_hash, 'edge', index, path]
-        if attempt:
-            key.extend(('proposal', restart[0], attempt))
-        draw = _mass_integer(key, integer_mass, work=mass_work)
-        cursor = draw
-        for rank, ((edge, completion, branch), weight) in enumerate(
-                zip(options, integer_weights, strict=True)):
-            if cursor < weight:
-                if packed is not None:
-                    edge = graph[index].positive_edge(current, rank, next_values, charge=charge_read)
-                if isinstance(next_layer, _SealedMassLayer):
-                    completion = next_values[edge.successor]
-                    retain(completion)
-                state_mass = state_values[current]
-                if isinstance(state_layer, _SealedMassLayer):
-                    retain(state_mass)
-                mass_work()
-                conditional = bounded(branch / state_mass)
-                storage(cdf_bytes + _arithmetic_bytes(conditional) + _arithmetic_bytes(draw)
-                    + _arithmetic_bytes(integer_mass) + _arithmetic_bytes(path_mass))
-                retain(conditional)
-                retain(draw)
-                retain(integer_mass)
-                trace.append(SamplingStep(edge.candidate, edge.atom.weight, completion,
-                    state_mass, conditional, draw, integer_mass))
-                path.append(edge.candidate)
-                path_mass = multiply(path_mass, edge.atom.weight)
-                storage(cdf_bytes + _arithmetic_bytes(path_mass))
-                total_cost += edge.atom.cost
-                current = edge.successor
-                break
-            cursor -= weight
-        else:
-            raise AssertionError('PATH_SAMPLING_CDF')
-        # Once live scratch ends, only explicitly charged retry rows can
-        # retain CDF vectors. Trace fields keep independently charged values.
-        del options, integer_weights, branch, weight
-        del next_values, state_values
+        path = []
+        trace = []
+        current = total_cost = 0
+        path_mass = Fraction(1)
+        phase = 'sampling'
+        index = attempt = 0
+        joins = ()
+        entrance_matches = True
         if correction is not None:
-            # A singleton is a true separator for the *proposal*. Its right
-            # block can be sampled conditional on the right-only factors
-            # without discarding the left block. Do not inspect a crossing
-            # factor early: that would condition the left side on a suffix
-            # that a later local failure could replace.
-            boundary = counts[index] == 1 or index + 1 == len(layers)
-            retry = None
+            crosses = getattr(correction, 'coupled_to_prefix', None)
             if crosses:
-                deferred[index] = edge.atom.cost if crosses(index, local_start[0]) else None
-            if not crosses or deferred[index] is None:
-                if not correction.accept(index, path, edge.atom.cost, attempt):
-                    retry = local_start
-            if crosses and boundary and retry is None:
-                for j in range(local_start[0], index + 1):
-                    if deferred[j] is None:
-                        continue
+                # Only references to the existing edge costs are retained.
+                deferred = shared_vector(len(layers))
+                plan_joins = getattr(correction, 'proposal_joins', None)
+                if plan_joins and not store_layers and packed is None:
+                    # Only a correction that explicitly handles local paths
+                    # beginning at arbitrary reachable states may opt in.
+                    allowance = 8192 + len(layers) * (getsizeof(0) + 2*_REFERENCE_BYTES)
+                    storage(allowance)
+                    joins = tuple(plan_joins(counts))
+                    if (any(type(j) is not int or not 0 < j < len(layers)
+                            or not 1 < counts[j-1] <= 4 for j in joins)
+                            or any(a >= b for a,b in zip(joins, joins[1:]))):
+                        fail('PATH_SAMPLING_CORRECTION_JOINS')
+                    if joins:
+                        arithmetic_bytes += allowance
+                # Reserve both checkpoint fractions and the temporary prefix.
+                arithmetic_bytes += 2*(getsizeof(Fraction()) + 2*getsizeof(1 << MAX_MASS_BITS))
+                arithmetic_bytes += _EMPTY_LIST_BYTES + len(layers)*_REFERENCE_BYTES
+                storage()
+            restart = local_start = (0, total_cost, path_mass, arithmetic_bytes)
+
+        def distribution(index, current, next_layer, next_values):
+            """Only this immutable DAG's row is reusable. Every draw stays fresh."""
+            nonlocal retry_bytes
+            cacheable = attempt and not store_layers and packed is None and _RETRY_CDF_BYTES
+            if cacheable and (index, current) in retry_rows:
+                options, integer_weights, integer_mass, cdf_bytes, logical = retry_rows[index, current]
+                # Retain the original arithmetic work limit and receipt, including
+                # logical work from proposals that will subsequently be rejected.
+                storage(cdf_bytes)
+                for _ in range(logical):
                     mass_work()
-                    if not correction.accept(j, path[:j+1], deferred[j], attempt):
-                        retry = restart
-                        break
-            if retry is not None:
-                local_start = retry
-                index, total_cost, path_mass, arithmetic_bytes = retry
-                del path[index:], trace[index:]
-                current = 0
-                attempt += 1
-                continue
-            if counts[index] == 1:
-                if correction.separates(index):
-                    drop_retry_rows()
-                    restart = local_start = (index + 1, total_cost, path_mass, arithmetic_bytes)
-                    attempt = 0
-                elif crosses:
+                return options, integer_weights, integer_mass, cdf_bytes
+            before = mass_operations
+            options = []
+            denominator = 1
+            cdf_bytes = 0
+            for edge in graph[index][current]:
+                if packed is not None:
+                    charge_read('cdf_edge_scans', 1)
+                completion = next_values[edge.successor]
+                if not completion:
+                    continue
+                branch = multiply(edge.atom.weight, completion)
+                cdf_bytes += _arithmetic_bytes(branch)
+                mass_work()
+                denominator = bounded_integer(
+                    denominator // gcd(denominator, branch.denominator) * branch.denominator)
+                storage(cdf_bytes + _arithmetic_bytes(denominator))
+                # The packed table owns all edges. Keep only the existing CDF
+                # masses and recover its chosen edge by positive-branch rank.
+                options.append((edge if packed is None else None,
+                    None if isinstance(next_layer, _SealedMassLayer) else completion, branch))
+            if packed is not None:
+                edge = None
+            integer_weights = []
+            integer_mass = 0
+            for _edge, _completion, branch in options:
+                mass_work()
+                value = branch.numerator * (denominator // branch.denominator)
+                integer_weights.append(value)
+                integer_mass += value
+                bounded_integer(integer_mass)
+                cdf_bytes += _arithmetic_bytes(value)
+                storage(cdf_bytes + _arithmetic_bytes(denominator) + _arithmetic_bytes(integer_mass))
+            cdf_bytes += _arithmetic_bytes(denominator) + _arithmetic_bytes(integer_mass)
+            if integer_mass > 1 << MAX_EDGE_BITS:
+                # Cancel a common suffix factor only beyond the former draw domain.
+                # Every previously supported addressed draw therefore stays exact.
+                common = 0
+                for value in integer_weights:
+                    mass_work()
+                    common = gcd(common, value)
+                if common > 1:
+                    for position, value in enumerate(integer_weights):
+                        mass_work()
+                        integer_weights[position] = value // common
+                    integer_mass //= common
+            if cacheable:
+                # cdf_bytes includes every branch fraction and integer. The DAG
+                # already owns edges and completions. Reserve list and row headers,
+                # keys and dictionary growth conservatively inside the same cap.
+                charge = (cdf_bytes + getsizeof(options) + getsizeof(integer_weights)
+                          + sum(map(getsizeof, options)) + 640)
+                if (retry_bytes + charge <= _RETRY_CDF_BYTES
+                        and arithmetic_bytes + cdf_bytes + retry_bytes + charge <= MAX_MASS_STORAGE_BYTES):
+                    retry_rows[index, current] = (
+                        options, integer_weights, integer_mass, cdf_bytes, mass_operations - before)
+                    retry_bytes += charge
+            return options, integer_weights, integer_mass, cdf_bytes
+
+        while index < len(layers):
+            active_layer = index
+            next_layer = masses[index + 1]
+            state_layer = masses[index]
+            if index in joins:
+                # Draw the RIGHT block from its own mixture, never from
+                # the incoming state of the already accepted left block.
+                # After the local factors are accepted, equality contributes
+                # 1/K to each coherent path (the same K at this fixed cut).
+                # Conditioning on the left state before thinning the right
+                # block would bias paths with rare right-side acceptances.
+                viable = tuple(i for i,mass in enumerate(state_layer) if mass)
+                mass_work()
+                entry = _mass_integer([ALGORITHM, address, schedule_hash,
+                    'bridge', index, restart[0], attempt], len(viable), work=mass_work)
+                entrance_matches = current == viable[entry]
+                current = viable[entry]
+            if packed is not None or seal_ordinary:
+                start, stop = (graph[index].row_bounds(current) if packed is not None
+                               else (0, len(graph[index][current])))
+                # Build once and scan at most once again to recover the chosen
+                # positive edge. One additional successor and state mass enter the
+                # trace. Each sealed lookup can open at most one bounded chunk.
+                row_scans = 2 * (stop - start)
+                cdf['cdf_edge_scan_limit'] += row_scans
+                for table, reads in ((next_layer, row_scans + 1), (state_layer, 1)):
+                    if isinstance(table, _SealedMassLayer):
+                        cdf['cdf_sealed_lookup_limit'] += reads
+                        cdf['cdf_decoded_byte_limit'] += reads * _mass_chunk_bound(min(table.size, _MASS_BLOCK_ROWS))
+            next_values = _MassReader(next_layer, charge_read) if isinstance(next_layer, _SealedMassLayer) else next_layer
+            state_values = _MassReader(state_layer, charge_read) if isinstance(state_layer, _SealedMassLayer) else state_layer
+            options, integer_weights, integer_mass, cdf_bytes = distribution(index, current, next_layer, next_values)
+            key = [ALGORITHM, address, schedule_hash, 'edge', index, path]
+            if attempt:
+                key.extend(('proposal', restart[0], attempt))
+            draw = _mass_integer(key, integer_mass, work=mass_work)
+            cursor = draw
+            for rank, ((edge, completion, branch), weight) in enumerate(
+                    zip(options, integer_weights, strict=True)):
+                if cursor < weight:
+                    if packed is not None:
+                        edge = graph[index].positive_edge(current, rank, next_values, charge=charge_read)
+                    if isinstance(next_layer, _SealedMassLayer):
+                        completion = next_values[edge.successor]
+                        retain(completion)
+                    state_mass = state_values[current]
+                    if isinstance(state_layer, _SealedMassLayer):
+                        retain(state_mass)
+                    mass_work()
+                    conditional = bounded(branch / state_mass)
+                    storage(cdf_bytes + _arithmetic_bytes(conditional) + _arithmetic_bytes(draw)
+                        + _arithmetic_bytes(integer_mass) + _arithmetic_bytes(path_mass))
+                    retain(conditional)
+                    retain(draw)
+                    retain(integer_mass)
+                    trace.append(SamplingStep(edge.candidate, edge.atom.weight, completion,
+                        state_mass, conditional, draw, integer_mass))
+                    path.append(edge.candidate)
+                    path_mass = multiply(path_mass, edge.atom.weight)
+                    storage(cdf_bytes + _arithmetic_bytes(path_mass))
+                    total_cost += edge.atom.cost
+                    current = edge.successor
+                    break
+                cursor -= weight
+            else:
+                raise AssertionError('PATH_SAMPLING_CDF')
+            # Once live scratch ends, only explicitly charged retry rows can
+            # retain CDF vectors. Trace fields keep independently charged values.
+            del options, integer_weights, branch, weight
+            del next_values, state_values
+            if correction is not None:
+                # A singleton is a true separator for the *proposal*. Its right
+                # block can be sampled conditional on the right-only factors
+                # without discarding the left block. Do not inspect a crossing
+                # factor early: that would condition the left side on a suffix
+                # that a later local failure could replace.
+                boundary = counts[index] == 1 or index + 1 == len(layers) or index + 1 in joins
+                retry = None
+                if crosses:
+                    deferred[index] = edge.atom.cost if crosses(index, local_start[0]) else None
+                if not crosses or deferred[index] is None:
+                    if not correction.accept(index, path, edge.atom.cost, attempt):
+                        retry = local_start
+                if boundary and retry is None and not entrance_matches:
+                    retry = restart
+                if crosses and boundary and retry is None:
+                    for j in range(local_start[0], index + 1):
+                        if deferred[j] is None:
+                            continue
+                        mass_work()
+                        if not correction.accept(j, path[:j+1], deferred[j], attempt):
+                            retry = restart
+                            break
+                if retry is not None:
+                    local_start = retry
+                    index, total_cost, path_mass, arithmetic_bytes = retry
+                    del path[index:], trace[index:]
+                    current = required_entry if index in joins else 0
+                    entrance_matches = True
+                    attempt += 1
+                    continue
+                if index + 1 in joins:
+                    required_entry = current
                     local_start = (index + 1, total_cost, path_mass, arithmetic_bytes)
-        emit('draw', phase='sampling', layer=index, candidate_index=path[-1])
-        index += 1
-    phase, active_layer = 'receipt', None
-    drop_retry_rows()
-    if store_layers:
-        arithmetic_bytes -= _MASS_CODEC_SCRATCH
-    mass_work()
-    probability = bounded(path_mass / total_mass)
-    retain(path_mass)
-    retain(probability)
-    if suffix_keys is not None:
-        total_cost = literal_cost(path)
-    emit('complete', total_cost=total_cost, layer_state_counts=tuple(counts),
-        probability=probability, total_mass=total_mass)
-    return PathSamplingResult(tuple(path), total_cost, tuple(counts), total_states,
-        checked, legal, total_mass, probability, path_mass, tuple(trace), laws,
-        mass_operations, terminal_checks)
+                elif counts[index] == 1:
+                    if correction.separates(index):
+                        drop_retry_rows()
+                        restart = local_start = (index + 1, total_cost, path_mass, arithmetic_bytes)
+                        attempt = 0
+                    elif crosses:
+                        local_start = (index + 1, total_cost, path_mass, arithmetic_bytes)
+            emit('draw', phase='sampling', layer=index, candidate_index=path[-1])
+            index += 1
+        phase, active_layer = 'receipt', None
+        drop_retry_rows()
+        if store_layers:
+            arithmetic_bytes -= _MASS_CODEC_SCRATCH
+        mass_work()
+        probability = bounded(path_mass / total_mass)
+        retain(path_mass)
+        retain(probability)
+        if suffix_keys is not None:
+            total_cost = literal_cost(path)
+        emit('complete', total_cost=total_cost, layer_state_counts=tuple(counts),
+            probability=probability, total_mass=total_mass)
+        return PathSamplingResult(tuple(path), total_cost, tuple(counts), total_states,
+            checked, legal, total_mass, probability, path_mass, tuple(trace), laws,
+            mass_operations, terminal_checks)
+
+    # A reconstructed packed graph includes every ordered edge with its real
+    # cost. Share the expensive reverse sweep only inside one validation scope.
+    # Never cache authorization or bypass transitions, terminal predicates,
+    # rejection callbacks or an independent reader's fresh operation.
+    if not (packed is not None and store_layers and terminal is None
+            and correction is None and legal >= _ORDINARY_REUSE_AT):
+        return finish()
+    from score_data_generator.dataset.validation_session import operation_computation_result
+    from score_data_generator.contracts.typed_wire import _wire_value
+    binding = dict(dag=_packed_identity(graph, ()), laws=list(laws), address=address,
+        bounds=list(bounds), profile=storage_profile, algorithm=ALGORITHM, counts=counts,
+        checked=checked, legal=legal, arithmetic_bytes=arithmetic_bytes, initial_work=mass_operations,
+        folded=suffix_keys is not None, shared=shared, sealed=seal_ordinary,
+        edge_bits=MAX_EDGE_BITS, max_bits=MAX_MASS_BITS, max_storage=MAX_MASS_STORAGE_BYTES,
+        max_operations=MAX_MASS_OPERATIONS)
+    value, reused = operation_computation_result('ordinary_dag_arithmetic', ARITHMETIC_REVISION,
+        binding, lambda: _encode_result(finish(), False))
+    result = _wire_value(PathSamplingResult, value, 'ordinary.dag.sample')
+    if reused:
+        # Free suffixes can share the same edge law yet have different
+        # literal musical costs. Replay the selected path in this owner.
+        if suffix_keys is not None:
+            result = replace(result, total_cost=literal_cost(result.path), checked_transitions=checked)
+        mass_operations = result.mass_operations
+        phase, active_layer = 'receipt', None
+        emit('complete', total_cost=result.total_cost, layer_state_counts=tuple(counts),
+             probability=result.probability, total_mass=result.total_mass, ordinary_arithmetic_reused=True)
+    return result

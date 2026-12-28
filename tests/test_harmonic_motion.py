@@ -66,7 +66,8 @@ def test_small_packets_cannot_churn_both_voicing_proofs_within_one_operation():
     def evaluate(owner, note):
         return operation_computation_result(owner, 'trial', dict(note=note),
                                             lambda: [owner,note])
-    graphs=('producer_constrained_voicing_graph','reader_constrained_voicing_graph')
+    graphs=('producer_constrained_voicing_graph','reader_constrained_voicing_graph',
+            'dataset.tonal_grammar.melody_path','producer.tonal_melody.path')
     with source_validation_scope(session):
         for g in graphs:
             assert evaluate(g,72) == ([g,72],False)

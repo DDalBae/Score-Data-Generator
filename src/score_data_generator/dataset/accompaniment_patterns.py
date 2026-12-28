@@ -333,26 +333,35 @@ def ordinary_beam_ids(source):
     if not metric_beaming_selected(source.get('score_variation')):
         return frozenset()
     from .validation_session import source_validation_result
-    return frozenset(source_validation_result('piano_ordinary_beams', 'actual_events_and_metric_state',
+    return frozenset(source_validation_result('phrase_ordinary_beams', 'actual_events_and_metric_state',
         source, lambda s: sorted(_validate_ordinary_beams(s, s['events']))))
 
 
 def _validate_ordinary_beams(source, events):
     """Reconstruct required ordinary runs from wire events, metric state and reserved groups."""
     from itertools import groupby
-    from score_data_generator.notation.metric_rhythm import metric_context_from_grammar
+    from score_data_generator.notation.metric_rhythm import secondary_partitions
     grammar = source['grammar_plan']['policy']
+    from score_data_generator.notation.accompaniment_patterns import beam_intervals, syncopated_tails
+    tails = syncopated_tails(source.get('score_variation'),grammar)
     initial = source['state_timeline'][0]
-    bars = metric_context_from_grammar(grammar, (initial['meter_count'], initial['meter_unit']),
-        initial['beat_groups'], len(source['measures']))
+    bars = beam_intervals(source.get('score_variation'), grammar,
+        (initial['meter_count'], initial['meter_unit']), initial['beat_groups'], len(source['measures']))
     by_id = {e['event_id']: e for e in events}
     reserved = {eid for control in source['notation_controls'] if control['kind'].startswith('tremolo_')
         for eid in control['event_ids']}
+    def partitions(members):
+        return [dict(after_event_id=members[j]['event_id'], remaining_levels=1)
+            for j in secondary_partitions(bars[members[0]['measure_index']],
+                [_ratio(e['onset']) for e in members],
+                [e['notated_duration']['base'].bit_length()-3 for e in members])]
     ordinary = {}
     for relation in source['relations']:
         if relation['kind'] != 'beam':
             continue
         identity = relation['relation_id']
+        require(all(type(row['remaining_levels']) is int for row in relation['breaks']),
+            'METRIC_BEAM_PARTITION_TYPE')
         if identity.startswith('metric_beam_'):
             require(identity not in ordinary, 'METRIC_BEAM_DUPLICATE')
             ordinary[identity] = relation
@@ -361,6 +370,9 @@ def _validate_ordinary_beams(source, events):
         # Planned Cell membership is encoded in the actual event identities.
         members = [by_id[eid] for eid in relation['event_ids']]
         if not any(e['tuplet_group_id'] for e in members):
+            if (not relation['value'] and all(e['notes'] and e['event_id'] not in reserved
+                    and e['display_staff_id']==e['semantic_staff_id'] for e in members)):
+                require(relation['breaks'] == partitions(members), 'METRIC_BEAM_PULSE_CUTS')
             first, cell = members[0]['event_id'].rsplit('_n', 1)[0].rsplit('_c', 1)
             require(identity == f'beam_{first}_{cell}'
                 and [e['event_id'] for e in members] == [
@@ -373,27 +385,35 @@ def _validate_ordinary_beams(source, events):
     for (voice, number), rows in groupby(sorted(events, key=lambda e:
             (e['voice_id'], e['measure_index'], _ratio(e['onset']))),
             key=lambda e: (e['voice_id'], e['measure_index'])):
-        intervals = bars[number - 1].group_intervals
+        intervals = bars[number]
         def bucket(event):
             if (not event['notes'] or event['notated_duration']['base'] < 8
                     or event['event_id'] in reserved or event['tuplet_group_id'] is not None
                     or event['display_staff_id'] != event['semantic_staff_id']):
                 return None
             start = _ratio(event['onset'])
-            end = start + _ratio(event['duration'])
-            return next(((event['display_staff_id'], left) for left, right in intervals
-                if left <= start < end <= right), None)
+            return next(((event['display_staff_id'], left, right) for left, right in intervals
+                if left <= start < right), None)
         for key, group in groupby(rows, key=bucket):
             run = list(group)
             if key is None or len(run) < 2:
                 continue
+            _, left, right = key
+            onset = _ratio(run[0]['onset'])
+            release = _ratio(run[-1]['onset']) + _ratio(run[-1]['duration'])
+            width = right-left
+            if release > right and not (tails and left < onset and release-onset <= width
+                                        and release-right <= width/2):
+                run.pop()
+                if len(run) < 2:
+                    continue
             ids = [e['event_id'] for e in run]
             identity = 'metric_beam_' + ids[0]
             require(all(_ratio(a['onset']) + _ratio(a['duration']) == _ratio(b['onset'])
                 for a, b in zip(run, run[1:])), 'METRIC_BEAM_TIME')
             expected[identity] = dict(relation_id=identity, kind='beam', event_ids=ids,
                 note_ids=[], staff_id=key[0], voice_id=voice, value=None, ratio=None,
-                beam_levels=[e['notated_duration']['base'].bit_length() - 3 for e in run], breaks=[])
+                beam_levels=[e['notated_duration']['base'].bit_length() - 3 for e in run], breaks=partitions(run))
             bound_events.update((eid, identity) for eid in ids)
     require(ordinary == expected and all(type(level) is int for r in ordinary.values()
         for level in r['beam_levels']), 'METRIC_BEAM_GROUPS')
@@ -484,7 +504,10 @@ def _validate_grouped_voice(source, events, number, voice, staff, role, pattern=
             group = tuple(GroupedCell(((base, dots),), False, (0,) if rest else ())
                 for base, dots, rest in expected(owned, voice, duration))
         else:
-            group = grouped_cells(meter, state['beat_groups'], role=role, measure=number,
+            from score_data_generator.notation.phrase_figures import figure
+            carry = (figure(source.get('score_variation'), voice, number, start,
+                            duration, local_pattern, state['beat_groups']) if role=='accompaniment' else None)
+            group = carry or grouped_cells(meter, state['beat_groups'], role=role, measure=number,
                 start=start, duration=duration, pattern=local_pattern,
                 texture_selected=source['polyphony']['policy']['policy_id'] in TEXTURE_POLICIES, **extra)
         cells.extend((cell, local_pattern) for cell in group)

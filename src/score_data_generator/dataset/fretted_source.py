@@ -77,12 +77,18 @@ def validate_requested(source, request):
 from score_data_generator.notation.guitar_instructions import references
 
 
-def validate_mei(source, payload):
+def validate_mei(source, payload, *, represented=()):
     rows = references(source)
     chart=(source.get('tablature') or {}).get('harmony_chart')
-    if not rows and chart is None:
+    tab_view = (source.get('tablature') or {}).get('view_kind') == 'tablature'
+    marker = 'breaksec' if isinstance(payload, str) else b'breaksec'
+    check_beams = tab_view and (any(r.get('breaks') for r in source.get('relations', ())) or marker in payload)
+    if not rows and chart is None and not check_beams:
         return
     root = ET.fromstring(payload); key = '{http://www.w3.org/XML/1998/namespace}id'
+    if check_beams:
+        from .tab_beams import validate_mei_breaks
+        validate_mei_breaks(source, root, represented)
     nodes = {n.get(key):n for n in root.iter() if n.get(key)}
     if chart is not None:
         for d in chart['diagrams']:

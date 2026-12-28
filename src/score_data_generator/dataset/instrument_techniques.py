@@ -4,10 +4,11 @@ from .grouped_graph import _ratio, _paired_rows, _fragments
 from score_data_generator.notation.instrument_techniques import POLICY, POLICY_V2, STATE_TEXT, DEFAULTS, BOW_DIRECTION_INSTRUMENTS, eligible, eligible_technique_axis, state_text
 
 def validate_requested_techniques(source,request):
+    """Check the projected request and return only its explicit bow directions."""
     validate_technique_source(source)
     if request is None:
         require('instrument_techniques' not in source,'UNREQUESTED_INSTRUMENT_TECHNIQUES')
-        return
+        return frozenset()
     feature=source.get('instrument_techniques');require(feature is not None,'REQUESTED_INSTRUMENT_TECHNIQUES_MISSING')
     parts={p['part_id'] for p in source['parts']};staves={s['part_id']:s['staff_id'] for s in source['staves']}
     expected=[]
@@ -23,6 +24,7 @@ def validate_requested_techniques(source,request):
         from .double_stops import validate as validate_double_stops
         validate_double_stops(source,request.get('double_stops',[]))
     bow_ids=[];controls={c['control_id']:c for c in source['notation_controls']}
+    require(len(controls) == len(source['notation_controls']), 'TECHNIQUE_DUPLICATE_CONTROL_ID')
     for i,r in enumerate(request['bowings'],1):
         if r['part_id'] not in parts:continue
         candidates=sorted((e for e in source['events'] if e['semantic_staff_id']==staves[r['part_id']]
@@ -33,6 +35,7 @@ def validate_requested_techniques(source,request):
         require(actual.get('value')==r['direction']+'bow' and actual.get('event_ids')==[eid],'TECHNIQUE_REQUEST_BOW_REALIZATION')
     contextual = _resource_bows(source, controls)
     require(feature['bowing_control_ids']==list(contextual)+bow_ids,'TECHNIQUE_REQUEST_BOW_IDS')
+    return frozenset(bow_ids)
 
 
 def _resource_bows(semantic, controls):
@@ -188,8 +191,59 @@ def validate_technique_links(semantic, visual, alignment, *, engraving=None):
         validate_links(semantic, visual, alignment, engraving=engraving)
 
 
+def validate_expression_bows(semantic, visual, alignment, by_shape, links):
+    """Include the actual event glyphs for bows assigned by shared expressions.
+
+    They belong to the instrument control, even on a page without technique
+    state changes. Compare physical object membership, not just the control
+    id, the notation request, or a fragment's reported class.
+    """
+    from score_data_generator.contracts.visual_ontology import GLYPHS, ontology_id
+    from score_data_generator.notation.registry import control_spec
+
+    directions = {way: control_spec('articulation', way).glyphs('above')[0]
+                  for way in ('upbow', 'downbow')}
+    classes = {GLYPHS[g] for g in directions.values()}
+    actual = {n for n, obj in by_shape.items() if obj.get('class_key') in classes}
+    bows = {c['control_id']: c for c in semantic.get('notation_controls', ())
+            if c['kind'] == 'articulation' and c['value'] in directions}
+    if not bows:
+        require(not actual, 'EXPRESSION_UNREQUESTED_POINT_OBJECT')
+        return
+    page = set(alignment['event_ids'])
+    expected = {i for i,c in bows.items() if c['event_ids'][0] in page}
+    rows = _bowing_links(semantic, visual, alignment, bows, expected)
+    claimed = set()
+    events = {e['event_id']: e for e in semantic['events']}
+    for identity, row in rows.items():
+        c = bows[identity]
+        event = events[c['event_ids'][0]]
+        label = GLYPHS[directions[c['value']]]
+        require(len(row['fragments']) == 1, 'BOW_POINT_FRAGMENT')
+        part, = row['fragments']
+        numbers = part['shape_numbers']
+        require(len(numbers) == 1 and numbers[0] in actual and numbers[0] not in claimed,
+                'BOW_POINT_MEMBERSHIP')
+        number, = numbers
+        claimed.add(number)
+        obj = by_shape[number]
+        link = links[obj['visual_id']]
+        require(obj['class_key'] == label and obj.get('ontology_id') == ontology_id(label)
+                and obj.get('owner_kind') == link.get('owner_kind') == 'event_anchored_notation_control'
+                and identity in obj.get('relation_ids', ()) and obj['relation_ids'] == link.get('relation_ids')
+                and obj.get('semantic_event_ids') == link.get('event_ids') == c['event_ids']
+                and obj.get('tone_ids') == link.get('note_ids')
+                and set(obj.get('tone_ids', ())) <= {n['note_id'] for n in event['notes']}
+                and all(obj.get(k) == link.get(k) == event[k] for k in
+                        ('semantic_staff_id','display_staff_id','voice_id'))
+                and all(obj.get(k) == link.get(k) == part[k] for k in ('measure_id','page_id','system_id')),
+                'BOW_POINT_OBJECT_OWNER')
+    require(claimed == actual, 'EXPRESSION_UNREQUESTED_POINT_OBJECT')
+
+
 def _bowing_links(semantic, visual, alignment, controls, expected):
-    bow_ids = set(semantic["instrument_techniques"]["bowing_control_ids"])
+    bow_ids = {identity for identity, c in controls.items()
+               if c['kind'] == 'articulation' and c['value'] in ('upbow','downbow')}
     rows = _paired_rows({"coordinate_space": visual["coordinate_space"],
         "relations": [r for r in visual["relations"] if r["relation_id"] in bow_ids]},
         {"relations": [r for r in alignment["relations"] if r["relation_id"] in bow_ids]},
@@ -216,3 +270,4 @@ def _bowing_links(semantic, visual, alignment, controls, expected):
             require(fragment.get("observed_glyphs") == [glyph] and fragment["geometry"]["kind"] != "NOT_COMPUTED"
                 and type(shapes) is list and bool(shapes) and all(type(n) is int and n >= 0 for n in shapes)
                 and len(shapes) == len(set(shapes)), "TECHNIQUE_ACTUAL_BOWING_INK")
+    return rows

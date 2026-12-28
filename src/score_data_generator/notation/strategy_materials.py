@@ -83,14 +83,6 @@ def replay_material(material, earlier):
     return transform_atoms(atoms, material.operations)
 
 
-def _partition_masses(remaining, pending, choices):
-    """Count suffixes for a fixed number of sections, each at least two bars."""
-    from math import comb
-    # The public material frame has at most 32 bars. After reserving two
-    # bars for each suffix, distribute the remaining bars between them.
-    return [comb(remaining-length-pending-1, pending-1) for length in choices]
-
-
 def _structure_seed(seed, selection, parts, voices):
     """Independent compositions share form within a roster, not across rosters.
 
@@ -106,13 +98,15 @@ def _structure_seed(seed, selection, parts, voices):
 
 
 def _sections(seed, count, form, complexity=None, *, minimum_sections=1, mode=None,
-              independent=False):
+              independent=False, arc=None):
     if form != 'auto':
         from .composition_strategy import _sections as named_sections
         return named_sections(seed, count, form, policy=MATERIAL_SEED_DOMAIN, mode=mode)
     # One sustained organization is a legitimate automatic simple form. A
     # declared authority transition still requires at least two sections.
     maximum = min(complexity.max_auto_sections if complexity else 8, count // 2)
+    if arc is not None:
+        minimum_sections = max(3, minimum_sections)
     cardinalities = tuple(range(max(minimum_sections, (count+31)//32), maximum + 1))
     k = _law_draw(seed, mode, 'structure', 'section_count', values=cardinalities,
         costs=[abs(4*n-count)//2 for n in cardinalities]) if mode else _draw(
@@ -127,23 +121,30 @@ def _sections(seed, count, form, complexity=None, *, minimum_sections=1, mode=No
         domain = tuple(n for n in range(2, remaining - 2 * (k - i - 1) + 1)
             if n <= 32 and remaining - n <= 32 * (k - i - 1))
         costs = [abs(n - Fraction(count, k)) for n in domain]
-        if mode and count <= 32:
+        if mode:
+            from .development_arc import suffix_count
             # Drawing a uniform prefix heavily compressed the last section.
             # One free unit is the complete ordered partition given k.
             n = choose([MATERIAL_SEED_DOMAIN, seed, 'structure','length',i],
-                       domain, weights=_partition_masses(remaining,k-i-1,domain),
+                       domain, weights=[suffix_count(remaining-n, (2,)*(k-i-1)) for n in domain],
                        costs=None if law=='free' else costs)
         else:
-            n = (_law_draw(seed, mode, 'structure', 'length', i, values=domain, costs=costs) if mode
-                 else _draw(seed, 'structure', 'length', i, values=domain, costs=costs))
+            n = _draw(seed, 'structure', 'length', i, values=domain, costs=costs)
         lengths.append(n)
         remaining -= n
     lengths.append(remaining)
+    links = {}
+    if arc is not None:
+        from .development_arc import reserve_links
+        law, = laws_for(mode,seed,'structure',('subject_links',))
+        links = reserve_links(law,[MATERIAL_SEED_DOMAIN,seed,'structure','subject_links'],lengths,arc)
     result = []
     start = 1
     for i, length in enumerate(lengths):
         reference = None
-        if i and not mode:
+        if i in links:
+            reference = links[i][0]
+        elif i and not mode:
             reference = _draw(seed, 'structure', 'reference', i, values=(None, *range(i)))
         elif i:
             from .development_arc import earlier_source
@@ -151,7 +152,9 @@ def _sections(seed, count, form, complexity=None, *, minimum_sections=1, mode=No
             reference = earlier_source(law, [MATERIAL_SEED_DOMAIN, seed, 'phrase_link', i],
                 lengths, [s.reference for s in result], can_start=True, prefer_return=i == k-1)
         transform = 'identity'
-        if reference is not None:
+        if i in links:
+            transform = links[i][1]
+        elif reference is not None:
             options = ('identity', 'inversion', 'retrograde', 'rotate')
             if independent:
                 parent = result[reference]
@@ -168,20 +171,32 @@ def _sections(seed, count, form, complexity=None, *, minimum_sections=1, mode=No
                 transform = _draw(seed, 'structure', 'transform', i, values=options)
         function = ('statement' if i == 0 else 'contrast' if reference is None else
                     'return' if transform == 'identity' else 'development')
-        if mode and not i and k >= 2:
+        if independent and mode and not i:
+            from .development_arc import opening
+            law, = laws_for(mode, seed, 'structure', ('opening',))
+            function = opening(law, [MATERIAL_SEED_DOMAIN, seed, 'structure', 'opening'],
+                               has_following=k >= 2)
+        elif mode and not i and k >= 2:
             function = _law_draw(seed, mode, 'structure', 'opening',
                 values=('statement', 'introduction'), costs=(0, 2))
         elif mode and reference is None and 0 < i < k-1:
+            deferred = independent and not any(s.function == 'statement' for s in result)
             function = _law_draw(seed, mode, 'structure', ('bridge', i),
-                values=('contrast', 'transition'), costs=(0, length))
+                values=('contrast', 'transition', 'statement') if deferred else ('contrast', 'transition'),
+                costs=(3, length, 0) if deferred else (0, length))
         result.append(StrategySection('section_' + str(i + 1), start,
             start + length - 1, function, reference, transform))
         start += length
     return tuple(result)
 
 
+@lru_cache(maxsize=96)
 def _completion_problem(length, unit, activity, final_lengths=None):
-    """One immutable duration domain and operation-local exact oracle."""
+    """Share only exact suffix counts on this immutable rhythm domain.
+
+    No RNG choices, pitch, slot or parent data enter the table. A passage
+    with a different held-tail obligation cannot hit the same cache key.
+    """
     minimum = Fraction(1, min(32, unit))
     domain = tuple(x for x in ORDINARY if minimum <= x <= length
         and (activity == 'spare' or x <= Fraction(3, max(4, unit))))
@@ -239,38 +254,80 @@ def _partition(seed, address, length, unit, activity, *, atoms=None, final_lengt
 
 
 def _fresh_material(seed, section, length, unit, activity, rank_width=4, *, max_atoms=16,
-                    final_lengths=None, mode=None, independent=False):
+                    final_lengths=None, mode=None, independent=False, moving_call=False, subject=False):
     # Probe completion, not discarded random realizations. Addressed draws do
     # not advance a stream; the selected count and its sampling remain exact.
     _, _, feasible = _completion_problem(length, unit, activity, final_lengths)
-    possible = tuple(n for n in range(2, max_atoms + 1) if feasible(length, n))
+    minimum = 3 if subject else 2
+    possible = tuple(n for n in range(minimum, max_atoms + 1) if feasible(length, n))
     if not possible:
         raise ValueError('STRATEGY_MATERIAL_RHYTHM_DOMAIN')
-    count = _draw(seed, 'material', section.section_id, 'length', values=possible)
-    from .selection_law import laws_for
+    from .selection_law import draw, laws_for
     law = laws_for(mode or 'context_weighted', seed, 'material_rhythm', (section.section_id,))[0]
+    if mode and independent:
+        focus = {'spare': 0, 'punctuated': 1, 'flow': 2}[activity]
+        if section.function == 'development':
+            # A fragment leaves space for continuation and dialogue.
+            focus = min(focus, 1)
+        goal = possible[focus*(len(possible)-1)//2]
+        count = draw(law, [MATERIAL_SEED_DOMAIN, seed, 'material', section.section_id, 'length'],
+                     possible, costs=[5*abs(n-goal) for n in possible])
+    else:
+        count = _draw(seed, 'material', section.section_id, 'length', values=possible)
     durations = _partition(seed, ('material', section.section_id, 'rhythm'),
         length, unit, activity, atoms=count, final_lengths=final_lengths, law=law)
     atoms = []
     previous = 0
     offsets = tuple(range(-(rank_width // 2), rank_width - rank_width // 2 + 1))
+    if mode and independent:
+        # Sample one number of internal breaths then their positions. Long
+        # materials cannot collapse to two notes separated by filler rests.
+        positions = list(range(1, count-1))
+        limit = min(count-minimum, count//3)
+        focus = {'spare': limit, 'punctuated': (limit+1)//2, 'flow': 0}[activity]
+        base_address = [MATERIAL_SEED_DOMAIN, seed, 'material', section.section_id, 'breath']
+        breaths = draw(law, [*base_address, 'count'], tuple(range(limit+1)),
+                       costs=[8*abs(n-focus) for n in range(limit+1)])
+        gaps = set()
+        for step in range(breaths):
+            j = draw(law, [*base_address, step], positions,
+                     costs=[7*int(k-1 in gaps or k+1 in gaps) for k in positions])
+            gaps.add(j)
+            positions.remove(j)
+        rests = tuple(j in gaps for j in range(count))
+    else:
+        rests = tuple(0 < j < count-1 and _draw(seed, 'material', section.section_id,
+                      'rest', j, values=(False, False, False, True)) for j in range(count))
+    sounding = tuple(j for j in range(count) if not rests[j])
+    # Accent intent precedes the pitch path. A moving call can reiterate
+    # an accent, articulate a new entry after a rest or be quoted literally.
+    # A string of unaccented repetitions is not its only interval material.
+    emphasis = tuple(not rest and (j == 0 or _draw(seed, 'material', section.section_id,
+        'emphasis', j, values=(False, False, True))) for j, rest in enumerate(rests))
+    contour = {}
+    if independent and len(sounding) > 2:
+        from .phrase_tones import rank_path
+        law, = laws_for(mode or 'context_weighted', seed, 'material_motion', (section.section_id,))
+        moving = tuple(j for j in sounding[1:] if moving_call and not emphasis[j])
+        sampled = rank_path(offsets, sounding, law=law, moving=moving, subject=subject,
+            address=[MATERIAL_SEED_DOMAIN, seed, 'material_motion', section.section_id, 'contour'])
+        contour = {index:offsets[rank] for index,rank in zip(sounding[1:],sampled.path,strict=True)}
     for index, duration in enumerate(durations):
-        rest = (0 < index < count - 1 and count > 2 and
-            _draw(seed, 'material', section.section_id, 'rest', index, values=(False, False, False, True)))
-        if index == 0:
+        rest = rests[index]
+        if index == 0 or rest:
             offset = 0
+        elif contour:
+            offset = contour[index]
         elif index == count - 1 and all(a.rank_offset in (None, 0) for a in atoms):
             offset = _draw(seed, 'material', section.section_id, 'motion', index, values=tuple(n for n in offsets if n != 0))
         else:
             domain = tuple(n for n in offsets if abs(n - previous) <= 2)
             motion_costs = [2 if n == previous else 0 for n in domain]
             offset = (_law_draw(seed, mode, 'material_motion', section.section_id, index,
-                values=domain, costs=motion_costs) if independent else
+                values=domain, costs=motion_costs) if mode in ('mixed', 'free') else
                 _draw(seed, 'material', section.section_id, 'motion', index,
                     values=domain, costs=motion_costs))
-        emphasis = not rest and (index == 0 or _draw(seed, 'material', section.section_id,
-            'emphasis', index, values=(False, False, True)))
-        atoms.append(StrategyMotifAtom(duration, None if rest else offset, emphasis))
+        atoms.append(StrategyMotifAtom(duration, None if rest else offset, emphasis[index]))
         if not rest:
             previous = offset
     return StrategyMaterial('material_' + section.section_id, section.section_id, (), (), tuple(atoms))
@@ -305,10 +362,15 @@ def _reference_time_error(section, parent, maximum, minimum, partial):
     return error
 
 
-def _compound_to_simple_fits(atoms, maximum, minimum, source_metric, target_metric):
+def _compound_to_simple_fits(atoms, maximum, minimum, source_metric, target_metric, origin_end):
     if source_metric is None or target_metric is None:
         return False
-    if (not source_metric.beat_groups or any(g != 3 for g in source_metric.beat_groups)
+    groups = source_metric.beat_groups
+    # An additive measure can start with one compound beat. Establish the
+    # position of the complete quote, including any skipped prefix. A later
+    # group of three cannot confer the same authority on a duple opening.
+    if (not groups or groups[0] != 3
+            or any(g != 3 for g in groups) and origin_end > Fraction(3, source_metric.meter[1])
             or not target_metric.beat_groups or any(g != 1 for g in target_metric.beat_groups)
             or sum(source_metric.beat_groups) != source_metric.meter[0]
             or sum(target_metric.beat_groups) != target_metric.meter[0]
@@ -319,7 +381,7 @@ def _compound_to_simple_fits(atoms, maximum, minimum, source_metric, target_metr
 
 
 def _derived_material(seed, section, parent, maximum, *, partial=True, earlier=(), minimum=Fraction(1, 32),
-        source_metric=None, target_metric=None):
+        source_metric=None, target_metric=None, source_onset=Fraction(0), vary_time=False):
     origins = [StrategyMaterialOrigin(parent.material_id, 0, len(parent.atoms))]
     if partial and len(parent.atoms) > 2:
         slices = tuple((a, b) for a in range(len(parent.atoms) - 1)
@@ -352,7 +414,8 @@ def _derived_material(seed, section, parent, maximum, *, partial=True, earlier=(
     initial = tuple(a for origin in origins for a in by_id[origin.material_id].atoms[origin.start_atom:origin.stop_atom])
     ordinary_fits = _derived_time_fits(initial, maximum, minimum)
     contract_metric = (not ordinary_fits and partial and len(origins) == 1
-        and _compound_to_simple_fits(initial, maximum, minimum, source_metric, target_metric))
+        and _compound_to_simple_fits(initial, maximum, minimum, source_metric, target_metric,
+            source_onset + sum(a.duration for a in parent.atoms[:origins[0].stop_atom])))
     if not ordinary_fits and not contract_metric:
         # Preserve an already feasible addressed choice exactly. Only an
         # impossible, still pre-event partial reference chooses from the finite
@@ -387,7 +450,7 @@ def _derived_material(seed, section, parent, maximum, *, partial=True, earlier=(
         operation = StrategyMaterialOperation('compound_to_simple', 0)
         operations += (operation,)
         transformed = transform_atoms(transformed, (operation,))
-    if partial:
+    if partial or vary_time:
         temporal = []
         for kind in ('augment', 'diminish'):
             try:
@@ -499,17 +562,42 @@ def _placement_context_fits(plan, placement, metric):
     return end <= prefix[limit]
 
 
-def _placement_candidates(plan, material, voice_id, bar, onset, name, metric, *, contour_transform=None, final_duration=None):
+def _placement_anchors(plan, candidate, material, domain, setup, atoms):
+    """Rank anchors must admit the actual chord below every emphasized carrier.
+
+    This is local necessity, not the assignment. The joint course search still
+    owns simultaneous voices, held leaves and true interval boundaries.
+    """
+    performed = performed_atoms(material, candidate)
+    offsets = tuple(a.rank_offset for a in performed if a.rank_offset is not None)
+    anchors = tuple(i for i in range(len(domain)) if all(0 <= i+x < len(domain) for x in offsets))
+    if not setup:
+        return anchors
+    line = next(l for l in plan.lines if l.voice_id == candidate.voice_id)
+    for bar, at, _, offset, j in atoms:
+        if offset is None or not performed[j].emphasis:
+            continue
+        field = next((f for f in plan.fields if f.start_measure <= bar <= f.end_measure), None)
+        harmonies = tuple(h for h in plan.harmonic_intervals or ()
+                          if h.measure_index == bar and h.onset <= at < h.onset+h.duration)
+        anchors = tuple(i for i in anchors
+                        if _chord_partners(line, domain[i+offset], field, setup, harmonies))
+    return anchors
+
+
+def _placement_candidates(plan, material, voice_id, bar, onset, name, metric, *,
+                          contour_transform=None, final_duration=None, courses=None):
     candidate = StrategyPlacement(name, material.material_id, voice_id, bar, onset, 0,
         contour_transform=contour_transform, final_duration=final_duration)
     if material not in plan.materials:
         plan = replace(plan, materials=(*plan.materials, material))
-    placement_atoms(plan, candidate, metric)
+    atoms = placement_atoms(plan, candidate, metric)
     if not _placement_context_fits(plan, candidate, metric):
         raise ValueError('STRATEGY_MATERIAL_PLACEMENT_CONTEXT_END')
     domain = placement_domain(plan, candidate)
     offsets = tuple(a.rank_offset for a in performed_atoms(material, candidate) if a.rank_offset is not None)
-    anchors = tuple(i for i in range(len(domain)) if all(0 <= i + x < len(domain) for x in offsets))
+    setup = courses.get(voice_id) if courses else None
+    anchors = _placement_anchors(plan, candidate, material, domain, setup, atoms)
     if not anchors:
         raise ValueError('STRATEGY_MATERIAL_REGISTER_DOMAIN')
     window = next(w for w in plan.windows if w.voice_id == voice_id and w.start_measure <= bar <= w.end_measure)
@@ -524,7 +612,7 @@ def _place(seed, plan, material, voice_id, bar, onset, name, metric, **options):
 
 
 def _opening_dialogue(seed, plan, section, material, original, responders, requested,
-                      metric, prefix, boundary_slots, part_by_voice):
+                      metric, prefix, boundary_slots, part_by_voice, *, courses=None):
     """Select a feasible performing relation, then a pitch class and realization.
 
     Give the sounding relationship a vote before selecting a voice/time for
@@ -558,7 +646,7 @@ def _opening_dialogue(seed, plan, section, material, original, responders, reque
                 quiet = responders[0] if responders and kind == 'ostinato' else voice if kind != 'ostinato' else None
                 rows = _opening_placements(seed, plan, material, original, voice, quiet, kind,
                     metric, prefix, boundary_slots, start, length, entry, limit,
-                    between_players=part_by_voice[voice] != part_by_voice[original.voice_id])
+                    between_players=part_by_voice[voice] != part_by_voice[original.voice_id], courses=courses)
                 for call, reply, rests, function, pitch, cost in rows:
                     by_pitch = classes.setdefault((voice, entry, function), {})
                     by_pitch.setdefault(pitch % 12, []).append((call, reply, rests, cost))
@@ -607,8 +695,26 @@ def _response_routes(plan, material, classes):
     return routes
 
 
+def response_entry(seed, mode, section, entries, stage):
+    """One vote per feasible time, independent of owner, pitch and fingering counts."""
+    times = tuple(sorted(set(entries)))
+    if not times:
+        raise ValueError('STRATEGY_INTERACTION_TIME_DOMAIN')
+    if len(times) == 1:
+        return times[0]
+    # Prefer prompt returns and more space before contrasting answers. Scale
+    # to the actual window, whether its units are bars or fractional onsets.
+    early = section.function in ('return', 'coda', 'transition')
+    late = section.function in ('introduction', 'contrast')
+    target = 0 if early else 4 if late else 2
+    span = times[-1] - times[0]
+    return _law_draw(seed, mode, 'phrase_interaction', section.section_id, 'entry', stage,
+        values=times, costs=[round(abs(4 * (at - times[0]) - target * span) / Fraction(span))
+                            for at in times])
+
+
 def _choose_exchange(seed, selection, section_id, domains, earliest, *,
-                     previous=None, next_lead=None, returning=False, sounding=None):
+                     previous=None, next_lead=None, returning=False, sounding=None, section=None):
     def pick(name, values, costs=None):
         return _law_draw(seed, selection.selection_mode, 'phrase_interaction', section_id, name,
             selection.difficulty, values=tuple(values), costs=costs)
@@ -632,9 +738,17 @@ def _choose_exchange(seed, selection, section_id, domains, earliest, *,
             [3*int(motion == 'echo') + 2*int(goal == 'open_tension')
              for motion, goal in routes])
         classes = routes[route]
-    # Timing distance and end stability are preferences only in weighted mode.
-    key = pick('responding_relation', classes, [int(16*abs(entry-earliest))
-        + 3*int(f == 'open_tension') + continuity(v, f) for v, entry, f in classes])
+    if section is not None:
+        entry = response_entry(seed, selection.selection_mode, section,
+                               (t for _, t, _ in classes), 'material')
+        owners = tuple(dict.fromkeys(v for v, t, _ in classes if t == entry))
+        owner = pick('response_owner', owners, [continuity(v, None) for v in owners])
+        arrivals = [k for k in classes if k[:2] == (owner, entry)]
+        key = pick('response_arrival', arrivals, [
+            3*int(f == 'open_tension') + continuity(v, f) for v, _, f in arrivals])
+    else:
+        key = pick('responding_relation', classes, [int(16*abs(entry-earliest))
+            + 3*int(f == 'open_tension') + continuity(v, f) for v, entry, f in classes])
     by_pitch = classes[key]
     pc = pick('arrival_pitch_class', by_pitch)
     choices = by_pitch[pc]
@@ -693,7 +807,7 @@ def _answer_endings(plan, material, call, reply, metric, prefix, boundary_slots,
 
 
 def _opening_placements(seed, plan, material, original, voice, quiet_voice, kind, metric,
-                        prefix, boundary_slots, start, length, reply_at, limit, *, between_players):
+                        prefix, boundary_slots, start, length, reply_at, limit, *, between_players, courses=None):
     from .ensemble_strategy import available
     end = reply_at + length
     bar, onset = _position(prefix, reply_at)
@@ -705,10 +819,10 @@ def _opening_placements(seed, plan, material, original, voice, quiet_voice, kind
             if extension is None:
                 return
             call = _place(seed, plan, material, original.voice_id, original.measure_index,
-                original.onset, original.placement_id, metric, final_duration=extension)
+                original.onset, original.placement_id, metric, final_duration=extension, courses=courses)
         placements = _placement_candidates(plan, material, voice, bar, onset,
             'response_' + material.section_id, metric,
-            contour_transform=None if kind == 'ostinato' else 'inversion')
+            contour_transform=None if kind == 'ostinato' else 'inversion', courses=courses)
     except ValueError as error:
         if str(error) not in ('STRATEGY_PLACEMENT_BAR_BOUNDARY', 'STRATEGY_MATERIAL_PLACEMENT_CONTEXT_END',
                               'STRATEGY_MATERIAL_REGISTER_DOMAIN'):
@@ -746,7 +860,7 @@ def _opening_placements(seed, plan, material, original, voice, quiet_voice, kind
             yield call, result, rests, function, pitch, center_cost+motion_cost
 
 
-def _phrase_return(seed, plan, section, material, call, reply, metric, prefix, reserved, *, later=False):
+def _phrase_return(seed, plan, section, material, call, reply, metric, prefix, reserved, *, later=False, courses=None):
     """Bring back the original contour at a legal later metric arrival."""
     from .ensemble_strategy import available
     release = max(prefix[p.measure_index - 1] + p.onset
@@ -773,13 +887,16 @@ def _phrase_return(seed, plan, section, material, call, reply, metric, prefix, r
                 call.voice_id, bar, onset, 0)
             domain = placement_domain(plan, position)
             offsets = [a.rank_offset for a in material.atoms if a.rank_offset is not None]
-            if max(0, *offsets) - min(0, *offsets) < len(domain):
+            setup = courses.get(position.voice_id) if courses else None
+            if (max(0, *offsets) - min(0, *offsets) < len(domain) and
+                    (not setup or _placement_anchors(plan, position, material, domain, setup,
+                                                     placement_atoms(plan, position, metric)))):
                 choices.append((bar, onset))
     if not choices:
         return None
     bar, onset = _law_draw(seed, plan.selection.selection_mode, 'phrase_return', section.section_id,
         values=tuple(choices), costs=[section.end_measure - b for b, _ in choices])
-    return _place(seed, plan, material, call.voice_id, bar, onset, 'return_' + section.section_id, metric)
+    return _place(seed, plan, material, call.voice_id, bar, onset, 'return_' + section.section_id, metric, courses=courses)
 
 
 def _material_capacity(plan, voice_id, section, entry, maximum=5):
@@ -794,7 +911,27 @@ def _material_capacity(plan, voice_id, section, entry, maximum=5):
     return capacity
 
 
-def _fit_material_windows(seed, plan, material, leader, responders, section, entry):
+def _window_goal(selection, line, contact, end, index):
+    """Connect automatic independent lines. Disjoint course, divisi, state
+    and harmonic domains retain their own feasibility owners.
+    """
+    if (contact is not None and contact.reference_voice is not None
+            and contact.measure_index == end and selection.form == 'auto'
+            and selection.strategy == 'line_first' and line.allowed_pitches is None):
+        return contact.sounding_pitches[index]
+    return None
+
+
+def _phrase_centers(line, goal):
+    allowed = _register_candidates(line)
+    if goal is None:
+        return allowed
+    # Same +/-12 domain as placement_domain. The contact is already drawn
+    # over the complete instrument domains and is itself a possible centre.
+    return tuple(n for n in allowed if abs(n-goal) <= 12)
+
+
+def _fit_material_windows(seed, plan, material, leader, responders, section, entry, *, courses=None, metric=None):
     """Joint finite register choice before any pitch or event is allocated."""
     windows = list(plan.windows)
     offsets = tuple(a.rank_offset for a in material.atoms if a.rank_offset is not None)
@@ -805,10 +942,20 @@ def _fit_material_windows(seed, plan, material, leader, responders, section, ent
             and w.start_measure == section.start_measure)
         current = windows[index]
         probe = StrategyPlacement('', material.material_id, voice_id, section.start_measure, entry, 0)
-        if voice_id != leader and len(placement_domain(plan, probe)) >= width:
+        setup = courses.get(voice_id) if courses else None
+        # A response may enter later or invert the material. Its own placement
+        # pass below tests its actual accents. Do not assign the call's harmony
+        # or orientation to another bar or voice.
+        atoms = placement_atoms(plan, probe, metric) if setup and voice_id == leader else None
+        def admits(center):
+            domain = placement_domain(plan, probe, center=center)
+            return len(domain) >= width and (not atoms or bool(_placement_anchors(
+                plan, probe, material, domain, setup, atoms)))
+        contact = next((c for c in plan.contacts if c.measure_index == current.end_measure), None)
+        goal = _window_goal(plan.selection, line, contact, current.end_measure, plan.lines.index(line))
+        if (voice_id != leader or goal is not None) and admits(current.center):
             continue
-        legal = [center for center in _register_candidates(line)
-                 if len(placement_domain(plan, probe, center=center)) >= width]
+        legal = [center for center in _phrase_centers(line, goal) if admits(center)]
         if not legal:
             if voice_id == leader:
                 raise ValueError('STRATEGY_MATERIAL_REGISTER_DOMAIN')
@@ -869,7 +1016,7 @@ def _can_wait(plan, voice, begin, end, prefix):
 
 
 def _material_exchange(seed, plan, section, material, call, voices, metric, prefix, complexity, reserved,
-                       *, previous=None, next_lead=None):
+                       *, previous=None, next_lead=None, courses=None):
     """Develop an earlier material in any jointly playable response and role."""
     from .ensemble_strategy import available
     start = prefix[call.measure_index-1]+call.onset
@@ -911,7 +1058,7 @@ def _material_exchange(seed, plan, section, material, call, voices, metric, pref
                 continue
             try:
                 candidates = _placement_candidates(plan, material, voice, bar, onset,
-                    'response_'+section.section_id, metric, contour_transform=transform)
+                    'response_'+section.section_id, metric, contour_transform=transform, courses=courses)
             except ValueError as error:
                 if str(error) not in ('STRATEGY_PLACEMENT_BAR_BOUNDARY', 'STRATEGY_MATERIAL_REGISTER_DOMAIN',
                                       'STRATEGY_MATERIAL_PLACEMENT_CONTEXT_END'):
@@ -940,8 +1087,11 @@ def _material_exchange(seed, plan, section, material, call, voices, metric, pref
                 pcs.setdefault(pitch % 12, []).append((call, reply, rests, cost))
     if not domains:
         raise ValueError('STRATEGY_INTERACTION_TIME_DOMAIN')
+    automatic = (plan.selection.form == 'auto' and plan.selection.selection_mode
+                 and plan.selection.development_scope == 'independent')
     return _choose_exchange(seed, plan.selection, section.section_id, domains, start+length,
-        previous=previous, next_lead=next_lead, returning=section.function == 'return')
+        previous=previous, next_lead=next_lead, returning=section.function == 'return',
+        section=section if automatic else None)
 
 
 def _field_matching(pcs, candidates, rest_preferences):
@@ -1098,6 +1248,47 @@ def _reserve_field_attacks(plan, metric, fixed_slots, filler_intents):
         for index,slot in enumerate(slots)]
 
 
+def _reserve_role_entries(plan, windows, slots, intents):
+    """A preferred rest may not silence a moving line for its entire phrase.
+
+    Reserve after required field tones and contact decisions, before events.
+    Neither silence in the owner's material nor another player's part is free
+    time. Unison followers take their events from their own leader later.
+    """
+    if not intents or not windows:
+        return
+    from .ensemble_strategy import available
+    first = len(slots) - len(intents)
+    grid = {}
+    for i, slot in enumerate(slots):
+        grid.setdefault((slot.voice_id, slot.measure_index), []).append(i)
+    for w in windows:
+        start = w.start_measure if w.silent_measure is None else w.silent_measure + 1
+        indices = [i for m in range(start, w.end_measure + 1)
+                   for i in grid.get((w.voice_id, m), ())]
+        if any(not slots[i].rest for i in indices):
+            continue
+        optional = []
+        for i in indices:
+            if i < first:
+                continue
+            s, prefers_rest = intents[i-first]
+            if (prefers_rest and not s.rest and s.placement_id is None
+                    and s.required_sounding_pitch is None and s.required_pitch_class is None
+                    and available(plan, s.voice_id, s.measure_index, s.onset, s.duration)):
+                optional.append(i)
+        if optional:
+            # A role is the unit of the obligation. Do not let a bar with a
+            # finer partition win more often solely because it has more notes.
+            address = (plan.component_seed, plan.selection.selection_mode, 'role_entry',
+                       w.voice_id, w.start_measure, w.end_measure)
+            bars = tuple(sorted({slots[i].measure_index for i in optional}))
+            bar = _law_draw(*address, 'bar', values=bars)
+            at = _law_draw(*address, 'onset', bar,
+                           values=[i for i in optional if slots[i].measure_index == bar])
+            slots[at] = replace(slots[at], rest=False)
+
+
 def _law_draw(seed, mode, scope, episode, *address, values, costs=None):
     from .selection_law import draw, laws_for
     law = laws_for(mode or 'context_weighted', seed, scope, (episode,))[0]
@@ -1227,7 +1418,7 @@ def _contact_assignment_table(rows, bass_last):
     return pitches, lanes, ways
 
 
-def _free_contact(domains, *, bass_last, address, groups=None):
+def _free_contact(domains, *, bass_last, address, groups=None, reference=0):
     """Uniform over full legal tuples. Separate groups may double a pitch."""
     from math import prod
     from .rule_sampling import integer
@@ -1235,11 +1426,11 @@ def _free_contact(domains, *, bass_last, address, groups=None):
     # One disjoint stratum per lead, including pitches far from a preferred
     # register. Only the selected stratum needs its full unranking table.
     strata = []
-    for lead in sorted(set(domains[0])):
+    for lead in sorted(set(domains[reference])):
         tables = []
         for owners in groups:
-            rows = tuple((lead,) if i == 0 else tuple(n for n in domains[i]
-                if (0 not in owners or n != lead) and (lead-n) % 12 in (0,3,4,5,7,8,9))
+            rows = tuple((lead,) if i == reference else tuple(n for n in domains[i]
+                if (reference not in owners or n != lead) and (lead-n) % 12 in (0,3,4,5,7,8,9))
                 for i in owners)
             tables.append((rows, _contact_assignment_table(rows, bass_last)[2][0][-1]))
         count = prod(n for _, n in tables)
@@ -1326,7 +1517,7 @@ def _fretted_contact(seed, section, lines, previous, mode, setup, chord_voices):
     return a, choose([*key,a], lanes[a], weights=lanes[a].values())
 
 
-def _contact_vector(seed, section, lines, parts, voices, previous, mode):
+def _contact_vector(seed, section, lines, parts, voices, previous, mode, *, reference=0):
     """Chamber contacts follow the section selection law. Larger scores share an
     arrival and realize bounded instrumental groups conditioned on that pitch.
     Unisons between groups still have distinct performing owners.
@@ -1337,14 +1528,16 @@ def _contact_vector(seed, section, lines, parts, voices, previous, mode):
         from .selection_law import laws_for
         bass_last = len(parts) == 1 and len(lines) >= 3
         if mode and laws_for(mode, seed, 'joint_contact', (section.section_id,))[0] == 'free':
-            return _free_contact(admitted, bass_last=bass_last,
+            return _free_contact(admitted, bass_last=bass_last, reference=reference,
                 address=[MATERIAL_SEED_DOMAIN, seed, 'joint_contact', section.section_id])
-        choices = _chamber_contact_candidates(admitted, centers, bass_last=bass_last)
+        order = sorted(range(len(lines)), key=lambda i: i != reference)
+        vectors = _chamber_contact_candidates([admitted[i] for i in order],
+            [centers[i] for i in order], bass_last=bass_last)
+        inverse = [order.index(i) for i in range(len(lines))]
+        choices = [tuple(row[i] for i in inverse) for row in vectors]
         return _draw(seed, 'joint_contact', section.section_id, values=choices,
             costs=[sum(abs(p-q) for p,q in zip(row, previous)) for row in choices])
 
-    domains = [tuple(n for n in lane if abs(n-center) <= 3)
-               for lane, center in zip(admitted, centers, strict=True)]
     consonances = (0, 3, 4, 5, 7, 8, 9)
     from .instrument_registry import INSTRUMENTS
     part_by_id = {part.part_id: part for part in parts}
@@ -1357,26 +1550,36 @@ def _contact_vector(seed, section, lines, parts, voices, previous, mode):
               for start in range(0, len(members), 3)]
     from .selection_law import laws_for
     if mode and laws_for(mode, seed, 'joint_contact', (section.section_id,))[0] == 'free':
-        return _free_contact(admitted, bass_last=False, groups=groups,
+        return _free_contact(admitted, bass_last=False, groups=groups, reference=reference,
             address=[MATERIAL_SEED_DOMAIN, seed, 'joint_contact', section.section_id])
+    # A family group has at most three players. Test distinct-pitch
+    # feasibility by subset, and rank tuples only for the selected lead.
+    radius = _law_draw(seed, mode, 'arrival_spread', section.section_id,
+                       values=(3, 5, 7), costs=(0, 1, 3))
     feasible = {}
-    for lead in domains[0]:
-        by_group = []
-        for members in groups:
-            local = [(lead,) if i == 0 else tuple(n for n in domains[i] if (lead-n)%12 in consonances)
-                     for i in members]
-            rows = _rank_contact_vectors(local, [centers[i] for i in members])
-            if not rows:
-                break
-            by_group.append(rows)
-        else:
-            feasible[lead] = by_group
+    for distance in (radius, None):
+        domains = [tuple(n for n in lane if distance is None or abs(n-center) <= distance)
+                   for lane, center in zip(admitted, centers, strict=True)]
+        for lead in domains[reference]:
+            by_group = []
+            for members in groups:
+                local = [(lead,) if i == reference else tuple(n for n in domains[i] if (lead-n)%12 in consonances)
+                         for i in members]
+                if any(len(set().union(*subset)) < count for count in range(1,len(local)+1)
+                       for subset in combinations(local, count)):
+                    break
+                by_group.append(local)
+            else:
+                feasible[lead] = by_group
+        if feasible:
+            break
     if not feasible:
         raise ValueError('STRATEGY_SECTION_CONTACT_DOMAIN')
     lead = _law_draw(seed, mode, 'joint_contact', section.section_id, 'lead',
-        values=tuple(feasible), costs=[abs(n-previous[0]) for n in feasible])
+        values=tuple(feasible), costs=[abs(n-previous[reference]) for n in feasible])
     result = list(centers)
-    for members, rows in zip(groups, feasible[lead], strict=True):
+    for members, local in zip(groups, feasible[lead], strict=True):
+        rows = _rank_contact_vectors(local, [centers[i] for i in members])
         owners = tuple(lines[i].voice_id for i in members)
         choice = _law_draw(seed, mode, 'joint_contact', section.section_id, owners, values=rows,
             costs=[sum(abs(n-previous[i]) for i,n in zip(members,row)) for row in rows])
@@ -1407,8 +1610,14 @@ def _ensemble_field(seed, mode, episode, rows, previous, width):
     size = draw(law, address+['size'], tuple(groups),
         costs=[12 * abs(width-n) for n in groups])
     def cost(row):
-        isolated = sum(all(min((a-b)%12, (b-a)%12) > 2 for b in row if a != b) for a in row)
-        return (4 * isolated + (0 if previous is None else
+        # Counting EVERY isolated class as bad rewarded semitone clusters
+        # over triads. A sonority can contain both close steps and wide spans.
+        spectrum = {min((a-b)%12, (b-a)%12) for a,b in combinations(row,2)}
+        # A dyad has only one interval. Preserve its preference for a
+        # neighbouring tone, with no triadic spacing criterion.
+        spread = (2*int(min(spectrum)>2) + 4*int(max(spectrum)<3)
+                  + 2*max(0, len(row)-1-len(spectrum))) if len(row)>2 else 8*int(min(spectrum) > 2)
+        return (spread + (0 if previous is None else
             _field_motion(previous, row) + 8*int(row == previous)))
     return draw(law, address, groups[size], costs=[cost(row) for row in groups[size]])
 
@@ -1446,7 +1655,6 @@ def field_clock(plan, selection, *, voice_count=1):
     else:
         intent = _law_draw(seed, mode, 'field_clock', 'intent', values=(
             'static', 'developing') if longest >= 4 else ('static',))
-    requirements = field_requirements(plan.sections, plan.concert_fifths, selection)
     fields = []
     for run_index, run in enumerate(runs):
         start, stop = run[0].start_measure, run[-1].end_measure
@@ -1481,6 +1689,8 @@ def field_clock(plan, selection, *, voice_count=1):
             start += length
         span_material = []
         for start, stop in spans:
+            requirements = field_requirements(plan.sections, plan.concert_fifths, selection,
+                                              interval=(start, stop))
             required = set()
             for section in run:
                 if (start <= section.start_measure <= stop
@@ -1574,14 +1784,14 @@ def _arrival_span(seed, mode, section, bar, minimum):
                      costs=[int(4 * abs(d-goal)/start) for d in choices])
 
 
-def _ensemble_releases(plan, slots):
+def _ensemble_releases(plan, slots, *, response_bars=()):
     """Rest a subset of background lines before sampling any filler rhythm.
 
     Existing material, contacts, tie windows, technique states and unison
     authorities stay outside this domain. Re-entry is a real fresh attack.
     """
     mode = plan.selection.selection_mode
-    if (not mode or len(plan.lines) < 4 or plan.ensemble_rules or plan.selection.technique_state_plan
+    if (not mode or len(plan.lines) < 3 or plan.ensemble_rules or plan.selection.technique_state_plan
             or plan.selection.tuplet == 'triplet'):
         return set()
     occupied = {(s.voice_id, s.measure_index) for s in slots}
@@ -1603,6 +1813,10 @@ def _ensemble_releases(plan, slots):
                 prior = set()
                 continue
             limit = min(len(eligible), len(plan.lines)//2)
+            if m in response_bars:
+                # The donor is resting, and a held pedal is not a fresh
+                # entrance. Leave a moving support available for the handoff.
+                limit = min(limit, len(eligible)-1)
             preferred = 0 if section.function == 'return' else limit if section.function == 'introduction' else (limit+1)//2
             size = _law_draw(plan.component_seed, mode, 'orchestration', section.section_id, m, 'rests',
                 values=tuple(range(limit+1)), costs=[4*abs(n-preferred) for n in range(limit+1)])
@@ -1617,22 +1831,28 @@ def _ensemble_releases(plan, slots):
     return pauses
 
 
-def _filler_entry_phases(plan, metric, fixed, slots, minimum):
-    """Let one supporting player answer a shared pulse inside its time slot.
+def _filler_entry_phases(plan, metric, fixed, slots, minimum, *, supporting=()):
+    """Let supporting players answer a shared pulse inside their time slots.
 
     Choose the owner before the offset so a longer value has no extra votes.
     Contact, return, field witnesses, ties and exchanges are already reserved.
     Delaying a filler keeps its attack and its release, including at changes
-    of harmony. First downbeats and explicit tuplets retain their grid.
+    of harmony. Only unreserved supporting parts can yield a downbeat.
     """
     mode = plan.selection.selection_mode
-    if (not mode or len(plan.lines) < 2 or plan.selection.tuplet == 'triplet'
-            or plan.selection.development_scope != 'independent'):
+    if (not mode or len(plan.lines) < 2 or plan.selection.development_scope != 'independent'):
+        return slots
+    # Before reservation, an ordinary filler may be the only viable tuplet.
+    # Once the group exists, exclude its members rather than the whole piece.
+    if plan.selection.tuplet == 'triplet' and not any(s.tuplet_group for s in fixed):
         return slots
     windows = {(w.voice_id, m): w for w in plan.windows
                for m in range(w.start_measure, w.end_measure + 1)}
+    # In a duet the lower line can yield an attack without a third player
+    # carrying the meter. Preserve both the window entry and the resolution.
+    duet = len(plan.lines) == 2 and plan.selection.instrumental_polyphony
     pulse = {(m, begin) for m, measure in enumerate(metric, 1)
-             for begin, _ in measure.group_intervals if begin}
+             for begin, _ in measure.group_intervals if begin or supporting or duet}
     sounding = {}
     for slot in (*fixed, *slots):
         key = slot.measure_index, slot.onset
@@ -1641,14 +1861,21 @@ def _filler_entry_phases(plan, metric, fixed, slots, minimum):
     eligible = {}
     for index, slot in enumerate(slots):
         key = slot.measure_index, slot.onset
-        if (key not in pulse or slot.rest or len(sounding.get(key, ())) < 2
+        if (key not in pulse or slot.rest or slot.tuplet_group or len(sounding.get(key, ())) < 2
                 or slot.required_pitch_class is not None or slot.required_sounding_pitch is not None
                 or slot.placement_id is not None or slot.source_voice_id is not None
                 or slot.duration < 2 * minimum):
             continue
         w = windows.get((slot.voice_id, slot.measure_index))
-        if (not w or w.role in ('lead', 'response', 'bass_motion')
-                or w.activity in ('sustain', 'rearticulate')):
+        if not w or w.role == 'lead' or w.activity in ('sustain', 'rearticulate'):
+            continue
+        interior = duet and w.start_measure < slot.measure_index < w.end_measure
+        if not slot.onset and not interior and (
+                slot.voice_id not in supporting or len(sounding[key]) < 3):
+            continue
+        if w.role == 'response' and not (duet and slot.measure_index > w.start_measure):
+            continue
+        if w.role == 'bass_motion' and slot.voice_id not in supporting and not (duet and slot.onset):
             continue
         offsets = tuple(d for d in ORDINARY if minimum <= d <= slot.duration - minimum
                         and slot.duration - d in ORDINARY
@@ -1659,14 +1886,26 @@ def _filler_entry_phases(plan, metric, fixed, slots, minimum):
     delayed = {}
     for (bar, onset), choices in eligible.items():
         component = plan.component_seed, mode, 'ensemble_entry', bar, str(onset)
-        index = _law_draw(*component, 'owner', values=(None, *choices),
-                          costs=[len(sounding[bar, onset]), *([0] * len(choices))])
-        if index is None:
-            continue
-        slot = slots[index]
-        delayed[index] = _law_draw(*component, slot.voice_id, values=choices[index],
-            costs=[int(16 * abs(slot.duration - 2*d))
-                   + len(sounding.get((bar, onset+d), ())) for d in choices[index]])
+        density = len(sounding[bar, onset])
+        if supporting and density >= 3:
+            limit = min(len(choices), density // 3, 3)
+            count = _law_draw(*component, 'count', values=tuple(range(limit + 1)),
+                              costs=[(limit-i)*density for i in range(limit+1)])
+            owners = []
+            for i in range(count):
+                owner = _law_draw(*component, 'owner', i,
+                    values=tuple(j for j in choices if j not in owners))
+                owners.append(owner)
+        else:
+            index = _law_draw(*component, 'owner', values=(None, *choices),
+                              costs=[density, *([0] * len(choices))])
+            owners = [] if index is None else [index]
+        for index in owners:
+            slot = slots[index]
+            delayed[index] = _law_draw(*component, slot.voice_id, values=choices[index],
+                costs=[int(16 * abs(slot.duration - 2*d))
+                       + len(sounding.get((bar, onset+d), ())) for d in choices[index]])
+            sounding.setdefault((bar, onset+delayed[index]), set()).add(slot.voice_id)
     result = []
     for index, slot in enumerate(slots):
         if index in delayed:
@@ -1704,15 +1943,16 @@ def _window_activity(seed, mode, window, section, target, complexity, previous):
     if not mode or window.activity in ('sustain', 'rearticulate'):
         return window.activity
     palette = tuple(dict.fromkeys(complexity.activity_domain))
-    featured = window.role in ('lead','response')
+    role = 'rhythm' if isinstance(window, StrategyRhythmWindow) else window.role
+    featured = role in ('lead','response')
     active = target.interaction_mode in ('held_answer','delayed','handoff','overlap')
     preferred = ('spare' if not featured and section.function == 'introduction'
                  else 'flow' if featured and section.function == 'transition'
-                 else 'flow' if window.role == 'response' and section.function != 'return'
+                 else 'flow' if role == 'response' and section.function != 'return'
                  else 'spare' if active and not featured
-                 else 'punctuated' if window.role == 'counterline' else target.activity)
+                 else 'punctuated' if role in ('counterline','rhythm') else target.activity)
     return _law_draw(seed, mode, 'window_activity', section.section_id,
-        window.voice_id, window.start_measure, window.role, preferred, values=palette,
+        window.voice_id, window.start_measure, role, preferred, values=palette,
         costs=[3 * (a != preferred) + 2 * (a == previous)
                + max(complexity.activity_domain.count(v) for v in palette)
                - complexity.activity_domain.count(a) for a in palette])
@@ -1750,22 +1990,51 @@ def _activity_curve(seed, mode, window, exchange, complexity):
         window.start_measure, values=tuple(contours), costs=tuple(contours.values()))
 
 
-def _material_extent(seed, mode, section, bar, complexity, activity, minimum_span, parent):
+def _solo_entry(seed, mode, section, bar, harmonies, span, minimum):
+    """An opening silence can share the first pulse with the printed chord.
+
+    Choose an onset, not the number of ways to engrave its rest. The call
+    must fit as a whole in the available bar and still sound inside the
+    first harmony. Never move the start of the chord or a boundary slot.
+    """
+    group_end = bar.group_intervals[0][1]
+    stop = min((h.duration for h in harmonies if h.measure_index == 1 and not h.onset),
+               default=bar.duration)
+    starts = [Fraction()]
+    for length in (Fraction(1,16), Fraction(1,8), Fraction(3,16),
+                   Fraction(1,4), Fraction(3,8)):
+        if (minimum <= length <= group_end and length < stop
+                and length + span <= bar.duration
+                and (length / minimum).denominator == 1):
+            starts.append(length)
+    return _law_draw(seed, mode, 'solo_entrance', section.section_id, values=starts,
+                     costs=[0 if not at else 4 + int(at * 8) for at in starts])
+
+
+def _material_extent(seed, mode, section, bar, complexity, activity, minimum_span, parent,
+                     *, extended=False, subject=False):
     """A line may state a whole idea before its reply instead of one beat.
 
     Keep a whole half bar available for an immediate answer. Material counts
     are checked on the actual metric grid before a longer duration can win.
     """
-    choices = [minimum_span]
-    longer = bar.duration / 2
-    if longer > minimum_span and (longer * complexity.rhythm_unit).denominator == 1:
-        if parent is not None:
-            # Longer figures may return intact or supply a finite quotation.
-            # A shorter maximum must not exclude their feasible literal copy.
-            return longer
+    choices = [] if subject else [minimum_span]
+    spans = {bar.duration / 2}
+    if subject:
+        spans.add(minimum_span)
+    if extended:
+        spans.update(end for _, end in bar.group_intervals)
+    for longer in sorted(spans):
+        if (longer < minimum_span or longer == minimum_span and not subject
+                or (longer * complexity.rhythm_unit).denominator != 1):
+            continue
         _, _, feasible = _completion_problem(longer, complexity.rhythm_unit, activity)
-        if any(feasible(longer, n) for n in range(2, complexity.max_material_atoms + 1)):
+        if any(feasible(longer, n) for n in range(3 if subject else 2, complexity.max_material_atoms + 1)):
             choices.append(longer)
+    if not choices:
+        raise ValueError('STRATEGY_SUBJECT_RHYTHM_DOMAIN')
+    if parent is not None:
+        return max(choices)
     return _law_draw(seed, mode, 'motif_extent', section.section_id, values=choices,
         costs=[4*int(span == minimum_span and section.function == 'statement') for span in choices])
 
@@ -1786,19 +2055,85 @@ def _automatic_window_roles(plan, fields, start, end, *, sustain_activity):
     return roles
 
 
+def _entry_times(contact, lines):
+    return contact.entry_onsets or (contact.onset,) * len(lines)
+
+
+def _arrival_entries(seed, mode, contact, lines, length, slots, unit):
+    """Choose a joint or overlapping arrival after binding the real motives.
+
+    A reference player owns the final contact, possibly tied from before.
+    Earlier entries sustain through it.
+    Each choice is a single notatable duration and leaves all prior atoms
+    and their releases intact, even across a delayed imitation.
+    """
+    bar = contact.measure_index
+    span = length - contact.onset
+    releases = {}
+    for slot in slots:
+        if slot.measure_index == bar:
+            releases[slot.voice_id] = max(releases.get(slot.voice_id, Fraction()),
+                                          slot.onset + slot.duration)
+    profile = _law_draw(seed, mode, 'arrival_shape', bar,
+                        values=('joint', 'advance', 'layered'), costs=(7, 1, 0))
+    if profile == 'joint':
+        return contact
+    times = []
+    for line in lines:
+        release = releases.get(line.voice_id, Fraction())
+        choices = [contact.onset]
+        if line.voice_id != contact.reference_voice:
+            choices.extend(length-d for d in ORDINARY if span < d <= length/2
+                           and length-d >= release and ((contact.onset-length+d)/unit).denominator == 1)
+        times.append(_law_draw(seed, mode, 'arrival_entry', bar, line.voice_id,
+            values=choices, costs=[int(abs((contact.onset-t)/unit -
+                         (1 if profile == 'advance' else 2))*3) for t in choices]))
+    return replace(contact, entry_onsets=tuple(times)) if min(times)<contact.onset else contact
+
+
+def _arrival_map(plan):
+    return {(line.voice_id, c.measure_index, at): pitch for c in plan.contacts
+            for line, at, pitch in zip(plan.lines, _entry_times(c, plan.lines),
+                                       c.sounding_pitches, strict=True)}
+
+
 def _episode_slots(plan):
     """Only free moving attacks participate; locked and held owners stay intact."""
-    contacts = {(c.measure_index, c.onset) for c in plan.contacts}
+    contacts = _arrival_map(plan)
     line_ids = {line.voice_id for line in plan.lines}
     for slot in plan.rhythm_slots:
         if (slot.voice_id not in line_ids or slot.rest or slot.placement_id is not None
                 or slot.required_pitch_class is not None or slot.required_sounding_pitch is not None
-                or slot.source_voice_id is not None or (slot.measure_index, slot.onset) in contacts):
+                or slot.source_voice_id is not None or (slot.voice_id, slot.measure_index, slot.onset) in contacts):
             continue
         window = next(w for w in plan.windows if w.voice_id == slot.voice_id
             and w.start_measure <= slot.measure_index <= w.end_measure)
         if window.activity not in ('sustain', 'rearticulate'):
             yield slot
+
+
+def _release_links(slots):
+    """Join only adjacent notated slots. A rest or an omitted owner breaks history."""
+    previous, links = {}, {}
+    for slot in sorted(slots, key=lambda s:(s.voice_id,s.measure_index,s.onset)):
+        prior = previous.get(slot.voice_id)
+        if not slot.rest and prior is not None and not prior.rest and (
+                (prior.measure_index == slot.measure_index and
+                 prior.onset+prior.duration == slot.onset)
+                or (prior.measure_index+1 == slot.measure_index and not slot.onset)):
+            links[slot.voice_id,slot.measure_index,slot.onset] = (
+                prior.voice_id,prior.measure_index,prior.onset)
+        previous[slot.voice_id] = slot
+    return links
+
+
+def _cell_echo_cost(row, recent):
+    """Price a complete contour once, regardless of the number of legal anchors."""
+    if len(row) < 2:
+        return 0
+    stationary = sum(a == b for a,b in zip(row,row[1:]))
+    return (18 * stationary // (len(row)-1)
+            + 9 * sum(row == prior.rank_offsets for prior in recent[-2:]))
 
 
 def _episode_motion_cost(history, pitch):
@@ -1810,10 +2145,92 @@ def _episode_motion_cost(history, pitch):
         return 14 + 12 * int(len(history) > 1 and history[-1] == history[-2])
     previous = history[-1]-history[-2] if len(history) > 1 else 0
     recovery = abs(previous) >= 7 and (step*previous >= 0 or abs(step) > 3)
-    return 3*max(0, abs(step)-2) + 10*int(recovery)
+    alternating = len(history) >= 3 and history[-2] == pitch and history[-3] == history[-1]
+    return 3*max(0, abs(step)-2) + 10*int(recovery) + 8*int(alternating)
 
 
-def pitch_episodes(plan, *, shared_courses=False):
+def _chord_partners(line, pitch, field, setup, harmonies=()):
+    """A chord's top and lower note have to fit different actual courses."""
+    legal = tuple(n for n in _lower_members(line, pitch, field)
+                  if all(n % 12 in h.pitch_classes for h in harmonies))
+    if setup is None:
+        return legal
+    def positions(midi):
+        return {i for i, opened in enumerate(setup['open_midi'])
+                if 0 <= midi - opened - setup['capo_fret'] <= setup['max_fret']}
+    upper = positions(pitch)
+    return tuple(n for n in legal if any(a != b for a in upper for b in positions(n)))
+
+
+def _placed_tone(plan, placement, material, index):
+    atom = performed_atoms(material, placement)[index]
+    domain = placement_domain(plan, placement)
+    return domain[placement.anchor_rank + atom.rank_offset], atom.emphasis
+
+
+def _reserved_lines(plan):
+    """Already fixed incoming/outgoing notes, before filling free episodes."""
+    fixed = _arrival_map(plan)
+    placements = {p.placement_id: p for p in plan.placements}
+    materials = {m.material_id: m for m in plan.materials}
+    for slot in plan.rhythm_slots:
+        if slot.rest or slot.placement_id is None:
+            continue
+        p = placements[slot.placement_id]
+        pitch, _ = _placed_tone(plan, p, materials[p.material_id], slot.atom_index)
+        fixed[slot.voice_id, slot.measure_index, slot.onset] = pitch
+    return {k: (pitch,) for k, pitch in fixed.items()}
+
+
+def _independent_ranks(slots, domains, ranks, links, following, releases, partner,
+                       law, address, *, independent):
+    from .phrase_tones import line_path
+    from .selection_law import draw
+    keys = [(s.voice_id, s.measure_index, s.onset) for s in slots]
+    values = []
+    first = 0
+    while first < len(keys):
+        stop = first+1
+        while stop < len(keys):
+            a, b = slots[stop-1:stop+1]
+            contiguous = (links.get(keys[stop]) == keys[stop-1] if independent else
+                          a.measure_index == b.measure_index and a.onset+a.duration == b.onset)
+            if not contiguous:
+                break
+            stop += 1
+
+        history = list(releases.get(links.get(keys[first]), ())) if not first or following else []
+        selected = None
+        if following:
+            upper = releases.get(following.get(keys[stop-1]))
+            directions = []
+            for k in keys[first:stop]:
+                other = (partner, *k[1:])
+                prior = links.get(other)
+                # Only price actual synchronous motion. Never copy a missing
+                # part, follow a rest or compare unrelated time intervals.
+                direction = 0
+                if (prior in releases and other in releases and prior[1:] == links.get(k, ())[1:]):
+                    direction = releases[other][-1] - releases[prior][-1]
+                directions.append(direction)
+            layers = tuple(tuple(domains[j][i] for i in ranks[j]) for j in range(first, stop))
+            selected = line_path(layers, left=history[-1] if history else None,
+                right=upper[-1] if upper else None, partner=directions, law=law,
+                address=[*address, 'run', first])
+        if selected is not None:
+            values.extend(domains[j].index(midi) for j, midi in enumerate(selected, first))
+        else:
+            for j in range(first, stop):
+                costs = [_episode_motion_cost(history, domains[j][i]) for i in ranks[j]]
+                rank = draw(law, address+(['rank', j] if j else ['anchor']), ranks[j],
+                            costs=costs if j or history else None)
+                values.append(rank)
+                history.append(domains[j][rank])
+        first = stop
+    return values[0], tuple(i-values[0] for i in values)
+
+
+def pitch_episodes(plan, *, shared_courses=False, string_setups=()):
     """Finite material projections and independent contours before events.
 
     The existing material DAG owns exact call/response rhythms. These episodes
@@ -1842,6 +2259,18 @@ def pitch_episodes(plan, *, shared_courses=False):
     featured = {row.section_id: row.leader_voice_id for row in plan.interactions or ()}
     earlier_leads = {}
     mode = plan.selection.selection_mode or 'context_weighted'
+    independent = plan.selection.development_scope == 'independent'
+    links = _release_links(plan.rhythm_slots) if independent else {}
+    joining = (independent and plan.selection.strategy == 'line_first'
+               and plan.selection.form == 'auto' and plan.contacts
+               and all(c.reference_voice is not None for c in plan.contacts)
+               and not any(l.allowed_pitches is not None for l in plan.lines))
+    following = {v: k for k, v in links.items()} if joining else {}
+    releases = _reserved_lines(plan) if joining else {}
+    def previous_line(s):
+        return releases.get(links.get((s.voice_id,s.measure_index,s.onset)), ())
+    setups = {v.voice_id: setup for setup in string_setups for v in plan.topology.voices
+              if v.part_id == setup['part_id']}
     for (voice, section_id, _, _, _), slots in sorted(groups.items(),
             key=lambda row: index_by_section[row[0][1]]):
         section = plan.sections[index_by_section[section_id]]
@@ -1853,6 +2282,7 @@ def pitch_episodes(plan, *, shared_courses=False):
         cursor = 0
         while cursor < len(slots):
             first = slots[cursor]
+            approach = previous_line(first)
             identity = f'episode_{voice}_{first.measure_index}_{first.onset.numerator}_{first.onset.denominator}'
             law = laws_for(mode, plan.component_seed, 'pitch_episode', (identity,))[0]
             address = [MATERIAL_SEED_DOMAIN, plan.component_seed, 'pitch_episode', identity]
@@ -1862,6 +2292,24 @@ def pitch_episodes(plan, *, shared_courses=False):
                 s.measure_index, s.onset, 0)) for s in pending)
             if any(not domain for domain in domains):
                 raise ValueError('STRATEGY_EPISODE_EMPTY_DOMAIN')
+            # Project hard constraints onto original rank indices. Removing
+            # pitches from the underlying scale would change every quotation.
+            ranks = [tuple(range(len(d))) for d in domains]
+            if (shared_courses and voice in setups and voice in plan.chord_voices
+                    and any(t.section_id == section_id and t.vertical_mode == 'chord'
+                            for t in plan.section_targets)):
+                line = next(x for x in plan.lines if x.voice_id == voice)
+                for j, slot in enumerate(pending):
+                    field = next((f for f in plan.fields if f.start_measure <= slot.measure_index <= f.end_measure), None)
+                    harmonies = tuple(h for h in plan.harmonic_intervals or () if h.measure_index == slot.measure_index
+                                      and h.onset <= slot.onset < h.onset + h.duration)
+                    ranks[j] = tuple(i for i in ranks[j] if _chord_partners(
+                        line, domains[j][i], field, setups[voice], harmonies))
+                    if not ranks[j]:
+                        raise ValueError('STRATEGY_CHORD_STRING_RESOURCE_DOMAIN_EMPTY')
+            def legal_anchors(offsets):
+                return tuple(i for i in ranks[0]
+                             if all(i+d in valid for d, valid in zip(offsets, ranks)))
             # Keep one representation per exact finite contour. Provenance
             # duplicates must not multiply a musical candidate's probability.
             patterns = {}
@@ -1872,8 +2320,7 @@ def pitch_episodes(plan, *, shared_courses=False):
                     for operation in ('identity', 'inversion', 'retrograde'):
                         ordered = tuple(reversed(raw)) if operation == 'retrograde' else raw
                         offsets = tuple(((-1 if operation == 'inversion' else 1)*(n-ordered[0])) for n in ordered)
-                        anchors = tuple(a for a in range(len(domains[0]))
-                            if all(0 <= a+n < len(domain) for n, domain in zip(offsets, domains)))
+                        anchors = legal_anchors(offsets)
                         if anchors:
                             patterns.setdefault(offsets, ('material', material.material_id, None, indices, operation, anchors))
             quotes = {}
@@ -1885,8 +2332,7 @@ def pitch_episodes(plan, *, shared_courses=False):
                     offsets = tuple((n-row[0]) * (-1 if op == 'inversion' else 1) for n in row)
                     if offsets in patterns:
                         continue
-                    anchors = tuple(a for a in range(len(domains[0]))
-                        if all(0 <= a+n < len(domain) for n, domain in zip(offsets, domains)))
+                    anchors = legal_anchors(offsets)
                     if anchors:
                         quotes[offsets] = prior.episode_id
                         patterns[offsets] = ('return', None, prior.episode_id, (), op, anchors)
@@ -1894,39 +2340,33 @@ def pitch_episodes(plan, *, shared_courses=False):
                 offsets = prior.rank_offsets
                 if len(offsets) > len(pending):
                     continue
-                anchors = tuple(a for a in range(len(domains[0]))
-                    if all(0 <= a+n < len(domain) for n, domain in zip(offsets, domains)))
+                anchors = legal_anchors(offsets)
                 if anchors:
                     patterns.setdefault(offsets, ('return', None, prior.episode_id, (), 'identity', anchors))
             relation = draw(law, address+['relation'], ('derived', 'independent'))
             if relation == 'derived' and patterns:
                 offsets = draw(law, address+['contour'], tuple(patterns),
                     costs=[int(len(row) == 1)*4 + 6*int(bool(quotes) and row not in quotes)
+                           + (_cell_echo_cost(row, earlier_by_voice.get(voice,())) if independent else 0)
                            for row in patterns])
                 relation, material_id, source_id, indices, operation, anchors = patterns[offsets]
                 length = len(offsets)
                 centers = tuple(next(w.center for w in plan.windows if w.voice_id == voice
                     and w.start_measure <= slot.measure_index <= w.end_measure) for slot in pending[:length])
-                anchor = draw(law, address+['anchor'], anchors, costs=[sum(
+                anchor = draw(law, address+['anchor'], anchors, costs=[
+                    _episode_motion_cost(approach,domains[0][a]) + sum(
                     abs(domain[a+offset]-center) for domain, offset, center in zip(domains, offsets, centers)) for a in anchors])
             else:
                 relation, material_id, source_id, indices, operation = 'independent', None, None, (), 'identity'
                 length = draw(law, address+['length'], tuple(range(1, len(pending)+1)))
-                # Each independent attack owns its full local register.
-                # A later narrow window cannot truncate an earlier domain.
-                anchor = draw(law, address+['anchor'], tuple(range(len(domains[0]))))
-                offsets = (0,)
-                history = [domains[0][anchor]]
-                for index in range(1, length):
-                    before, slot = pending[index-1], pending[index]
-                    if (before.measure_index != slot.measure_index
-                            or before.onset+before.duration != slot.onset):
-                        history.clear()  # don't infer motion across omitted attacks
-                    allowed = tuple(range(-anchor, len(domains[index])-anchor))
-                    offset = draw(law, address+['rank', index], allowed,
-                        costs=[_episode_motion_cost(history, p) for p in domains[index]])
-                    history.append(domains[index][anchor+offset])
-                    offsets += (offset,)
+                lead = featured.get(section_id)
+                anchor, offsets = _independent_ranks(pending[:length], domains, ranks, links,
+                    following, releases, lead if lead != voice else None, law, address,
+                    independent=independent)
+            if independent:
+                for actual, domain, delta in zip(pending[:length],domains[:length],offsets,strict=True):
+                    releases[voice,actual.measure_index,actual.onset] = (
+                        *previous_line(actual)[-2:], domain[anchor+delta])
             episodes.append(StrategyPitchEpisode(identity, voice, section_id, relation,
                 material_id, source_id, indices, operation, offsets, anchor,
                 tuple(StrategyEpisodeMember(s.measure_index, s.onset) for s in pending[:length]), law))
@@ -1948,7 +2388,8 @@ def plan(selection, seed, count, voices, parts, *, meter, pitch_domains=None, co
     from .instrument_registry import MAX_ENSEMBLE_PARTS
     from .instrument_resources import selected as shared_selected, plan_resources, role_domains, ALGORITHM as RESOURCE_ALGORITHM
     shared = shared_selected(selection)
-    if type(count) is not int or not 8 <= count <= 32 or not 1 <= len(voices) <= (MAX_ENSEMBLE_PARTS if shared else 6):
+    from .instrumental_strategy import frame_limit
+    if type(count) is not int or not 8 <= count <= frame_limit(selection) or not 1 <= len(voices) <= (MAX_ENSEMBLE_PARTS if shared else 6):
         raise ValueError('PROCEDURAL_STRATEGY_FRAME')
     groups = normalize_groups(meter, selection['beat_groups'])
     percussion = tuple(v for v in voices if next(p for p in parts if p.part_id == v.part_id).sound_kind != 'pitched')
@@ -1960,9 +2401,23 @@ def plan(selection, seed, count, voices, parts, *, meter, pitch_domains=None, co
     from .music_complexity import for_difficulty
     complexity = for_difficulty(selection['difficulty'])
     independent = selection.get('development_scope') == 'independent'
-    sections = _sections(_structure_seed(seed, selection, parts, voices),
+    structure = _structure_seed(seed, selection, parts, voices)
+    arc = None
+    long_line = (independent and count >= 16 and selection['form']=='auto'
+            and selection['strategy']=='line_first' and selection.get('selection_mode')
+            and complexity.category!='simple' and not selection.get('phrase_interaction')
+            and not selection.get('meter_timeline') and not selection.get('meter_timeline_auto')
+            and not string_setups and ensemble_context is None
+            and Fraction(*meter) * complexity.rhythm_unit >= 6
+            and (Fraction(*meter) * complexity.rhythm_unit) % 2 == 0)
+    if long_line:
+        # Choose continuity separately from note density. A freely unfolding
+        # piece, including a single section, is still a possible outcome.
+        arc = _law_draw(structure, selection['selection_mode'], 'structure','continuity',
+                        values=(None,'recall','develop','relay'),costs=(4,1,0,2))
+    sections = _sections(structure,
         count, selection['form'], complexity, independent=independent,
-        mode=selection.get('selection_mode'),
+        mode=selection.get('selection_mode'), arc=arc,
         minimum_sections=2 if selection['strategy'] == 'section_sequence'
             or selection.get('meter_timeline_auto') else 1)
     lines = []
@@ -2028,10 +2483,22 @@ def plan(selection, seed, count, voices, parts, *, meter, pitch_domains=None, co
     degree = int(selection['difficulty'][1])
     unit = complexity.rhythm_unit
     windows, targets, leadership = [], [], []
+    layered = independent and picked.selection_mode is not None and picked.form == 'auto'
+    moving = ()
+    previous_roles = {}
+    if layered:
+        from .development_arc import moving_players, pacing
+        from .selection_law import draw, laws_for
     from .instrument_techniques import planned_shared_states, planned_state_at
     state_rows = planned_shared_states(selection, seed,
         [dict(start_measure=s.start_measure) for s in sections],
         [dict(part_id=p.part_id, instrument_id=p.instrument_id) for p in parts])
+    contacts = []
+    previous_contact = tuple(line.center for line in lines)
+    independent_contact = (independent and len(lines) >= 3 and len(parts) > 1
+                           and not base.ensemble_rules and not string_setups and not state_rows)
+    linked_lines = (layered and independent_contact and picked.strategy == 'line_first'
+                    and not any(l.allowed_pitches is not None for l in lines))
     for si, section in enumerate(sections):
         lead_domain = tuple(i for i,line in enumerate(lines) if ensemble_owner.available(base,line.voice_id,section.start_measure,Fraction(0),metric[section.start_measure-1].duration))
         if not lead_domain: raise ValueError("ENSEMBLE_STRATEGY_NO_MATERIAL_LEADER")
@@ -2052,18 +2519,62 @@ def plan(selection, seed, count, voices, parts, *, meter, pitch_domains=None, co
                 lead_domain = tuple(i for i in lead_domain if i != leadership[-1][0])
             leader = _draw(seed, 'section_leader', section.section_id, values=lead_domain)
         opening = selection.get('phrase_interaction') if si == 0 else None
-        responding = len(eligible_leads) > 1 and (opening is not None or _draw(
-            seed, 'section_response_selected', section.section_id, values=complexity.response_domain))
+        if layered:
+            law, = laws_for(picked.selection_mode, seed, 'section_intent', (section.section_id,))
+            decision = [MATERIAL_SEED_DOMAIN, seed, 'section_intent', section.section_id]
+            activity = pacing(law, [*decision, 'activity'], section.function,
+                              complexity.activity_domain, targets[-1].activity if targets else None)
+            moving = moving_players(law, decision, leader, eligible_leads,
+                                    activity=activity, previous=moving)
+            responding = len(eligible_leads) > 1 and (opening is not None or draw(
+                law, [*decision, 'response'], (False, True),
+                weights=[complexity.response_domain.count(flag) for flag in (False, True)],
+                costs=(4 if section.function in ('transition', 'development') else 0,
+                       4 if section.function == 'introduction' else 0)))
+        else:
+            responding = len(eligible_leads) > 1 and (opening is not None or _draw(
+                seed, 'section_response_selected', section.section_id, values=complexity.response_domain))
+            activity = _draw(seed, 'section_target', section.section_id, 'activity', values=complexity.activity_domain)
         leadership.append((leader, responding))
-        activity = _draw(seed, 'section_target', section.section_id, 'activity', values=complexity.activity_domain)
         vertical = (_draw(seed, 'section_target', section.section_id, 'vertical', values=('line', 'chord'))
             if chord_voices and degree >= 3 else 'line')
         targets.append(StrategySectionTarget(section.section_id, activity, vertical, 'solo', 2,
             complexity.ordinary_minimum if responding else Fraction(0)))
+        # Resolve the joint pitch vector once. The last register window of
+        # each line must be able to reach its own arrival, not a pitch near
+        # an unrelated, global register preference.
+        contact = None
+        if ((section.pitch_authority == 'line_first' if instrumental
+             else picked.strategy == 'line_first') and not (base.harmonic_intervals and any(
+                 a.section_id == section.section_id for a, _ in boundary_owner.transitions(sections)))):
+            reference = leader if independent_contact else 0
+            if len(lines) == 2 and len(parts) == 1 and string_setups:
+                vector = _fretted_contact(seed, section, lines, previous_contact, picked.selection_mode,
+                    string_setups[0], chord_voices if vertical == 'chord' else ())
+            else:
+                vector = _contact_vector(seed, section, lines, parts, voices, previous_contact,
+                                         picked.selection_mode, reference=reference)
+            last = metric[section.end_measure-1]
+            span = _arrival_span(seed, picked.selection_mode, section, last,
+                                 complexity.ordinary_minimum)
+            contact = StrategyContact(section.end_measure, last.duration - span, vector,
+                reference_voice=lines[reference].voice_id if independent_contact else None)
+            contacts.append(contact)
+            previous_contact = vector
         for i, line in enumerate(lines):
             start, wi = section.start_measure, 0
             while start <= section.end_measure:
-                length = _draw(seed, 'phrase_length', section.section_id, line.voice_id, wi, values=(2, 3, 4))
+                remaining = section.end_measure - start + 1
+                if independent and picked.form == 'auto':
+                    # Distinct actual windows, including an extended answer.
+                    # Avoid duplicating truncated endings in the draw.
+                    from .material_pulses import window_lengths
+                    options = window_lengths(remaining)
+                    length = _law_draw(seed, picked.selection_mode, 'window_extent',
+                        section.section_id, line.voice_id, wi, values=options,
+                        costs=[abs(n - (5 if i == leader else 3)) for n in options])
+                else:
+                    length = _draw(seed, 'phrase_length', section.section_id, line.voice_id, wi, values=(2, 3, 4))
                 end = min(section.end_measure, start + length - 1)
                 sustain_activity = 'sustain'
                 if shared:
@@ -2071,14 +2582,36 @@ def plan(selection, seed, count, voices, parts, *, meter, pitch_domains=None, co
                     if (resource.family == 'struck_pitched' or resource.family == 'bowed'
                             and planned_state_at(state_rows, resource.part_id, 'bowing_mode', start) == 'pizzicato'):
                         sustain_activity = 'rearticulate'
-                role = 'lead' if wi == 0 and i == leader else (
-                    _draw(seed, 'phrase_role', section.section_id, line.voice_id, wi,
-                        values=_automatic_window_roles(base, fields, start, end,
-                            sustain_activity=sustain_activity)))
+                allowed = _automatic_window_roles(base, fields, start, end,
+                                                  sustain_activity=sustain_activity)
+                if wi == 0 and i == leader:
+                    role = 'lead'
+                elif layered:
+                    # Entry texture is joint. Later windows may independently
+                    # exchange motion and held support, even before a boundary.
+                    if wi == 0:
+                        subset = tuple(r for r in allowed if
+                                       (r in ('counterline', 'bass_motion')) == (i in moving))
+                        allowed = subset or allowed
+                    previous = previous_roles.get(i)
+                    is_bass = pitched[i].role == 'bass'
+                    role = _law_draw(seed, picked.selection_mode, 'phrase_role',
+                        section.section_id, line.voice_id, wi, values=allowed,
+                        costs=[5*int(r == previous) +
+                               7*int(r in ('bass_motion', 'pedal') and not is_bass) +
+                               3*int(r == 'counterline' and is_bass)
+                               for r in allowed])
+                else:
+                    role = _draw(seed, 'phrase_role', section.section_id, line.voice_id, wi,
+                                 values=allowed)
+                previous_roles[i] = role
                 activity_name = sustain_activity if role in ('sustain', 'pedal') else activity
-                center_domain = _register_candidates(line)
+                arrival = _window_goal(picked, line, contact, end, i)
+                center_domain = _phrase_centers(line, arrival)
                 center = _law_draw(seed, picked.selection_mode, 'phrase_register', section.section_id,
-                    line.voice_id, wi, values=center_domain, costs=[abs(n-line.center) for n in center_domain])
+                    line.voice_id, wi, values=center_domain, costs=[
+                        abs(n-line.center) + (abs(n-arrival) if arrival is not None else 0)
+                        for n in center_domain])
                 windows.append(StrategyWindow(line.voice_id, start, end, role, center, (0, 1),
                     activity_name, unit, None, lines[leader].voice_id if role == 'response' else line.voice_id))
                 start, wi = end + 1, wi + 1
@@ -2109,46 +2642,59 @@ def plan(selection, seed, count, voices, parts, *, meter, pitch_domains=None, co
                 pcs=chosen
                 op='establish' if not fields else 'hold' if set(pcs)==set(fields[-1].pitch_classes) else 'replace'
             fields.append(StrategyField(section.start_measure, section.end_measure, pcs, op, None))
-    contacts = []
-    if selection['strategy'] == 'line_first' or instrumental and any(s.pitch_authority == 'line_first' for s in sections):
-        previous = tuple(l.center for l in lines)
-        for section in sections:
-            if instrumental and section.pitch_authority != 'line_first': continue
-            if base.harmonic_intervals and any(a.section_id==section.section_id for a,b in boundary_owner.transitions(sections)):
-                continue  # The pre-event boundary obligation owns this arrival.
-            if len(lines) == 2 and len(parts) == 1 and string_setups:
-                target = next(t for t in targets if t.section_id == section.section_id)
-                vector = _fretted_contact(seed, section, lines, previous, picked.selection_mode,
-                    string_setups[0], chord_voices if target.vertical_mode == 'chord' else ())
-            else:
-                vector = _contact_vector(seed, section, lines, parts, voices, previous, picked.selection_mode)
-            contact_duration = _arrival_span(seed, picked.selection_mode, section,
-                metric[section.end_measure - 1], complexity.ordinary_minimum)
-            onset = metric[section.end_measure - 1].duration - contact_duration
-            contacts.append(StrategyContact(section.end_measure, onset, vector))
-            previous = vector
     base = replace(base, fields=tuple(fields), field_intent=field_intent,
         contacts=tuple(contacts), windows=tuple(windows), section_targets=tuple(targets))
     boundaries,boundary_slots=boundary_owner.reserve(base,metric,voices,parts)
     if base.harmonic_intervals:base=replace(base,boundaries=boundaries)
     materials, placements, interactions, forced_rests = [], [], [], []
+    material_entries = []
+    # Any fresh subject quoted across an intervening section needs to
+    # fit the shortest answering section. A half-bar fits even when the
+    # target has only two measures. Preserve its rests as well as attacks.
+    subjects, whole_targets = set(), set()
+    if arc is not None:
+        subjects = {s.reference for j,s in enumerate(sections)
+                    if s.reference is not None and s.reference+1<j
+                    and sections[s.reference].reference is None}
+        whole_targets = {j for j,s in enumerate(sections) if s.reference in subjects
+                         and s.transformation in ('identity','inversion')}
+    elif long_line:
+        # The ordinary form did not reserve an arc. It can still draw an
+        # earlier source. Keep that first long reference audible too.
+        from .development_arc import first_distant_calls
+        natural = first_distant_calls(sections)
+        subjects.update(natural)
+        whole_targets.update(natural.values())
     for si, section in enumerate(sections):
         leader, responding = leadership[si]
         target = targets[si]
         first_metric = metric[section.start_measure - 1]
         maximum = first_metric.duration / 2 if complexity.category == 'simple' else min(
             first_metric.duration / 2, first_metric.group_intervals[0][1])
-        if (independent and picked.form == 'auto' and picked.strategy == 'line_first'
+        if (independent and picked.form == 'auto' and section.pitch_authority == 'line_first'
                 and not timeline and (si or not picked.phrase_interaction) and not base.ensemble_rules):
+            extended = (not string_setups and not base.harmonic_intervals
+                        and section.end_measure-section.start_measure >= 2
+                        and complexity.category != 'simple')
             maximum = _material_extent(seed, picked.selection_mode, section, first_metric,
                 complexity, target.activity, maximum,
-                materials[section.reference] if section.reference is not None else None)
+                materials[section.reference] if section.reference is not None else None,
+                extended=extended and si not in subjects, subject=si in subjects)
         # Very short declared meters can require a finer exact motif grid;
         # otherwise two ordinary attacks fit without gratuitous subdivisions.
         material_unit = unit
         while Fraction(2, material_unit) > maximum and material_unit < 32:
             material_unit *= 2
         entry = boundary_owner.entry_offset(base, section, metric)
+        if (si == 0 and not entry and len(lines) == 1 and base.harmonic_intervals
+                and picked.form == 'auto' and picked.selection_mode
+                and not picked.phrase_interaction and not picked.technique_state_plan
+                and not string_setups and not percussion and not base.ensemble_rules
+                and not timeline and not any(slot.measure_index == 1 for slot in boundary_slots)):
+            entry = _solo_entry(seed, picked.selection_mode, section, first_metric,
+                                base.harmonic_intervals, maximum, complexity.ordinary_minimum)
+            if entry:
+                forced_rests.append((lines[leader].voice_id, Fraction(), entry))
         opening = selection.get('phrase_interaction') if si == 0 else None
         responders = tuple(l.voice_id for i, l in enumerate(lines) if i != leader
             and ensemble_owner.independent(base, l.voice_id, section.start_measure)) if responding or opening else ()
@@ -2162,9 +2708,18 @@ def plan(selection, seed, count, voices, parts, *, meter, pitch_domains=None, co
             final_lengths = None
             if si == 0 and selection.get('phrase_interaction') == 'held_answer':
                 final_lengths = _held_final_lengths(maximum, first_metric.duration - entry)
+            if si in subjects:
+                for j,other in enumerate(sections):
+                    if other.reference==si:
+                        dest = lines[leadership[j][0]].voice_id
+                        capacity = min(capacity, _material_capacity(base,dest,other,
+                            boundary_owner.entry_offset(base,other,metric)))
+                if capacity < 2:
+                    raise ValueError('STRATEGY_SUBJECT_REGISTER_DOMAIN')
             material = _fresh_material(seed, section, maximum, material_unit, target.activity,
                 min(4, capacity - 1), max_atoms=complexity.max_material_atoms, final_lengths=final_lengths,
-                mode=picked.selection_mode, independent=independent)
+                mode=picked.selection_mode, independent=independent, subject=si in subjects,
+                moving_call=(linked_lines and responding and not opening))
         else:
             try:
                 parent = materials[section.reference]
@@ -2172,10 +2727,13 @@ def plan(selection, seed, count, voices, parts, *, meter, pitch_domains=None, co
                 # contour. Other developments can quote and recombine.
                 literal = (picked.selection_mode and section.function == 'return'
                     and section.transformation == 'identity' and sum(a.duration for a in parent.atoms) <= maximum)
+                whole = si in whole_targets
                 material = _derived_material(seed, section, parent, maximum,
-                    partial=not literal and (selection['form'] == 'auto' or section.transformation != 'identity'), earlier=tuple(materials),
+                    partial=not (literal or whole) and (selection['form'] == 'auto' or section.transformation != 'identity'),
+                    vary_time=whole and section.transformation=='inversion', earlier=tuple(materials),
                     minimum=Fraction(1, material_unit),
-                    source_metric=metric[sections[section.reference].start_measure - 1], target_metric=first_metric)
+                    source_metric=metric[sections[section.reference].start_measure - 1], target_metric=first_metric,
+                    source_onset=material_entries[section.reference])
             except ValueError as error:
                 if str(error) == 'STRATEGY_MATERIAL_REFERENCE_TIME_DOMAIN':
                     from json import dumps
@@ -2184,12 +2742,16 @@ def plan(selection, seed, count, voices, parts, *, meter, pitch_domains=None, co
                         sort_keys=True, separators=(',', ':')))
                 raise
         materials.append(material)
+        material_entries.append(entry)
         base = replace(base, materials=tuple(materials))
+        courses = {v.voice_id: setup for setup in string_setups for v in pitched
+                   if v.part_id == setup['part_id'] and v.voice_id in chord_voices
+                   and target.vertical_mode == 'chord'}
         base = _fit_material_windows(seed, base, material, lines[leader].voice_id, responders,
-                                     section, entry)
+                                     section, entry, courses=courses, metric=metric)
         windows = list(base.windows)
         call = _place(seed, base, material, lines[leader].voice_id, section.start_measure,
-            entry, 'call_' + section.section_id, metric)
+            entry, 'call_' + section.section_id, metric, courses=courses)
         placements.append(call)
         response = None
         returned = None
@@ -2198,18 +2760,18 @@ def plan(selection, seed, count, voices, parts, *, meter, pitch_domains=None, co
         if opening:
             part_by_voice = {v.voice_id: v.part_id for v in voices}
             call, response, kind, silences, arrival_function = _opening_dialogue(seed, base,
-                section, material, call, responders, opening, metric, prefix, boundary_slots, part_by_voice)
+                section, material, call, responders, opening, metric, prefix, boundary_slots, part_by_voice, courses=courses)
             placements[-1] = call
             placements.append(response)
             forced_rests.extend(silences)
             if kind != 'ostinato':
-                returned = _phrase_return(seed, base, section, material, call, response, metric, prefix, boundary_slots)
+                returned = _phrase_return(seed, base, section, material, call, response, metric, prefix, boundary_slots, courses=courses)
                 if returned is not None:
                     placements.append(returned)
         elif responding:
             call, response, kind, silences, arrival_function = _material_exchange(seed, base,
                 section, material, call, responders, metric, prefix, complexity, boundary_slots,
-                previous=interactions[-1] if interactions else None,
+                courses=courses, previous=interactions[-1] if interactions else None,
                 next_lead=lines[leadership[si+1][0]].voice_id if si+1 < len(sections) else None)
             placements.append(response)
             forced_rests.extend(silences)
@@ -2218,7 +2780,7 @@ def plan(selection, seed, count, voices, parts, *, meter, pitch_domains=None, co
                 and _law_draw(seed, picked.selection_mode, 'late_reentry', section.section_id,
                     values=(False, True), costs=(4*int(section.function == 'return'), int(not responding)))):
             returned = _phrase_return(seed, base, section, material, call, response, metric, prefix,
-                                      boundary_slots, later=True)
+                                      boundary_slots, later=True, courses=courses)
             if returned is not None:
                 placements.append(returned)
         if response is not None and response.voice_id != call.voice_id:
@@ -2264,16 +2826,25 @@ def plan(selection, seed, count, voices, parts, *, meter, pitch_domains=None, co
                 slots.append(StrategyRhythmSlot(voice_id, bar, onset, duration, True))
                 onset += duration
                 cursor += duration
-    for contact in contacts:
-        for line in lines:
-            slots.append(StrategyRhythmSlot(line.voice_id, contact.measure_index, contact.onset,
-                metric[contact.measure_index - 1].duration - contact.onset, False))
+    for ci, contact in enumerate(contacts):
+        length = metric[contact.measure_index - 1].duration
+        if contact.reference_voice and contact.measure_index < count:
+            contacts[ci] = contact = _arrival_entries(seed, picked.selection_mode, contact,
+                lines, length, slots, complexity.ordinary_minimum)
+        for line, at in zip(lines, _entry_times(contact, lines), strict=True):
+            slots.append(StrategyRhythmSlot(line.voice_id, contact.measure_index, at,
+                length - at, False))
+    base = replace(base, contacts=tuple(contacts))
     slots = ensemble_owner.reserve_rests(base, metric, slots)
     _reserve_breaths(base, slots, metric, prefix, complexity.ordinary_minimum)
     windows = _field_entry_windows(base, metric, slots)
     if windows != base.windows:
         base = replace(base, windows=windows)
-    pauses = _ensemble_releases(base, slots)
+    response_bars = set()
+    if independent and picked.form == 'auto':
+        response_bars = {m for exchange in interactions if exchange.timing_kind == 'delayed'
+                         for m in range(exchange.call_measure+1, exchange.response_measure+1)}
+    pauses = _ensemble_releases(base, slots, response_bars=response_bars)
     if pauses:
         windows = [replace(w, silent_measure=next((m for m in range(w.start_measure, w.end_measure)
                    if (w.voice_id, m) in pauses), None)) for w in windows]
@@ -2285,14 +2856,32 @@ def plan(selection, seed, count, voices, parts, *, meter, pitch_domains=None, co
     filler_laws = dict(zip((s.section_id for s in sections),
         laws_for(picked.selection_mode or 'context_weighted', seed, 'filler_rhythm',
                  tuple(s.section_id for s in sections)), strict=True))
+    # Give unpitched players their own phrase clocks before partitioning time.
+    # They have no register, pitch material, harmonic claim or response owner.
+    # A locked section still supplies its actual activity to the rhythm row.
+    rhythm_windows = []
+    for player in percussion:
+        previous = None
+        for section, target in zip(sections, targets, strict=True):
+            row = StrategyRhythmWindow(player.voice_id, section.start_measure,
+                section.end_measure, target.activity, unit, None)
+            if independent and picked.selection_mode:
+                previous = _window_activity(seed, picked.selection_mode, row,
+                    section, target, complexity, previous)
+                row = replace(row, activity=previous)
+            rhythm_windows.append(row)
+    timed_windows = (*windows, *rhythm_windows)
     pacing = {}
     if independent:
-        for window in windows:
+        for window in timed_windows:
             exchange = next(i for i in interactions
                 if i.call_measure <= window.start_measure <= i.contact_measure)
             curve = _activity_curve(seed, picked.selection_mode, window, exchange, complexity)
             for bar, name in enumerate(curve, window.start_measure):
                 pacing[window.voice_id, bar] = name
+    from .material_pulses import connected_groups, pulses, rhythm_entries, slots_for
+    pulse_clock = pulses(seed,picked.selection_mode,timed_windows,pacing,metric,unit) if (
+        independent and picked.selection_mode) else {}
     for voice in voices:
         for bar in range(1, count + 1):
             if not ensemble_owner.independent(base, voice.voice_id, bar):
@@ -2302,47 +2891,72 @@ def plan(selection, seed, count, voices, parts, *, meter, pitch_domains=None, co
                 raise ValueError('STRATEGY_RHYTHM_RESERVATION_OVERLAP')
             section = next(s for s in sections if s.start_measure <= bar <= s.end_measure)
             target = next(t for t in targets if t.section_id == section.section_id)
-            window = next((w for w in windows if w.voice_id == voice.voice_id and w.start_measure <= bar <= w.end_measure), None)
+            window = next((w for w in timed_windows if w.voice_id == voice.voice_id and w.start_measure <= bar <= w.end_measure), None)
             boundaries = [(Fraction(0), reserved[0].onset if reserved else metric[bar - 1].duration)]
             boundaries += [(s.onset + s.duration, reserved[i + 1].onset if i + 1 < len(reserved) else metric[bar - 1].duration)
                 for i, s in enumerate(reserved)]
             for begin, end in boundaries:
-                cursor = begin
-                # Preserve normal metric beaming boundaries whenever a motif or
-                # interaction has not already supplied the exact event rhythm.
-                cuts = sorted({end, *(b for _, b in metric[bar - 1].group_intervals if begin < b < end),
-                    *(h.onset for h in base.harmonic_intervals or () if h.measure_index == bar and begin < h.onset < end)})
-                for stop in cuts:
-                    if stop <= cursor:
-                        continue
-                    activity = target.activity
-                    if window is not None:
-                        if window.activity == 'sustain':
-                            activity = 'spare'
-                        elif window.activity != 'rearticulate':
-                            activity = pacing.get((voice.voice_id, bar), window.activity)
-                    for duration in _partition(seed, ('filler', voice.voice_id, bar, str(cursor)),
-                            stop - cursor, unit, activity, law=filler_laws[section.section_id]):
+                if begin >= end:
+                    continue
+                activity = target.activity
+                if window is not None:
+                    if window.activity == 'sustain':
+                        activity = 'spare'
+                    elif window.activity != 'rearticulate':
+                        activity = pacing.get((voice.voice_id, bar), window.activity)
+                # A sonority owes every member at least one actual attack.
+                # Do not spend a field witness, a reserved rearticulation,
+                # a string stop or the last promised triplet opportunity.
+                mobile = (bool(pulse_clock) and window is not None and not string_setups
+                    and not base.ensemble_rules and not picked.technique_state_plan
+                    and section.pitch_authority != 'sonority_process_first'
+                    and picked.tuplet != 'triplet' and window.activity not in ('sustain','rearticulate')
+                    and not isinstance(window, StrategyRhythmWindow)
+                    and (activity == 'spare' or window.role not in ('lead','response')))
+                groups = metric[bar-1].group_intervals
+                law = filler_laws[section.section_id]
+                changes = (t for h in base.harmonic_intervals or () if h.measure_index == bar
+                           for t in (h.onset, h.onset+h.duration))
+                for cursor, stop, bridge in connected_groups(pulse_clock, seed, law, voice.voice_id,
+                        bar, groups, begin, end, unit, activity, changes, allow_joins=mobile):
+                    if bridge:
+                        values = (stop-cursor,)
+                    else:
+                        amount = slots_for(pulse_clock, voice.voice_id, bar,
+                            groups, cursor, stop, unit, activity)
+                        values = _partition(seed, ('filler', voice.voice_id, bar, str(cursor)),
+                            stop-cursor, unit, activity, atoms=amount, law=law)
+                    for duration in values:
                         phrase_entry = (cursor == 0 and (bar == (
                             window.start_measure if window is not None else section.start_measure)
                             or (voice.voice_id, bar-1) in pauses))
-                        rest = not phrase_entry and (window is None or window.activity != 'sustain') and activity != 'flow' and _draw(seed,
+                        rest = not bridge and not phrase_entry and (window is None or window.activity != 'sustain') and activity != 'flow' and _draw(seed,
                             'filler_rest', voice.voice_id, bar, str(cursor), values=complexity.rest_domain)
                         filler_intents.append((StrategyRhythmSlot(voice.voice_id, bar, cursor, duration, False), rest))
                         cursor += duration
+    if independent and not base.ensemble_rules:
+        filler_intents = rhythm_entries(seed, picked.selection_mode, rhythm_windows,
+                                       pacing, metric, slots, filler_intents)
     slots = _reserve_field_attacks(base, metric, slots, filler_intents)
     if picked.selection_mode:
+        _reserve_role_entries(base, timed_windows, slots, filler_intents)
         first = len(slots) - len(filler_intents)
-        fillers = _filler_entry_phases(base, metric, slots[:first], slots[first:],
-                                       complexity.ordinary_minimum)
+        supporting = ()
+        if (len(lines) >= 3 and picked.form == 'auto' and picked.strategy == 'line_first'
+                and not base.ensemble_rules and not picked.technique_state_plan):
+            supporting = tuple(v.voice_id for v in pitched if v.role == 'support')
+        fillers = slots[first:]
+        if picked.tuplet != 'triplet':
+            fillers = _filler_entry_phases(base, metric, slots[:first], fillers,
+                                           complexity.ordinary_minimum, supporting=supporting)
+        else:
+            available = {(s.voice_id, s.measure_index, s.onset) for s in fillers if not s.rest}
         slots[first:] = _filler_rests(fillers, metric, base.harmonic_intervals)
     order = {v.voice_id: i for i, v in enumerate(voices)}
     slots.sort(key=lambda s: (order[s.voice_id], s.measure_index, s.onset))
     if len(slots) > 8192:
         raise ValueError('STRATEGY_RHYTHM_SLOT_BOUND')
-    rhythm_windows = tuple(StrategyRhythmWindow(v.voice_id, s.start_measure, s.end_measure,
-        'punctuated', unit, None) for v in percussion for s in sections)
-    result = replace(base, rhythm_windows=rhythm_windows, rhythm_slots=tuple(slots))
+    result = replace(base, rhythm_windows=tuple(rhythm_windows), rhythm_slots=tuple(slots))
     if integrated:
         from score_data_generator.contracts.composition_strategy import (
             StrategyTopology, StrategyPartContext, StrategyVoiceContext, StrategyRange)
@@ -2354,14 +2968,86 @@ def plan(selection, seed, count, voices, parts, *, meter, pitch_domains=None, co
             tuple(StrategyVoiceContext(v.voice_id, v.part_id, v.semantic_staff_id, v.role) for v in voices))
         result = replace(result, topology=topology)
         if picked.tuplet == 'triplet':
-            result = _triplet_slots(result, metric)
+            # Only an actual unreserved filler can supply a dotted subspan.
+            free = {(s.voice_id, s.measure_index, s.onset) for s, _ in filler_intents}
+            result = _triplet_slots(result, metric, free=free, minimum=complexity.ordinary_minimum)
+            if picked.selection_mode and picked.development_scope == 'independent':
+                anchors = _arrival_map(result)
+                reserved, ordinary = [], []
+                for slot in result.rhythm_slots:
+                    key = slot.voice_id, slot.measure_index, slot.onset
+                    unlocked = key in available and key not in anchors and not slot.tuplet_group
+                    (ordinary if unlocked else reserved).append(slot)
+                moved = _filler_entry_phases(result, metric, reserved, ordinary,
+                                            complexity.ordinary_minimum, supporting=supporting)
+                if moved != ordinary:
+                    joined = sorted((*reserved, *moved),
+                                    key=lambda s: (order[s.voice_id], s.measure_index, s.onset))
+                    if len(joined) > 8192:
+                        raise ValueError('STRATEGY_RHYTHM_SLOT_BOUND')
+                    result = replace(result, rhythm_slots=tuple(joined))
     if ensemble_context is not None:
         result = ensemble_owner.bind_unison_slots(result)
     if picked.selection_mode is not None:
-        result = replace(result, episodes=pitch_episodes(result, shared_courses=bool(string_setups) and len(result.lines)>1))
+        result = replace(result, episodes=pitch_episodes(result,
+            shared_courses=bool(string_setups) and len(result.lines)>1, string_setups=string_setups))
         if string_setups and len(result.lines) > 1:
             result = _fretted_episode_plan(result, string_setups)
     return result
+
+
+def _fretted_hold_registers(plan, setups, blocked, ranks, changes):
+    """Alternative automatic registers for an unbound hold or one constant field.
+
+    A moving line can need two low strings together even when neither pitch
+    requires one particular string. Keep all ranks, pitches under an explicit
+    authority and all ties fixed. Only the unassigned hold gets a new window.
+    """
+    voices = {v.voice_id for v in plan.topology.voices
+              if any(v.part_id == s['part_id'] for s in setups)}
+    for i, w in enumerate(plan.windows):
+        if w.voice_id not in voices or w.activity != 'sustain' or i in dict(changes):
+            continue
+        def inside(slot):
+            return slot.voice_id == w.voice_id and w.start_measure <= slot.measure_index <= w.end_measure
+        if not any(inside(plan.rhythm_slots[k]) for k in blocked):
+            continue
+        # A line-first hold may have no sonority field at all. Silence of
+        # that authority leaves the register free. A partial field or a
+        # change of field inside the hold still prevents a single redraw.
+        fields = [f for f in plan.fields if f.start_measure <= w.end_measure
+                  and w.start_measure <= f.end_measure]
+        if fields and not (len(fields) == 1 and fields[0].start_measure <= w.start_measure
+                           and w.end_measure <= fields[0].end_measure):
+            continue
+        if (any(inside(s) and (s.placement_id is not None or s.required_pitch_class is not None
+                    or s.required_sounding_pitch is not None or s.source_voice_id is not None)
+                for s in plan.rhythm_slots)
+                or any(inside(b) for b in plan.boundaries or ())
+                or any(w.start_measure <= h.measure_index <= w.end_measure for h in plan.harmonic_intervals or ())):
+            continue
+        # The final arrival may share a window with the pedal without
+        # owning its earlier attack. Keep the exact arrival and forbid
+        # shifting any hold already anchored at or before the obstruction.
+        required = [(bar, at, pitch) for (voice, bar, at), pitch in _arrival_map(plan).items()
+                    if voice == w.voice_id and w.start_measure <= bar <= w.end_measure]
+        if required:
+            last = max((s.measure_index, s.onset) for j in blocked
+                       if inside(s := plan.rhythm_slots[j]))
+            if fields or any((bar, at) <= last for bar, at, _ in required):
+                continue
+        line = next(l for l in plan.lines if l.voice_id == w.voice_id)
+        probe = StrategyPlacement('', '', w.voice_id, w.start_measure, Fraction(0), 0)
+        choices = [c for c in _register_candidates(line) if c != w.center
+                   and placement_domain(plan, probe, center=c)
+                   and all(pitch in placement_domain(plan, StrategyPlacement('', '', w.voice_id,
+                            bar, at, 0), center=c) for bar, at, pitch in required)]
+        while choices:
+            center = _law_draw(plan.component_seed, plan.selection.selection_mode, 'shared_course_hold',
+                (w.voice_id, w.start_measure), len(choices), values=choices,
+                costs=[abs(c - w.center) for c in choices])
+            choices.remove(center)
+            yield ranks, tuple(sorted((*changes, (i, center))))
 
 
 def _fretted_episode_plan(plan, setups, *, max_trials=256):
@@ -2383,23 +3069,43 @@ def _fretted_episode_plan(plan, setups, *, max_trials=256):
                for p in (by_part[v.part_id],)}
     count = plan.sections[-1].end_measure
     first = tuple(e.anchor_rank for e in plan.episodes)
-    queue = deque([first])
-    seen = {first}
+    queue = deque([(first, ())])
+    seen = {(first, ())}
+    pending = deque()
     first_conflict = None
     tried = 0
-    while queue:
+    while queue or pending:
+        # Existing anchor-only solutions always win. On failure, revisit
+        # only automatic holds in actual obstruction certificates. Both
+        # branches share the original bounded number of full path tests.
+        if not queue:
+            state = next(pending[0], None)
+            if state is None:
+                pending.popleft()
+            elif state not in seen:
+                if len(seen) >= 4096:
+                    raise ValueError('TAB_EPISODE_FEASIBILITY_SEARCH_LIMIT')
+                seen.add(state)
+                queue.append(state)
+            continue
         tried += 1
         if tried > max_trials:
             raise ValueError('TAB_EPISODE_FEASIBILITY_SEARCH_LIMIT')
-        ranks = queue.popleft()
+        ranks, changes = queue.popleft()
         candidate = plan if ranks == first else replace(plan, episodes=tuple(
             e if rank==e.anchor_rank else replace(e,anchor_rank=rank)
             for e,rank in zip(plan.episodes,ranks,strict=True)))
+        if changes:
+            windows = list(candidate.windows)
+            for i, center in changes:
+                windows[i] = replace(windows[i], center=center)
+            candidate = replace(candidate, windows=tuple(windows))
         try:
             cells(candidate,count,written_context=written,string_setups=setups)
         except CourseCapacityError as error:
             if first_conflict is None:
                 first_conflict = error
+            pending.appendleft(_fretted_hold_registers(plan, setups, error.slot_indices, ranks, changes))
             # A local proof states that at least one owning carrier must differ.
             # Locked boundaries, references and contacts never become variables.
             involved = sorted({index for i in error.slot_indices
@@ -2425,7 +3131,7 @@ def _fretted_episode_plan(plan, setups, *, max_trials=256):
                          'shared_course_anchor',episode.episode_id,len(alternatives)],alternatives,
                          costs=[abs(a-first[i]) for a in alternatives])
                 alternatives.remove(a)
-                trial = (*ranks[:i],a,*ranks[i+1:])
+                trial = (*ranks[:i],a,*ranks[i+1:]), changes
                 if trial in seen:
                     continue
                 if len(seen)>=4096:
@@ -2436,15 +3142,46 @@ def _fretted_episode_plan(plan, setups, *, max_trials=256):
     raise first_conflict
 
 
-def _triplet_slots(plan, metric):
+def _tuplet_position(address, candidates):
+    """Uniform over legal fillers, including a final incomplete block."""
+    from .rule_sampling import choose
+    if len(candidates) <= 512:
+        return choose(address, candidates)
+    if len(candidates) > 8192:
+        raise ValueError('STRATEGY_RHYTHM_SLOT_BOUND')
+    offsets = tuple(range(0, len(candidates), 512))
+    start = choose([*address, 'block'], offsets,
+                   weights=[min(512, len(candidates) - offset) for offset in offsets])
+    return choose([*address, 'within', start], candidates[start:start + 512])
+
+
+def _triplet_slots(plan, metric, *, free, minimum):
     """Reserve one legal triplet group per section before pitch allocation.
 
     Motif atoms, required field witnesses, rests, contacts and sustained lanes
     retain their original slots. The bounded optional texture uses only a
-    complete ordinary filler interval inside one metric group.
+    complete ordinary filler interval inside one metric group. When all
+    available fillers are dotted, the undotted part can carry the triplet
+    followed by its exact ordinary remainder. A held line cannot supply it.
     """
-    from .rule_sampling import choose
     slots = list(plan.rhythm_slots)
+    arrivals = _arrival_map(plan)
+    lengths = (Fraction(1, 2), Fraction(1, 4), Fraction(1, 8), Fraction(1, 16))
+    dotted = []
+    selected = False
+
+    def allocate(section_id, index, span):
+        slot = slots[index]
+        group = f'triplet_{section_id}_{slot.voice_id}_{slot.measure_index}_{index}'
+        replacement = [replace(slot, onset=slot.onset + span*j/3,
+            duration=span/3, tuplet_ratio=(3, 2), tuplet_group=group,
+            notated_base=int(2/span)) for j in range(3)]
+        if span < slot.duration:
+            replacement.append(replace(slot, onset=slot.onset+span, duration=slot.duration-span))
+        slots[index:index+1] = replacement
+        if len(slots) > 8192:
+            raise ValueError('STRATEGY_RHYTHM_SLOT_BOUND')
+
     for section in plan.sections:
         candidates = []
         for index, slot in enumerate(slots):
@@ -2454,22 +3191,27 @@ def _triplet_slots(plan, metric):
                 and w.start_measure <= slot.measure_index <= w.end_measure), None)
             if (window is None or window.activity == 'sustain' or slot.rest
                     or slot.placement_id is not None or slot.required_pitch_class is not None or slot.required_sounding_pitch is not None
-                    or slot.duration not in (Fraction(1, 2), Fraction(1, 4), Fraction(1, 8), Fraction(1, 16))
-                    or any(c.measure_index == slot.measure_index and c.onset == slot.onset for c in plan.contacts)):
+                    or (slot.voice_id, slot.measure_index, slot.onset) in arrivals):
                 continue
-            if any(a <= slot.onset and slot.onset + slot.duration <= b
-                    for a, b in metric[slot.measure_index-1].group_intervals):
+            if not any(a <= slot.onset and slot.onset + slot.duration <= b
+                       for a, b in metric[slot.measure_index-1].group_intervals):
+                continue
+            if slot.duration in lengths:
                 candidates.append(index)
-        if not candidates:
-            continue
-        index = choose([plan.selection.policy_id, plan.component_seed, 'tuplet', section.section_id], candidates)
-        slot = slots[index]
-        group = f'triplet_{section.section_id}_{slot.voice_id}_{slot.measure_index}_{index}'
-        slots[index:index+1] = [replace(slot, onset=slot.onset + slot.duration*j/3,
-            duration=slot.duration/3, tuplet_ratio=(3, 2), tuplet_group=group,
-            notated_base=int(2/slot.duration)) for j in range(3)]
-    if not any(s.tuplet_group for s in slots):
-        raise ValueError('STRATEGY_TUPLET_NO_LEGAL_FILLER')
+            elif not selected and (slot.voice_id, slot.measure_index, slot.onset) in free:
+                unit = slot.duration / 3
+                if unit >= minimum and unit in ORDINARY and 2 * unit in lengths:
+                    dotted.append((section.section_id, index))
+        if candidates:
+            index = _tuplet_position([plan.selection.policy_id, plan.component_seed, 'tuplet', section.section_id], candidates)
+            allocate(section.section_id, index, slots[index].duration)
+            selected = True
+    if not selected:
+        if not dotted:
+            raise ValueError('STRATEGY_TUPLET_NO_LEGAL_FILLER')
+        section_id, index = _tuplet_position([plan.selection.policy_id, plan.component_seed,
+                                               'tuplet', 'dotted_interval'], dotted)
+        allocate(section_id, index, slots[index].duration * 2 / 3)
     return replace(plan, rhythm_slots=tuple(slots))
 
 
@@ -2514,6 +3256,45 @@ def rank_motion_costs(domain, previous, center, material, ordinal, role, repeat_
     return tuple(16 * abs(index-wanted_rank) + abs(pitch-center)
         + (repetition if pitch == previous else 0) + history_cost(pitch)
         for index, pitch in enumerate(domain))
+
+
+def _hold_peers(slots, setups, prefix, windows, fixed, carries):
+    """Project reserved pitches onto each free run, including a delayed entry.
+
+    Do not reserve a course for a note that ends before this hold begins,
+    for an attack after a rest or across a pinned note. All spans are
+    half-open. This lookahead never certifies final string assignment.
+    """
+    reserved = {}
+    runs = {}
+    last = {}
+    for slot in slots:
+        v, m, t = key = (slot.voice_id, slot.measure_index, slot.onset)
+        if v not in setups:
+            continue
+        at = prefix[m-1] + t
+        end = at + slot.duration
+        w = windows[v,m]
+        pinned = fixed.get(key)
+        if slot.required_sounding_pitch is not None:
+            pinned = (slot.required_sounding_pitch,)
+        if pinned and not slot.rest:
+            reserved.setdefault(setups[v]['part_id'], []).append((at,end,v,pinned))
+        if (slot.rest or pinned or slot.required_pitch_class is not None
+                or slot.source_voice_id is not None or key in carries
+                or w.activity not in ('sustain','rearticulate')):
+            last.pop(v,None)
+            continue
+        start = last.get(v)
+        if start is None or runs[start][1] != at or windows[v,start[1]] != w:
+            last[v] = start = key
+        runs[start] = (runs[start][0] if start != key else at, end)
+    result = {}
+    for key, (at,end) in runs.items():
+        peers = reserved.get(setups[key[0]]['part_id'], ())
+        result[key] = {n for a,b,v,pitches in peers
+                       if v != key[0] and a < end and at < b for n in pitches}
+    return result
 
 
 def cells(plan, count, *, written_context, string_setups=()):
@@ -2566,6 +3347,17 @@ def cells(plan, count, *, written_context, string_setups=()):
     results = []
     chord_domains = {}
     realized = {}
+    arrivals = _arrival_map(plan)
+    windows_by_bar = {(w.voice_id, m): w for w in plan.windows
+                      for m in range(w.start_measure, w.end_measure+1)}
+    sections_by_bar = {m: s for s in plan.sections for m in range(s.start_measure, s.end_measure+1)}
+    targets_by_id = {t.section_id:t for t in plan.section_targets}
+    fields_by_bar = {m: f for f in plan.fields for m in range(f.start_measure, f.end_measure+1)}
+    hold_peers = {}
+    if len(setups) > 1:
+        fixed = {key: (n,) for key,n in episode_pitches.items()}
+        fixed.update(_reserved_lines(plan))
+        hold_peers = _hold_peers(plan.rhythm_slots, setups, prefix, windows_by_bar, fixed, boundary_carries)
     for slot in plan.rhythm_slots:
         if slot.source_voice_id is not None:
             original = realized.get((slot.source_voice_id,slot.measure_index,slot.onset))
@@ -2586,39 +3378,30 @@ def cells(plan, count, *, written_context, string_setups=()):
             results.append((slot.voice_id, slot.measure_index, slot.onset, slot.duration, False, StrategyPercussionAttack('snare')))
             continue
         line = lines[slot.voice_id]
-        window = next(w for w in plan.windows if w.voice_id == line.voice_id and w.start_measure <= slot.measure_index <= w.end_measure)
-        section = next(s for s in plan.sections if s.start_measure <= slot.measure_index <= s.end_measure)
-        target = next(t for t in plan.section_targets if t.section_id == section.section_id)
-        field = next((f for f in plan.fields if f.start_measure <= slot.measure_index <= f.end_measure), None)
-        contact = next((c for c in plan.contacts if (c.measure_index, c.onset) == (slot.measure_index, slot.onset)), None)
-        probe = StrategyPlacement('', '', slot.voice_id, slot.measure_index, slot.onset, 0)
-        domain = placement_domain(plan, probe)
+        window = windows_by_bar[line.voice_id, slot.measure_index]
+        section = sections_by_bar[slot.measure_index]
+        target = targets_by_id[section.section_id]
+        field = fields_by_bar.get(slot.measure_index)
+        contact = arrivals.get((slot.voice_id, slot.measure_index, slot.onset))
         emphasis = False
         if slot.required_sounding_pitch is not None:
             pitch=slot.required_sounding_pitch
         elif slot.placement_id is not None:
             placement = placements[slot.placement_id]
-            atom = performed_atoms(materials[placement.material_id], placement)[slot.atom_index]
-            domain = placement_domain(plan, placement)
-            pitch = domain[placement.anchor_rank + atom.rank_offset]
-            emphasis = atom.emphasis
+            pitch, emphasis = _placed_tone(plan, placement, materials[placement.material_id],
+                                           slot.atom_index)
         elif contact is not None:
-            pitch = contact.sounding_pitches[next(i for i, l in enumerate(plan.lines) if l.voice_id == slot.voice_id)]
+            pitch = contact
         elif (slot.voice_id, slot.measure_index, slot.onset) in episode_pitches:
             pitch = episode_pitches[slot.voice_id, slot.measure_index, slot.onset]
         else:
+            probe = StrategyPlacement('', '', slot.voice_id, slot.measure_index, slot.onset, 0)
+            domain = placement_domain(plan, probe)
             if slot.required_pitch_class is not None:
                 domain = tuple(n for n in domain if n % 12 == slot.required_pitch_class)
-            if (window.activity in ('sustain', 'rearticulate') and slot.voice_id in setups
-                    and len(setups)>1 and slot.measure_index == window.start_measure and slot.onset == 0
-                    and slot.required_pitch_class is None
-                    and (slot.voice_id,slot.measure_index,slot.onset) not in boundary_carries):
-                # A new pedal may prefer the last note, but cannot take the
-                # only string capable of playing a planned moving line.
+            peers = hold_peers.get((slot.voice_id, slot.measure_index, slot.onset))
+            if peers:
                 from .string_positions import shared_entry_domain
-                peers = {p for (voice,bar,_),p in episode_pitches.items()
-                         if voice != slot.voice_id and setups.get(voice)==setups[slot.voice_id]
-                         and window.start_measure <= bar <= window.end_measure}
                 domain = shared_entry_domain(domain, peers, setups[slot.voice_id])
             if window.activity in ('sustain', 'rearticulate') and previous[slot.voice_id] in domain:
                 pitch = previous[slot.voice_id]
@@ -2639,18 +3422,10 @@ def cells(plan, count, *, written_context, string_setups=()):
                 filler_ordinals[key] = ordinal + 1
         pitches = (pitch,)
         if slot.required_sounding_pitch is None and slot.voice_id in plan.chord_voices and target.vertical_mode == 'chord' and (slot.placement_id is None or emphasis):
-            legal = tuple(n for n in _lower_members(line, pitch, field)
-                if all(n%12 in h.pitch_classes for h in plan.harmonic_intervals or () if h.measure_index==slot.measure_index
-                    and h.onset <= slot.onset < h.onset+h.duration))
+            active_harmonies = tuple(h for h in plan.harmonic_intervals or () if h.measure_index==slot.measure_index
+                                     and h.onset <= slot.onset < h.onset+h.duration)
+            legal = _chord_partners(line, pitch, field, setups.get(slot.voice_id), active_harmonies)
             if slot.voice_id in setups:
-                setup = setups[slot.voice_id]
-                # Reserve distinct actual strings before choosing the lower
-                # chord member. Two individually reachable pitches can still
-                # compete for the only string that reaches both of them.
-                positions = lambda midi: {i for i, opened in enumerate(setup['open_midi'])
-                    if 0 <= midi - opened - setup['capo_fret'] <= setup['max_fret']}
-                upper = positions(pitch)
-                legal = tuple(n for n in legal if any(a != b for a in upper for b in positions(n)))
                 if not legal:
                     if len(setups)>1:
                         from .string_positions import CourseCapacityError

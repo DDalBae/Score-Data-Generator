@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0a3
+
+- Improved phrase development, harmonic arrivals, and dialogue between voices.
+- Updated written registers, clef selection, wind labels, whole-bar rests, and beam grouping for staff notation and TAB.
+- Reused exact sampling and reader calculations for repeated inputs.
+- Added a Korean README and four generated pages. The examples draw random inputs locally. The four explicit generation templates now use `plan --example-template`.
+
 ## 0.1.0a2
 
 - Added evolving phrases, delayed entries and motif transfers across voices. Eligible tonal requests can vary their cadences and key changes.

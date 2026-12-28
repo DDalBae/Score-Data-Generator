@@ -127,6 +127,29 @@ def validate_pickup_context(grammar, *, meter=None, measure_count=None):
     return duration
 
 
+def secondary_partitions(intervals, starts, levels):
+    """Return indices *after* which only the primary beam continues.
+
+    Expose eighth pulses within a compound beat or a very fast simple
+    beat. Leave four regular sixteenths in a quarter intact. A cut must
+    leave at least two linked stems on both sides, including after any
+    preceding cut. Nongrid tuplets and explicit subdivisions are separate.
+    """
+    if len(starts) < 4:
+        return ()
+    group = next(((a, b) for a, b in intervals if a <= starts[0] <= starts[-1] < b), None)
+    if not group or (group[1] - group[0] <= Fraction(1, 4) and max(levels) < 3):
+        return ()
+    cuts = []
+    begin = 0
+    for j in range(2, len(starts)-1):
+        if (j - begin >= 2 and min(levels[j-2:j+2]) >= 2
+                and ((starts[j] - group[0]) * 8).denominator == 1):
+            cuts.append(j - 1)
+            begin = j
+    return tuple(cuts)
+
+
 def metric_context_from_grammar(grammar, initial_meter, initial_groups, measure_count):
     """Actual time and clipped groups; phase is used only for metric strength."""
     from .meter_timeline import metric_context
@@ -213,10 +236,24 @@ def normalize(value, *, metrics=None):
     if "slurs" in value:
         slurs = value["slurs"]
         if (type(slurs) is not list or not 1 <= len(slurs) <= 16 or any(type(s) is not dict
-                or set(s) != {"voice_id", "measure_index"} or type(s["voice_id"]) is not str
+                or set(s) - {"group"} != {"voice_id", "measure_index"} or type(s["voice_id"]) is not str
+                or "group" in s and (not context or type(s["group"]) is not int or not 0 <= s["group"] < 12)
                 or type(s["measure_index"]) is not int or not 1 <= s["measure_index"] <= (len(metrics) if metrics else 128 if context == 'rule-sampled-music-v2' else 64 if context else 32)
                 for s in slurs) or len({(s["voice_id"], s["measure_index"]) for s in slurs}) != len(slurs)):
             raise ValueError("METRIC_RHYTHM_SLUR_SELECTION")
+        if metrics is not None:
+            for slur in slurs:
+                if 'group' not in slur:
+                    continue
+                number = slur['measure_index']
+                intervals = metrics[number-1].group_intervals
+                if slur['group'] >= len(intervals):
+                    raise ValueError("METRIC_RHYTHM_SLUR_GROUP")
+                a,b = intervals[slur['group']]
+                if any(w['measure_index']==number and w['voice_id']==slur['voice_id']
+                       and Fraction(*w['onset']) < b and a < Fraction(*w['onset']) + Fraction(*w['span'])
+                       for w in result):
+                    raise ValueError("METRIC_RHYTHM_SLUR_GROUP_OVERLAP")
         canonical["slurs"] = [dict(s) for s in slurs]
     return canonical
 

@@ -33,7 +33,7 @@ def request_axes(music, seed):
 
 
 def request_intent(music, common):
-    require(set(music) == set(common) | {'page_layout', 'part_counts', 'textures', 'time_controls',
+    require(set(music) - {'notation'} == set(common) | {'page_layout', 'part_counts', 'textures', 'time_controls',
             'rest_plan', 'harmony', 'instrumentation', 'rhythm_section', 'views'}
             and music['part_counts'] == [5] and music['textures'] == ['roles']
             and music['rest_plan'] == 'none', 'DOCUMENT_BAND_REQUEST')
@@ -55,18 +55,40 @@ def request_intent(music, common):
         targets.add('time:metronome_glyph')
     if harmony['display']:
         targets.add('harmony:timed_symbols')
+    if 'notation' in music:
+        from score_data_generator.notation.occurrences import check_selection
+        notation = music['notation']
+        require(type(notation) is dict and set(notation) == {'policy','targets','joints',
+            'fingering','attachments','spans','occurrence_plan'}
+            and notation.get('policy') == 'common-pitched-notation-v1'
+            and notation['spans'] == [] and notation['joints'] == []
+            and notation['fingering'] is None and notation['attachments'] == {}
+            and type(notation['targets']) is list
+            and notation['targets'] == sorted(set(notation['targets'])), 'DOCUMENT_BAND_MARK_AUTHORITY')
+        canonical = check_selection(notation, measure_count=count)
+        require(canonical == notation['occurrence_plan'], 'DOCUMENT_BAND_MARK_PLAN')
+        targets.update(notation['targets'])
     intent = dict(schema_version='sdg_musical_intent', measure_count=count, page_count=1,
         meter_count=meter[0], meter_unit=meter[1], part_count=5, texture='roles',
         concert_fifths=music['concert_fifths'][0], register_profile='normal', navigation='none',
         rest_plan='none', targets=sorted(targets),
         **{k: music[k] for k in ('harmony', 'instrumentation', 'time_controls', 'page_layout', 'rhythm_section')})
+    if 'notation' in music:
+        intent['notation'] = music['notation']
     validate_band_document(intent, 'ensemble_score_bounded')
     choice = music['views']
+    view_policy = {}
+    if 'notation' in music:
+        require(type(choice) is dict and choice.get('harmony_policy') in ('written', 'concert', 'none'),
+                'DOCUMENT_BAND_VIEW_HARMONY')
+        view_policy['harmony_policy'] = choice['harmony_policy']
     require(type(choice) is dict and choice.get('part_indices') in ([], [1, 2, 3, 4, 5])
+            and all(type(n) is int for n in choice['part_indices'])
+            and type(choice.get('page_count')) is int and choice.get('compress_rests') is False
             and choice == dict(part_indices=choice['part_indices'], page_count=1, compress_rests=False,
-                               written_policy='written', parent_count=None), 'DOCUMENT_BAND_ORIGINAL_PARTS')
+                               written_policy='written', parent_count=None, **view_policy), 'DOCUMENT_BAND_ORIGINAL_PARTS')
     views = [dict(view_id=f'part_{index:03d}', part_index=index, page_count=1,
-                  compress_rests=False, written_policy='written') for index in choice['part_indices']]
+                  compress_rests=False, written_policy='written', **view_policy) for index in choice['part_indices']]
     return intent, views
 
 
@@ -83,6 +105,16 @@ def validate_source(intent, source, density):
                     s['concert_key_fifths'] == (intent['concert_fifths'] if s['staff_id'] in pitched else 0)
                     for s in source['state_timeline']), 'DOCUMENT_BAND_SOURCE_METER_KEY')
     controls = intent['time_controls']
+    if 'notation' in intent:
+        from score_data_generator.notation.occurrences import validate_source as replay
+        declaration = source.get('musical_notation') or {}
+        expected = intent['notation']
+        require(declaration.get('occurrence_plan') == expected['occurrence_plan']
+                and declaration.get('targets') == expected['targets']
+                and replay(source) == source['notation_controls'], 'DOCUMENT_BAND_MARK_OWNER')
+    else:
+        require(not source.get('musical_notation') and not source.get('notation_controls'),
+                'DOCUMENT_BAND_UNDECLARED_MARKS')
     require(len(source['time_controls']) == len(controls) and all(
             requested_control_matches(actual, requested)
             for actual, requested in zip(source['time_controls'], controls)), 'DOCUMENT_BAND_SOURCE_CONTROLS')

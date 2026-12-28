@@ -6,6 +6,9 @@ The pinned renderer does not separate those independent beam polygons. For
 that source-proven configuration only, place the paired tremolo's printed
 stems outside the corridor. Actual ink still needs the readability gate;
 temporal overlap is a routing prerequisite, NOT a collision verdict.
+
+On a shared staff, two fully separated registers can exchange positions
+for an entire bar. Their default stems then point into the opposite line.
 """
 from __future__ import annotations
 from score_data_generator.core.score import Score
@@ -37,6 +40,91 @@ def _overlap(left, right):
             and max(min(event.onset for event in left), min(event.onset for event in right))
             < min(max(event.onset + event.duration for event in left),
                   max(event.onset + event.duration for event in right)))
+
+
+def _reversed_register_stems(score, events, voices):
+    """Route fully exchanged registers outside the other printed line.
+
+    Only a complete measure of two simultaneous, strictly separated voices
+    qualifies. Retain semantic layer order, all beam owners and TAB defaults.
+    """
+    from score_data_generator.core.tablature import is_tab_view
+    plan = getattr(score, "composition_strategy", None)
+    if (plan is None or not plan.selection.shared_resources or len(score.staves) != 1
+            or len(voices) != 2 or {v.stem_direction for v in voices.values()} != {"up", "down"}
+            or getattr(score.staves[0], "sound_kind", None) != "pitched" or is_tab_view(score)):
+        return
+    blocked = {events[i].measure_index for c in score.notation_controls
+               if c.kind in {"tremolo_pair", "tremolo_single", "ottava"} for i in c.event_ids}
+    for beam in score.relations:
+        if beam.kind == "beam":
+            bars = {events[i].measure_index for i in beam.event_ids}
+            if len(bars) > 1 or beam.value == "mixed":
+                blocked.update(bars)
+    measures = {}
+    for e in events.values():
+        if e.measure_index in blocked or not e.notes:
+            continue
+        rows = measures.setdefault(e.measure_index, {"up": [], "down": []})
+        rows[voices[e.voice_id].stem_direction].append(e)
+    for rows in measures.values():
+        lower, higher = rows["up"], rows["down"]
+        if not lower or not higher or not any(e.beam_group_id for e in lower + higher):
+            continue
+        if (max(n.written_pitch.diatonic for e in lower for n in e.notes)
+                >= min(n.written_pitch.diatonic for e in higher for n in e.notes)):
+            continue
+        if not any(a.onset < b.onset + b.duration and b.onset < a.onset + a.duration
+                   for a in lower for b in higher):
+            continue
+        for line, direction in ((lower, "down"), (higher, "up")):
+            for e in line:
+                yield {"event_id": e.event_id, "source_stem_dir": voices[e.voice_id].stem_direction,
+                       "stem_dir": direction, "reason": "separated_reversed_registers_on_shared_staff"}
+
+
+def _shared_keyboard_stems(score, events, voices):
+    """Keep one direction per physical layer through an entire printed bar."""
+    from collections import defaultdict
+    from statistics import median
+    plan = getattr(score, 'piano_display_plan', None)
+    if plan is None:
+        return
+    staves = {s.staff_id for s in score.staves
+              if any(p.part_id == s.part_id and p.instrument_id == 'piano' for p in score.parts)}
+    blocked = set()
+    lanes = defaultdict(lambda: defaultdict(list))
+    for event in events.values():
+        if event.display_staff_id in staves and event.notes:
+            lanes[event.display_staff_id, event.measure_index][event.voice_id].append(event)
+    groups = [r for r in score.relations if r.kind == 'beam']
+    for relation in (*groups, *score.notation_controls):
+        if relation.kind not in ('beam', 'tremolo_pair', 'tremolo_single'):
+            continue
+        keys = {(events[i].display_staff_id, events[i].measure_index) for i in relation.event_ids}
+        if relation.kind != 'beam' or len(keys) > 1 or relation.value == 'mixed':
+            blocked.update(keys)
+    for key, layers in lanes.items():
+        if key in blocked or len(layers) != 2:
+            continue
+        left, right = layers.values()
+        if not any(e.beam_group_id for e in left + right):
+            continue
+        # Compare simultaneous sounding spans, not voice indices. Resolve a
+        # local crossing by the prevailing order, never by flipping one stem.
+        distances = [median(n.written_pitch.diatonic for n in a.notes)
+                     - median(n.written_pitch.diatonic for n in b.notes)
+                     for a in left for b in right
+                     if a.onset < b.onset + b.duration and b.onset < a.onset + a.duration]
+        if not distances or not median(distances):
+            continue
+        upper, lower = (left, right) if median(distances) > 0 else (right, left)
+        for group, direction in ((upper, 'up'), (lower, 'down')):
+            old = voices[group[0].voice_id].stem_direction
+            if old != direction:
+                for event in group:
+                    yield dict(event_id=event.event_id, source_stem_dir=old, stem_dir=direction,
+                               reason='simultaneous_registers_on_display_staff')
 
 
 def derive_readability_hints(score) -> dict:
@@ -91,6 +179,8 @@ def derive_readability_hints(score) -> dict:
                 "control_id": control.control_id, "mixed_beam_ids": beams,
                 "source_stem_dir": source_direction, "stem_dir": direction,
                 "reason": REASON})
+    report["stem_overrides"].extend(_reversed_register_stems(score, events, voices))
+    report["stem_overrides"].extend(_shared_keyboard_stems(score, events, voices))
     report["stem_overrides"].sort(key=lambda row: row["event_id"])
     tones = {note.note_id: event for event in score.events for note in event.notes}
     for relation in score.relations:

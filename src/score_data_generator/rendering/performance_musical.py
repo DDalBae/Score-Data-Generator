@@ -53,7 +53,7 @@ def projection(score, engraving):
     if layout.layout is not None and layout.layout.page_layout is not None and layout.layout.page_layout.sustain_notation is not None:
         layout = replace(layout, layout=replace(layout.layout,
             page_layout=replace(layout.layout.page_layout, sustain_notation=None)))
-    # A v3 single-guitar TAB sibling is the complete unchanged source with a
+    # A single-guitar TAB sibling shows the complete unchanged source on a
     # six-line surface. Validate that public inverse before any private control
     # filtering; an ordinary part_001 relabel would invent an unsupported view.
     from score_data_generator.core.tablature import is_tab_view
@@ -67,7 +67,7 @@ def projection(score, engraving):
                 coordinate_policy='clef_diatonic_display_steps') for staff in score.staves),
             musical=replace(score.musical,
                 tablature=replace(score.musical.tablature, view_kind='standard'),
-                view_projection=None))
+                harmony_displays=(), view_projection=None))
         if restored.semantic_sha256 != expected_source:
             raise ValueError('PROCEDURAL_TAB_PRIVATE_SOURCE_BINDING')
         score = restored
@@ -279,7 +279,7 @@ def _omit_private_expression_controls(payload, controls, *, contextual=False, re
     if len(expected) != len(controls) or any(c.kind not in {"dynamic", "hairpin", "articulation"}
             and c.control_id not in rolls and not (contextual and (c.kind,c.value) in
                 {('breath','comma'),('pedal','span')}) and not (resources and (c.kind,c.value) in
-                {('fermata','normal'),('ornament','trill'),('ornament','turn'),('ornament','mordent')}) and not (symbols and (c.kind,c.value) in {('glissando','straight'),('arpeggio','up')} and (c.control_id.startswith('auto_symbol_') or c.occurrence and c.occurrence.occurrence_id.startswith('auto_symbol_'))) for c in controls):
+                {('fermata','normal'),('ornament','trill'),('ornament','turn'),('ornament','mordent')}) and not (symbols and (c.kind,c.value) in {('glissando','straight'),('arpeggio','up'),('arpeggio','down')} and (c.control_id.startswith('auto_symbol_') or c.occurrence and c.occurrence.occurrence_id.startswith('auto_symbol_'))) for c in controls):
         raise ValueError("PRIVATE_EXPRESSION_SOURCE_IDS")
     root = ET.fromstring(payload)
     found = set()

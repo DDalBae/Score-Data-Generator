@@ -185,6 +185,11 @@ def validate_label_membership(semantic, engraving, visual, alignment, *, staff=N
     from score_data_generator.notation.score_display import display_groups, compact_staff_labels
     groups = {g["group_id"]: g for g in display_groups(semantic, part_label_display=visibility)}
     pairs = compact_staff_labels(semantic) if visibility is not None else {}
+    if semantic.get('percussion_groove') is not None and visibility is not None:
+        require(len(groups) == 1 and
+                [g['group_id'] for g in visual.get('staff_groups', ())] == list(groups)
+                and visual['staff_groups'] == alignment.get('staff_groups'),
+                'GROOVE_LABEL_DISPLAY_GROUP')
     if pairs:
         require([g["group_id"] for g in visual["staff_groups"]] == list(groups),
                 "PART_LABELS_COMPACT_DISPLAY_GROUPS")

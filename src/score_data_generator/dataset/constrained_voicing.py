@@ -186,12 +186,18 @@ def _observed_transfer(source, transfer):
         require(min(gaps)>0 and all(steps), 'TRANSFER_ATTACK_SEQUENCE')
         if name == 'statement':
             call_gaps, call_steps = gaps, steps
+            if transfer.get('backward'):
+                call_gaps = call_gaps[::-1]
+                call_steps = [-s for s in reversed(call_steps)]
+            last_call = times[-1]
         else:
+            require(times[0]>last_call and len(gaps)==len(call_gaps),'TRANSFER_SEQUENCE')
             require(steps == [s*transfer['direction'] for s in call_steps], 'TRANSFER_INTERVALS')
             scale = gaps[0]/call_gaps[0]
             require(gaps==[g*scale for g in call_gaps], 'TRANSFER_TIMING')
         result[name+'_events'] = ids
     return dict(result, direction=transfer['direction'], steps=call_steps,
+                backward=transfer.get('backward',False),
                 interval_unit=('semitone','diatonic')[transfer['axis']],
                 time_scale=[scale.numerator,scale.denominator])
 
@@ -272,6 +278,10 @@ def _validate_uncached(source):
             excluded.update(v['voice_id'] for v in voices.values() if v['role'] == 'bass')
         joint_bass_voices = frozenset(v['voice_id'] for v in voices.values()
             if v['role'] == 'bass' and v['voice_id'] not in excluded)
+    from score_data_generator.notation.constrained_voicing import attack_slot, displaced_inner_turns
+    cells = ((e['voice_id'], e['measure_index'], _ratio(e['onset']), _ratio(e['duration']),
+              e['kind'] == 'rest') for e in source['events'] if voices[e['voice_id']]['role'] == 'support')
+    displaced = displaced_inner_turns(spec, hp, cells)
     decisions=[];melody=[];expected=[];actual={};roles={};used=set();bass_attacks={}
     for event in source['events']:
         voice=voices[event['voice_id']];part=parts[voice['part_id']]
@@ -309,7 +319,8 @@ def _validate_uncached(source):
             require((voice['role']=='broken_chord')==(slot['placement']!='single'),'CONSTRAINED_ROLE_OCCURRENCE')
             low,high=slot['register']
             require('register_plan' in source or part['instrument_id']!='piano' or 48<=low<=high<=79,'CONSTRAINED_REGISTER')
-            domain=candidates(h['root_step'],h['root_alter'],hp['symbols'][declaration['recipe_ref']],hp['policy_id'],slot)
+            actual_slot = attack_slot(slot, declaration, key[2], _ratio(event['duration']), displaced=displaced)
+            domain=candidates(h['root_step'],h['root_alter'],hp['symbols'][declaration['recipe_ref']],hp['policy_id'],actual_slot)
             bounds=part['declared_range']
             domain=tuple(c for c in domain if all(bounds['sounding_min']<=p[0]<=bounds['sounding_max']
                 and bounds['written_min']<=p[0]-part['transposition_semitones']<=bounds['written_max'] for p in c.pitches))
@@ -464,8 +475,14 @@ def _validate_uncached(source):
                 ((key,start,end,voice['role'],row_harmonies[key]['harmony_id'],domain)
                  for key,start,end,voice,part,domain in decisions), suffix_masks)
             if transfer is not None:
-                require(all(actual[k] in suffix_masks[k] for k in transfer['answer']), 'TRANSFER_TARGET')
-                transfer = _observed_transfer(source, transfer)
+                observations = []
+                used = set()
+                for link in (transfer, *transfer.get('echoes', ())):
+                    require(used.isdisjoint(link['answer']) and
+                            all(actual[k] in suffix_masks[k] for k in link['answer']), 'TRANSFER_TARGET')
+                    used.update(link['answer'])
+                    observations.append(_observed_transfer(source, link))
+                transfer = dict(observations[0],echoes=observations[1:])
         coverage,cover=prepare(contexts,heard,[{row_harmonies[r[0]]['harmony_id'] for r in g} for g in groups])
         initial=((),coverage)
     def compute_sampled_graph(graph_source):
@@ -473,7 +490,7 @@ def _validate_uncached(source):
         # shared pure sampler owns probability arithmetic, never musical truth.
         # Only the independently reconstructed next-domain suffix equivalence
         # may normalize history. No optimizer dominance or cheapest prefix.
-        from score_data_generator.notation.path_sampling import sample_paths,result_mapping,instrumental_edge_storage
+        from score_data_generator.notation.path_sampling import sample_paths,result_mapping,role_edge_storage
         from .functional_dialogue import reply_endings
         answer_endings = reply_endings(graph_source)
         seed=graph_source['score_variation']['policy']['root_seed']
@@ -484,7 +501,7 @@ def _validate_uncached(source):
             for row in group})) for group in groups)
         laws=laws_for(selection_mode,seed,'constrained_voicing',episodes)
         address=[seed,'constrained_voicing',[(v['voice_id'],v['role']) for v in graph_source['voices']]]
-        edge_storage = instrumental_edge_storage(spec)
+        edge_storage = role_edge_storage(spec)
         # Exact lane arithmetic is reusable for the piano graph as well. The
         # storage format only governs persistence of the graph's path masses.
         cached = _ReaderEdges(roles) if role_motion and search_profile is not None else None
@@ -614,6 +631,11 @@ def _validate_uncached(source):
                     else canonical_history(next_state,future_history[layer]))
             return ((next_state,covered) if coverage_enabled else next_state),cost
         instrumental = spec.get('arrangement_order') == 'instrumental_roles'
+        if cached is not None and coverage_enabled and not instrumental and not strict:
+            from score_data_generator.notation.role_motion import factor_timed_attacks
+            advance = factor_timed_attacks(advance,
+                (((voice['voice_id'], domain) for *_, voice, part, domain in group)
+                 for group in groups), times, roles, future_history)
         if cached is not None and coverage_enabled and (instrumental or 'free' in laws):
             from score_data_generator.notation.role_motion import factor_repetition_memory
             advance=factor_repetition_memory(advance, (
@@ -898,7 +920,8 @@ def _texture_graph_source(source, occupancy=None):
         receipt=realizations.get(members[0]['event_id']);require(receipt is not None,'CONSTRAINED_TEXTURE_ANCHOR')
         leaves=receipt['final_leaves']; lanes={p['lane_id']:p for p in leaves}
         from score_data_generator.notation.musical_variety import selected as varied, texture_order
-        order=(texture_order(source['score_variation'],group['voice_id'],group['measure_index'],len(leaves),len(members))
+        order=(texture_order(source['score_variation'],group['voice_id'],group['measure_index'],len(leaves),len(members),
+                durations=tuple(_ratio(e['duration']) for e in members),start=_ratio(group['onset']))
             if varied(source['score_variation']) else tuple(i%len(leaves) for i in range(len(members))))
         require(group['lane_ids']==[leaves[i]['lane_id'] for i in order],
             'CONSTRAINED_TEXTURE_LANE_ORDER')

@@ -60,6 +60,13 @@ def validate_source(source):
     if projected:
         require(all(v in {b['voice_id'] for b in selected['bars']} for v, _ in voices), 'SCORE_VARIATION_VIEW_VOICES')
         return {'status': 'PROJECTED_PLAN_BOUND_TO_FULL_AUTHORITY'}
+    # Role motion, tonal spelling and advanced sonorities all describe the
+    # same musical pitch. An octave line changes the printed octave only.
+    # The inverse checks the entire display plan and replays its projection.
+    if 'piano_display_plan' in source:
+        from .piano_display import music_source
+        source = music_source(source)
+        selected = source['score_variation']
     count = len(source['measures']); first = source['state_timeline'][0]
     meter = (first['meter_count'], first['meter_unit'])
     policy = source.get('polyphony', {}).get('policy')

@@ -37,6 +37,157 @@ def _candidates(count, pages, preferred_systems):
     return result
 
 
+def adaptive_piano_target(score, page, prior, budgets):
+    """Refine an automatic target after the voice and pulse plan is known.
+
+    Four independent layers may need more horizontal room *and* fewer
+    systems than the two-staff body estimate. Keep explicit page requests
+    and candidate maps with the caller. Return only a planning estimate;
+    measured margins, envelopes and minimum spacing remain mandatory.
+    """
+    if (score.family != 'piano_grand_staff' or 'adaptive_staff_gap' not in page
+            or page.get('systems_per_page') or page.get('exact_breaks')
+            or score.measure_repeats is not None or score.view_projection is not None):
+        return None
+    from collections import defaultdict
+    from score_data_generator.core.page_layout import body_system_estimate
+
+    layers = defaultdict(set)
+    for event in score.events:
+        if event.notes:
+            layers[event.semantic_staff_id].add(event.voice_id)
+    if len(layers) != 2 or not any(len(ids) > 1 for ids in layers.values()):
+        return None
+
+    systems = max(1, body_system_estimate(2, page_format=page['page_format'], polyphony=True)
+                  - sum(len(ids) > 1 for ids in layers.values()))
+    return _pressure_target(score, page, prior, budgets, systems, 5)
+
+
+def _ledger_grace_bars(score, readings):
+    """Find short, unmetered inserts sharing a ledger with the preceding attack.
+
+    The attack grid has no column for these notes. The measure remains
+    intact and both the principal and the grace must keep their own ink.
+    """
+    groups = [g for g in getattr(score, 'grace_groups', ())
+              if g.placement == 'before' and hasattr(g.notes[0], 'written_pitch')]
+    if not groups:
+        return set()
+    from dataclasses import asdict
+    from score_data_generator.core.notation import active_state
+    from score_data_generator.geometry.pitch_alignment import expected_staff_step
+    from score_data_generator.geometry.ledger_alignment import ledger_steps
+
+    def levels(note, event):
+        staff = event.display_staff_id
+        if staff in readings:
+            shape, line = readings[staff]
+            line = int(line)
+        else:
+            state = active_state(score, staff, event.measure_index, event.onset)
+            shape, line = state.clef_shape, state.clef_line
+        if shape not in ('C', 'F', 'G'):
+            return ()
+        context = dict(clef_shape=shape, clef_line=line, written_pitch_is_display_pitch=True)
+        return ledger_steps(expected_staff_step(asdict(note.written_pitch), context))
+
+    by_end = {}
+    anchors = {g.anchor_event_id: g for g in groups}
+    focused = set()
+    for event in score.events:
+        by_end[event.voice_id, event.measure_index, event.onset + event.duration] = event
+    for event in score.events:
+        group = anchors.get(event.event_id)
+        if group is None:
+            continue
+        previous = by_end.get((event.voice_id, event.measure_index, event.onset))
+        if previous is None or previous.display_staff_id != event.display_staff_id:
+            continue
+        first = set(levels(group.notes[0], event))
+        if first and any(first.intersection(levels(n, previous)) for n in previous.notes
+                         if hasattr(n, 'written_pitch')):
+            focused.add(event.measure_index)
+    return focused
+
+
+def adaptive_ensemble_target(score, page, prior, budgets, *, readings=None):
+    """Use the actual combined onset grid for an unpaginated ensemble.
+
+    A bar count alone cannot distinguish four parts in unison from
+    interleaved short notes, rests and tuplets on separate staves.
+    """
+    if (score.family != 'ensemble_score_bounded' or len(score.staves) < 3
+            or page.get('systems_per_page') or page.get('exact_breaks')
+            or score.measure_repeats is not None or score.view_projection is not None):
+        return None
+    from score_data_generator.core.page_layout import body_system_estimate
+
+    # Three single-voice staves can fill the four lines already estimated
+    # for A4. Reserve an extra lane for larger groups or polyphonic parts.
+    systems = body_system_estimate(len(score.staves), page_format=page['page_format'])
+    if len(score.staves) > 3 or len(score.voices) > len(score.staves):
+        systems = max(1, systems - 1)
+    return _pressure_target(score, page, prior, budgets, systems, 2,
+                            protected=_ledger_grace_bars(score, readings or {}))
+
+
+def _pressure_target(score, page, prior, budgets, systems, column_mm, *, protected=()):
+    from score_data_generator.core.notation_packing import measure_pressures
+
+    width = (210 if page['page_format'] == 'A4_portrait' else 297) - 2*page['margin_mm']
+    cells = max(1, width // column_mm)
+    weights = measure_pressures(score, tuplet_labels=True)
+    cost = sum(weights.values())
+    bars = len(score.measures)
+    lines = min(bars, max(ceil(bars/6), ceil(cost / (12*cells))))
+    target = ceil(lines / systems)
+    limit = min(16, bars, budgets['max_pages_per_parent'], budgets['max_clean_pages'])
+    pages = max(prior, min(limit, target))
+    if pages == prior:
+        return None
+    # A partial last page must not turn a total of four required lines
+    # into six short ones. Include taller and shorter alternatives as usual.
+    preferred = (min(systems, ceil(lines / pages))
+                 if score.family == 'ensemble_score_bounded' else systems)
+    rows = _candidates(bars, pages, preferred)
+    estimate = dict(primary_pages=pages, body_estimate=prior, pressure_units=cost,
+                preferred_columns=cells, preferred_systems=preferred, line_estimate=lines,
+                unconstrained_pages=target, page_limit=limit)
+    balanced = _balanced_candidates(score, rows, weights)
+    if protected:
+        estimate['ledger_grace_measures'] = sorted(protected)
+        first = balanced[0]
+        alternative = _reserve_columns(first, weights, protected, 12*cells)
+        if alternative != first:
+            # Replace the horizontal split only. Keep the other vertical
+            # choices and do not retry the same crowded line on failure.
+            balanced = [alternative, *[x for x in balanced[1:] if x != alternative]]
+    return estimate, balanced
+
+
+def _reserve_columns(pages, weights, protected, preferred):
+    from score_data_generator.notation.packing import balanced_token_lines
+
+    cursor, limit, spills = 1, 0, False
+    for page in pages:
+        for size in page:
+            bars = range(cursor, cursor + size)
+            load = sum(weights[n] for n in bars)
+            limit = max(limit, load)
+            if load > preferred and not protected.isdisjoint(bars):
+                spills = True
+            cursor += size
+    if not spills:
+        return pages
+
+    tokens = tuple((n,) for n in range(1, cursor))
+    lines = balanced_token_lines(tokens, weights, sum(map(len, pages)),
+                                 overflow=(protected, preferred, limit))
+    sizes = iter(map(len, lines))
+    return [[next(sizes) for _ in page] for page in pages]
+
+
 def pressure_candidates(score, rows):
     """Rebalance a derived full score after composition, before rendering.
 
@@ -51,8 +202,14 @@ def pressure_candidates(score, rows):
     systems = sum(map(len, first))
     if systems == 1 or systems == len(score.measures):
         return rows
-    from score_data_generator.core.notation_packing import balanced_token_lines, measure_pressures
-    weights = measure_pressures(score, tuplet_labels=True)
+    from score_data_generator.core.notation_packing import measure_pressures
+    return _balanced_candidates(score, rows, measure_pressures(score, tuplet_labels=True))
+
+
+def _balanced_candidates(score, rows, weights):
+    from score_data_generator.notation.packing import balanced_token_lines
+    first = rows[0]
+    systems = sum(map(len, first))
     tokens = tuple((measure.number,) for measure in score.measures)
     lines = balanced_token_lines(tokens, weights, systems)
     replacement = []
@@ -76,7 +233,59 @@ def pressure_candidates(score, rows):
     new_max, new_total = costs(replacement)
     if new_max > old_max or new_total >= old_total:
         return rows
-    return [replacement, *[row for row in rows if row != replacement][:3]]
+    options = [replacement, *[row for row in rows if row != replacement]]
+    # A better horizontal partition must not evict the only short layout.
+    # Keep the original first choice as fallback, then reserve a slot for
+    # reducing the number of systems if the taller alternatives overflow.
+    if len(options) > 4 and getattr(score, 'family', None) == 'piano_grand_staff':
+        heights = [max(map(len, option)) for option in options]
+        shortest = heights.index(min(heights))
+        if shortest >= 4:
+            options[3] = options[shortest]
+    return options[:4]
+
+
+def view_pressure_candidates(score, view):
+    """Rank automatic, uncompressed part layouts using only the visible player.
+
+    Projecting each Score merely to count columns would run the source
+    validators again. Staff ownership is enough for this estimate. Leave
+    condensed systems, overlays and compressed tokens to their own owners.
+    """
+    from score_data_generator.core.notation_packing import measure_pressures
+    rows = view['page_layout']['document_context']['candidates']
+    number = view.get('part_index')
+    if (not number or score.view_projection is not None or score.measure_repeats is not None
+            or view.get('compress_rests') or view.get('cue_overlay') or view.get('ossia_display')
+            or view.get('kind') or view.get('repeat_expanded_control')):
+        return rows
+    tab = view.get('notation_representation') == 'tablature'
+    weights = measure_pressures(score, part_id=score.parts[number-1].part_id, tablature=tab,
+                                tuplet_labels=True)
+    # Retain the source-level line limits. A derived TAB has exterior stem
+    # lanes on both sides and a different system estimate from its staff.
+    # Prefer a complete page without stretching a handful of beat columns
+    # to an entire line. Fit still has to qualify every printed page.
+    pages = len(rows[0])
+    if tab:
+        from score_data_generator.core.page_layout import body_system_estimate
+        limit = body_system_estimate(1, tablature=True,
+            page_format=view['page_layout']['page_format'])
+    else:
+        limit = max(len(p) for p in rows[0])
+    columns = 18  # preferred density only, in the 12-unit column cost
+    target = min(limit, max(5, ceil(sum(weights.values())/(12*columns*pages))))
+    choices = _candidates(len(score.measures), pages, target)
+    balanced = _balanced_candidates(score, choices, weights)
+    # A supplied exact order never comes here. Keep the previous automatic
+    # partition available if the compact candidate is too crowded.
+    result = []
+    for row in (balanced[0], rows[0], *balanced[1:], *rows[1:]):
+        if row not in result:
+            result.append(row)
+            if len(result) == 4:
+                break
+    return result
 
 
 def fixed_music_reflow(source_plan, primary_pages, *, sibling_pages=None, candidates=None):
@@ -121,6 +330,10 @@ def fixed_music_reflow(source_plan, primary_pages, *, sibling_pages=None, candid
             raise CandidateRejected('UNSUPPORTED', 'existing kit document owner supports 8 bars and 1..3 pages')
         if view == 'full_score':
             staves = sum(2 if p['instrument_id'] == 'piano' else 1 for p in parts) if parts else None
+        elif view == 'compact_satb':
+            # SATB has two physical staves in the condensed view. Counting
+            # a single part here previously exhausted all fits at 6–8 systems.
+            staves = 2
         else:
             staves = 1
         preferred = min(8, estimated_systems(parent['family'], PageLayout.from_mapping(intent['page_layout']),

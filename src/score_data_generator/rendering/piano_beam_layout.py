@@ -24,7 +24,7 @@ def _keys(observation):
     return {(row['code'], tuple(row['owner_ids'])) for row in observation['violations']}
 
 
-def _targets(inventory, observation):
+def _targets(inventory, observation, evidence=None):
     heads = {row['id']: row for row in inventory['heads']}
     beams = {row['id']: row for row in inventory['beams']}
     stems = {row['id']: row for row in inventory['stems']}
@@ -43,8 +43,15 @@ def _targets(inventory, observation):
             beam_id, obstacle_id = failure['owner_ids']
             # A grace/unbeamed stem is fixed ink. Move only the complete,
             # source-owned main stack; every original hard gate still applies.
-            if beam_id in beams and obstacles[obstacle_id]['kind'] == 'unbeamed_stem':
-                targets.add(beams[beam_id]['group_id'])
+            if beam_id not in beams:
+                continue
+            gid = beams[beam_id]['group_id']
+            ink = obstacles[obstacle_id]['kind']
+            owner = (evidence or {}).get(obstacle_id, {}).get('source_owner', {})
+            if ink == 'unbeamed_stem' or (ink == 'accidental'
+                    and owner.get('event_id') in groups[gid]['event_ids']
+                    and owner.get('grace_group_id') is None):
+                targets.add(gid)
     return targets
 
 
@@ -76,11 +83,11 @@ def _translated(inventory, group, dy):
     return candidate
 
 
-def _proposal(inventory):
+def _proposal(inventory, evidence=None):
     """First passing finite candidate per source group; never mutate input."""
     observation = inspect_inventory(inventory)
     original_observation = observation
-    targets = _targets(inventory, observation)
+    targets = _targets(inventory, observation, evidence)
     if not targets:
         return inventory, [], original_observation, observation
     current, changes = inventory, []
@@ -202,7 +209,7 @@ def finalize_piano_beams(payload, score, engraving, raster_size=None):
         raise ValueError('PIANO_BEAM_REPAIR_REQUIRES_ORIGINAL_STAGE')
     page = _page(index, mapping, source=source)
     before = build_inventory(index, source, mapping, page)
-    proposed, changes, original_observation, _ = _proposal(before['inventory'])
+    proposed, changes, original_observation, _ = _proposal(before['inventory'], before['evidence'])
     if not changes:
         return payload
     original_bounds = {node.get('data-id'): _box(index, node) for node in index.elements

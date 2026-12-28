@@ -179,6 +179,7 @@ def validate_span_links(semantic, visual, alignment):
             require(len(membership) == len(set(membership)) and set(membership) == set(fragment["shape_numbers"]), "SPAN_COMPONENT_FRAGMENT_MEMBERSHIP")
             if source["kind"] == "glissando" and source["value"] == "straight" and end:
                 _validate_grace_approach(semantic, source, fragment, visual)
+                _validate_inner_attacks(semantic, source, fragment, visual)
             if source["kind"] == "glissando" and role == "CONTINUE":
                 from .span_staff import validate_middle_staff_reference
                 clean_row = next(r for r in aligned if r["relation_id"] == identity)
@@ -194,6 +195,31 @@ def validate_span_links(semantic, visual, alignment):
                 and region.get("source_shape_numbers") and region.get("geometry", {}).get("kind") not in {None, "NOT_COMPUTED"}
                 and all(region.get(k) == owner[k] for k in ("part_id", "semantic_staff_id", "display_staff_id", "voice_id")), "SPAN_ACTUAL_LABEL_SOURCE")
             _geometry_projection(region, visual["coordinate_space"])
+
+
+def _validate_inner_attacks(semantic, control, fragment, visual):
+    """Rebind both ends and every intervening head/rest from package objects."""
+    from score_data_generator.geometry.span_clearance import shared_staff_crossing, segment_shift
+
+    if visual["coordinate_space"] != "CLEAN_PX" or not shared_staff_crossing(semantic, control["event_ids"]):
+        return
+    rows = [o for o in visual["objects"] if o["engraving_system_id"] == fragment["engraving_system_id"]]
+    strokes = [o for o in rows if o["source_shape_number"] in fragment["shape_numbers"]]
+    require(len(strokes) == 1 and strokes[0]["class_key"] == "glissando_line", "SPAN_LOCAL_STRAIGHT_LINE")
+    targets, obstacles = {}, []
+    for obj in rows:
+        if not obj["class_key"].startswith(("notehead_", "rhythm_slash_", "rest_")):
+            continue
+        owners = set(obj.get("tone_ids", ())) & set(control["note_ids"])
+        box = obj["geometry"]["bbox_xyxy"]
+        if owners and obj["class_key"].startswith("notehead_"):
+            require(len(owners) == 1 and not targets.keys() & owners, "SPAN_LOCAL_AMBIGUOUS_HEAD")
+            targets[owners.pop()] = box
+        else:
+            obstacles.append(box)
+    require(set(targets) == set(control["note_ids"]), "SPAN_LOCAL_TARGET_HEADS")
+    segment_shift(strokes[0]["geometry"], [targets[i] for i in control["note_ids"]],
+                  obstacles, validate_only=True)
 
 
 def _validate_grace_approach(semantic, control, fragment, visual):

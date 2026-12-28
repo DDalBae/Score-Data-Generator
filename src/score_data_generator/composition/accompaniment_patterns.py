@@ -115,7 +115,11 @@ class PianoAccompanimentAllocation:
                 owned = binding(self.controlled, voice.voice_id, measure)
                 return tuple(Cell((NotatedDuration(*d),), rest_indices=(0,) if rest else ())
                     for d, rest in voice_durations(owned, voice.voice_id, duration))
-            specs = grouped_cells((state.meter_count, state.meter_unit), state.beat_groups,
+            from score_data_generator.notation.phrase_figures import figure
+            carry = (figure(self.controlled, voice.voice_id, measure, start, duration,
+                            self.pattern_at(measure,start), state.beat_groups, virtual=virtual)
+                     if role=='accompaniment' and self.local_textures else None)
+            specs = carry or grouped_cells((state.meter_count, state.meter_unit), state.beat_groups,
                 role=role, measure=measure, start=start, duration=duration,
                 pattern=self.pattern_at(measure,start) if role == "accompaniment" else None,
                 texture_selected=self.planned_textures, virtual=virtual,
@@ -170,9 +174,8 @@ class PianoAccompanimentAllocation:
 
     def bind(self, events, *, harmonies=(), states=()):
         if self.local_textures:
-            # Score assembly owns a fresh allocation. Recover the same addressed
-            # pre-event choices from the actual harmonic/metric schedule, never
-            # infer them from emitted notes or leave an empty local authority.
+            # Cross-check the pre-event choices against the actual harmonic
+            # and metric schedule before binding the emitted events.
             from score_data_generator.notation.accompaniment_patterns import interval_texture_choice
             if not harmonies or not states:
                 raise ValueError('LOCAL_TEXTURE_INTERVAL_BINDING_CONTEXT')

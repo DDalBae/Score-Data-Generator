@@ -3,6 +3,7 @@
 This writes SMF bytes without native rendering, synthesis, or score mutation.
 The fixed microsecond grid represents performed seconds, not notated bars.
 """
+from score_data_generator.contracts.metrical_preview import ENSEMBLE_FAMILIES
 from score_data_generator.notation.rule_sampling import POLICIES as RULE_SAMPLING_POLICIES
 from decimal import Decimal, localcontext, ROUND_HALF_EVEN
 from fractions import Fraction
@@ -187,13 +188,16 @@ def _kit_scope(source):
     from score_data_generator.core.score import Score
     Score.from_mapping(source)
     from .percussion_grace import preview_context
+    from .percussion_techniques import validate_source as technique_controls
     has_grace_selection = 'percussion_grace_plan' in source or bool(source.get('grace_groups'))
     explicit_graces = has_grace_selection and preview_context(source)
+    owned = technique_controls(source)
     if (source.get('family')!='drumset' or source.get('sound_kind')!='unpitched'
             or len(source['voices'])!=2 or len(source['parts'])!=1
             or source['parts'][0]['instrument_id']!='drumset'
             or 'temporal_domain' in source or has_grace_selection and not explicit_graces
-            or any(c['kind'] not in {'articulation','sticking'} for c in source['notation_controls'])
+            or any(c['kind'] not in {'articulation', 'sticking'} and c['control_id'] not in owned
+                   for c in source['notation_controls'])
             or any(e.get('sound_kind')!='unpitched' or any(type(n.get('playback_midi_key')) is not int
                 or 'sounding_midi' in n or 'written_pitch' in n for n in e['notes']) for e in source['events'])):
         raise ValueError('PERFORMANCE_TWO_VOICE_KIT_SCOPE')
@@ -224,7 +228,7 @@ def _ensemble_scope(source):
     from .percussion_registry import kit_mapping, KIT_MAP_ID, METERED_KIT_MAP_ID
     from .instrument_registry import ENSEMBLE_GM_PROGRAMS
     Score.from_mapping(source)
-    if (source['family'] not in {'ensemble_score_bounded', 'piano_vocal', 'choir_satb_open', 'lead_sheet'}
+    if (source['family'] not in ENSEMBLE_FAMILIES
             or source.get('temporal_domain')
             or source.get('view_projection') or not 1 <= len(source['parts']) <= 12):
         raise ValueError('PERFORMANCE_ENSEMBLE_METRICAL_SCOPE')
@@ -253,6 +257,20 @@ def _ensemble_scope(source):
     directions = _printed_directions(source)
     untimed = []
     for control in source.get('notation_controls', ()):
+        if control['kind'] == 'tremolo_single':
+            # The source note determines the clock. Three printed strokes
+            # do not specify three attacks or a subdivision of this beat.
+            if (control['value'] != 'unmeasured'
+                    or not (source.get('musical_notation') or {}).get('occurrence_plan')
+                    or control.get('performance_policy') != 'UNRESOLVED_UNMEASURED_PERFORMANCE'
+                    or instrument_for_voice.get(control.get('voice_id')) != 'marimba'
+                    or (control.get('occurrence') or {}).get('attachment') != 'event'
+                    or len(control['event_ids']) != 1 or control['note_ids']):
+                raise ValueError('PERFORMANCE_ENSEMBLE_ROLL_SCOPE')
+            untimed.append({key:control[key] for key in (
+                'control_id', 'kind', 'event_ids', 'note_ids', 'staff_id', 'voice_id',
+                'value', 'strokes', 'performance_policy')})
+            continue
         if control['kind'] not in {'arpeggio', 'pedal', 'fermata', 'glissando'}:
             continue
         if control['kind'] == 'fermata' and expressive_curve_selected(source.get('tempo_timeline')):
@@ -272,9 +290,18 @@ def _ensemble_scope(source):
     tab = source.get('tablature')
     if tab is not None:
         from .instrumental_strategy import VOICES
-        if (source.get('instrumentation', {}).get('policy_id') != VOICES
-                or not source.get('composition_strategy') or list(parts.values()) != ['guitar']
-                or len(instrument_for_voice) != 2 or tab.get('view_kind') != 'standard'
+        from .instrument_registry import POLICY as SINGLE
+        # The two types of guitar staff share a single sounding stream per
+        # voice. TAB is a second view of those attacks, never another track.
+        instrumentation = source.get('instrumentation', {})
+        expected = {SINGLE: 1, VOICES: 2}.get(instrumentation.get('policy_id'))
+        selection = (source.get('composition_strategy') or {}).get('selection', {})
+        if (not selection or list(parts.values()) != ['guitar']
+                or expected != len(instrument_for_voice)
+                or (expected == 1 and (selection.get('instrumental_polyphony') is not False
+                    or source['voices'][0]['role'] != 'melody'
+                    or any(len(e['notes']) > 1 for e in source['events'])))
+                or tab.get('view_kind') != 'standard'
                 or tab.get('policy_id') != 'modern-string-tab-v2'
                 or set(tab) != {'policy_id', 'view_kind', 'setups', 'assignments', 'diagrams'}
                 or source.get('instrument_techniques')):
@@ -316,7 +343,16 @@ def validate_scope(source, *, profile=None):
     else:
         point_clock(source, profile=profile)
     tab_reference = profile in (REFERENCE_PROFILE, ENSEMBLE_PROFILE) and scope.get('tablature_performance') == 'SOURCE_NOTE_PITCH_AND_METRICAL_TIME_ONLY'
-    if source.get('grace_groups') and scope is None or (source.get('tablature') and (not tab_reference)) or any((c['kind'] not in {'dynamic', 'articulation', 'hairpin', 'fermata'} | ({'sticking', 'breath', 'ornament', 'arpeggio', 'pedal', 'glissando'} if profile == ENSEMBLE_PROFILE else {'sticking'} if profile == KIT_PROFILE else set()) and (not (c['kind'] == 'fingering' and c.get('control_id') in finger_controls)) for c in source.get('notation_controls', []))) or any((r['kind'] in {'gliss', 'glissando', 'trill', 'ottava', 'pedal'} for r in source.get('relations', []))):
+    # _kit_scope checks the exact legend and editorial IDs against snare
+    # occurrences. A legend never introduces another timed note or effect.
+    allowed = {'dynamic', 'articulation', 'hairpin', 'fermata'}
+    if profile == ENSEMBLE_PROFILE:
+        allowed.update({'sticking', 'breath', 'ornament', 'arpeggio', 'pedal', 'glissando', 'tremolo_single'})
+    unknown = profile != KIT_PROFILE and any(
+        c['kind'] not in allowed and not (c['kind'] == 'fingering' and c.get('control_id') in finger_controls)
+        for c in source.get('notation_controls', []))
+    if (source.get('grace_groups') and scope is None or source.get('tablature') and not tab_reference or unknown
+            or any(r['kind'] in {'gliss', 'glissando', 'trill', 'ottava', 'pedal'} for r in source.get('relations', []))):
         raise ValueError('PERFORMANCE_CONTROL_NOT_SUPPORTED')
     if profile not in (KIT_PROFILE, ENSEMBLE_PROFILE) and any((e.get('sound_kind', 'pitched') != 'pitched' for e in source['events'])):
         raise ValueError('PERFORMANCE_UNPITCHED_NOT_SUPPORTED')
@@ -339,7 +375,7 @@ def point_clock(source, *, profile=None):
         from .metrical_visits import scope, clock
         return clock(source, scope(source)['traversal']['visits'])
     from .tempo_timeline import BAR_POLICY, timing_projection
-    if (profile == ENSEMBLE_PROFILE and source.get('family') == 'ensemble_score_bounded'
+    if (profile == ENSEMBLE_PROFILE and source.get('family') in ENSEMBLE_FAMILIES
             and source.get('tempo_timeline') == {'policy_id': BAR_POLICY}
             and source.get('composition_strategy', {}).get('selection', {}).get('policy_id')
             == 'instrumental-section-strategy-v1'):

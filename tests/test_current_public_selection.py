@@ -59,7 +59,7 @@ def test_conditional_choice_reproduces_and_presentation_cannot_redraw_music():
 @pytest.mark.parametrize('literal_auto', [False, True])
 def test_functional_receipt_distinguishes_auto_from_delegated_inputs(literal_auto):
     raw = dict(policy_id='shared-music-request', family='grouped_piano',
-        root_seed=4663367124572134005, development_scope='shared')
+        root_seed=15, composition_strategy='functional', development_scope='shared')
     if literal_auto:
         raw.update(body_measures='auto', difficulty='auto', meter='auto', primary_pages='auto')
     before = deepcopy(raw)
@@ -68,7 +68,7 @@ def test_functional_receipt_distinguishes_auto_from_delegated_inputs(literal_aut
         and r.get('scope')=='public_request')
     assert body['origin']=='auto' and body['selected']==32
     assert body['domain']==[8,12,16,20,24,28,32]
-    assert body['address']==['shared-music-request',4663367124572134005,'structure','body_measures']
+    assert body['address']==['shared-music-request',15,'structure','body_measures']
     assert body['original']==('auto' if literal_auto else 'OMITTED')
     for field in ('body_measures', 'difficulty', 'meter'):
         row = next(r for r in resolved.choices if r['field']==field
@@ -82,7 +82,7 @@ def test_functional_receipt_distinguishes_auto_from_delegated_inputs(literal_aut
 
 def test_functional_receipt_preserves_explicit_locks_and_document_target():
     raw = dict(policy_id='shared-music-request', family='grouped_piano',
-        root_seed=4663367124572134005, composition_strategy='functional',
+        root_seed=15, composition_strategy='functional',
         body_measures=16, primary_pages=1, difficulty='D2', meter=[4,4])
     before = deepcopy(raw)
     resolved = resolve_request(raw)
@@ -101,7 +101,7 @@ def test_functional_receipt_annotation_cannot_change_generation_bytes(monkeypatc
     import json
     from score_data_generator.planning import strategy_request
     raw = dict(policy_id='shared-music-request', family='grouped_piano',
-        root_seed=4663367124572134005, development_scope='shared')
+        root_seed=15, composition_strategy='functional', development_scope='shared')
     annotated = resolve_request(raw)
     monkeypatch.setattr(strategy_request, '_functional_receipts',
         lambda choices, original, upstream: choices)

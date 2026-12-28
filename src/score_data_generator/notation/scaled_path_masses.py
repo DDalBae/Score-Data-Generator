@@ -21,6 +21,9 @@ REVISION = 'scaled-complete-path-integers-v1'
 # Canonical rationals use the limit selected by the caller's receipt policy.
 MAX_SCALED_BITS = 65_536
 CACHE_ENTRIES = 1024
+_DOT_AT = MAX_MASS_OPERATIONS // 2
+_BLOCK_ROWS = 8192
+_GROUP_AT = 512
 MAX_ROWS = 65_536
 MAX_LAYERS = 1024
 
@@ -109,6 +112,7 @@ def _ram(pool, sizes, scales, bits, max_degree, q_bytes, graph_arithmetic_bytes)
     # Charge a full original-index key and a full-width contribution per
     # direct LRU entry, including a transient insertion prior to eviction.
     cache = (CACHE_ENTRIES + 1) * (512 + key + large)
+    dot_capacity = cache
     # Representative lookup uses the cache allocation before the LRU opens.
     cache += getsizeof(array('H')) + max(sizes) * array('H').itemsize
     # One row's grouping lists, positive CDF amplitudes and arithmetic
@@ -116,10 +120,18 @@ def _ram(pool, sizes, scales, bits, max_degree, q_bytes, graph_arithmetic_bytes)
     row = (max_degree + 1) * (4 * large + 512)
     trace = (len(sizes) + 1) * (12 * large + 1024)
     overhead = q_bytes + sum(map(getsizeof,scales)) + 12 * large + 65_536
-    used = graph_arithmetic_bytes + pool.ram_bytes(sizes,bits) + cache + row + trace + overhead
+    shared = graph_arithmetic_bytes + pool.ram_bytes(sizes,bits) + row + overhead
+    # Preserve the grouping and LRU schedule of already affordable graphs.
+    # _build returns only the workspace vectors and integer counters. Its
+    # alias table, cache and two adjacent columns are gone before _draw
+    # allocates any path or trace, including during a proposal retry.
+    # Keep every shared allocation and both peak reservations in the bound.
+    used = shared + cache + trace
+    if used > MAX_MASS_STORAGE_BYTES:
+        used = shared + max(cache, trace)
     if used > MAX_MASS_STORAGE_BYTES:
         raise ValueError('PATH_SAMPLING_MASS_STORAGE_LIMIT')
-    return used
+    return used, dot_capacity
 
 
 def _quotient_bits(value, divisor):
@@ -162,21 +174,36 @@ class _Wire:
                 raise ValueError('PATH_SAMPLING_MASS_BITS_LIMIT')
 
 
-def _suffix_aliases(values, count):
+def _suffix_aliases(values, count, *, broad=False):
     """Within one common scale equal numerators have identical arithmetic.
 
     Use the original state indices in the CDF. Dropping an alias on eviction
     only costs a future addition, never a path or an occurrence of an edge.
     """
     indices = array('H', [0]) * count
+    # A bounded table of row indices avoids flushing every equality when a
+    # wide layer outgrows the small dictionary. Verify the full integer on a
+    # hit. Collisions can only cost reuse. This uses the pre-LRU space
+    # (<= 256 bytes per reserved entry) and at most one extra read per row.
+    table = array('I', [0]) * min(MAX_ROWS, 64*CACHE_ENTRIES) if broad else None
     seen = {}
     dead = None
-    for j in range(count):
-        value = values[j]
+    scan = getattr(values, 'scan_ordered', None)
+    ordered = scan(indices) if scan is not None else (values[j] for j in range(count))
+    for j, value in enumerate(ordered):
         if not value:
             if dead is None:
                 dead = j
             indices[j] = dead
+            continue
+        if table:
+            pos = hash(value) % len(table)
+            saved = table[pos]
+            if saved and values[saved - 1] == value:
+                indices[j] = saved - 1
+            else:
+                indices[j] = j
+                table[pos] = j + 1
             continue
         representative = seen.get(value)
         if representative is None:
@@ -187,29 +214,171 @@ def _suffix_aliases(values, count):
     return indices, dead
 
 
-def _build(graph, flags, tx, sizes, scales, bits, multipliers, work, wire):
+class _DotCache(OrderedDict):
+    """Reuse short products by byte cost within the admitted workspace.
+
+    The ordinary LRU reserves every key at the maximum graph degree.
+    A single term or a short subexpression needs only its own tuple,
+    uint32 words and current numerator. Never retain a reference to a
+    following vector or reuse arithmetic across layers.
+    """
+    def __init__(self, spare):
+        super().__init__()
+        self.spare = spare
+        self.used = 0
+
+    @staticmethod
+    def _size(key, value):
+        # Include dict buckets, links and allocator overhead. The packed
+        # slot and successor are each <= 65535, even in a maximum layer.
+        return 512 + getsizeof(key) + len(key) * getsizeof(0xffffffff) + getsizeof(value)
+
+    def remember(self, key, value):
+        size = self._size(key, value)
+        while self and self.used + size > self.spare:
+            self.used -= self._size(*self.popitem(last=False))
+        if size > self.spare:
+            return
+        self.used += size
+        self[key] = value
+
+
+def _shared_dot(terms, coefficients, following, cache, work):
+    """Exact weighted row sum with common contiguous subexpressions.
+
+    A changed repetition charge commonly affects one edge of an otherwise
+    identical row. Keep the other blocks reusable, even if their coefficients
+    differ. Keys are ordered words of (coefficient index, suffix alias);
+    both are layer-local uint16 indices. Never combine or sort CDF entries.
+    One repeated word still contributes once per occurrence in its parent.
+    The direct LRU has the same worst-case key size reserved by _ram.
+    """
+    value = cache.get(terms)
+    if value is not None:
+        cache.move_to_end(terms)
+        return value, 1
+    hits = 0
+    if len(terms) == 1:
+        word, = terms
+        q = coefficients[word >> 16]
+        numerator = following[word & 65535]
+        if q == 1:
+            value = numerator
+        elif numerator == 1:
+            value = q
+        else:
+            work.charge('group_multiply')
+            value = q * numerator
+    else:
+        # A power-of-two prefix preserves hits if a row grows at the tail.
+        cut = 1 << ((len(terms) - 1).bit_length() - 1)
+        left, first = _shared_dot(terms[:cut], coefficients, following, cache, work)
+        right, last = _shared_dot(terms[cut:], coefficients, following, cache, work)
+        hits = first + last
+        work.charge('row_sum')
+        value = left + right
+    cache.remember(terms, value)
+    return value, hits
+
+
+def _group_window(sizes, bits, ram):
+    """Bound both the transient sort keys and full-width pending results."""
+    per_row = 320 + getsizeof((1 << max(bits)) - 1)
+    width = min(max(sizes), _BLOCK_ROWS, max(0, MAX_MASS_STORAGE_BYTES-ram)//per_row)
+    return (width, width * per_row) if width >= _GROUP_AT else (0, 0)
+
+
+def _weighted_blocks(layer, aliases, dead, coefficients, following, cache, work, width):
+    """Visit similar successor rows together. Publish in original row order.
+
+    Only the arithmetic schedule changes. One centre-edge index per nonempty
+    row is an optional locality hint, never a comparison of musical content.
+    Reads for these hints are counted separately from actual contributions.
+    """
+    def pivot(row):
+        nonlocal probes
+        lo, hi = layer.row_bounds(row)
+        if hi == lo:
+            return -1
+        pos = (lo + hi) // 2
+        _, successor, _ = next(layer.records(pos, pos + 1))
+        probes += 1
+        return aliases[successor]
+
+    probes = 0
+    group = width if width and layer.row_count >= _GROUP_AT else 1
+    for base in range(0, layer.row_count, group):
+        stop = min(base + group, layer.row_count)
+        rows = range(base, stop)
+        order = sorted(rows, key=pivot) if group > 1 else rows
+        pending = [None] * len(rows)
+        for row in order:
+            start, end = layer.row_bounds(row)
+            terms = tuple((slot << 16) | aliases[successor]
+                          for _, successor, slot in layer.records(start, end)
+                          if aliases[successor] != dead)
+            total, matched = (_shared_dot(terms, coefficients, following, cache, work)
+                              if terms else (0, 0))
+            pending[row - base] = total, matched, len(terms), end-start
+        for row in rows:
+            yield row, pending[row - base], probes
+        del pending, order
+
+
+def _column_bytes(size, bits):
+    return getsizeof([]) + size * (calcsize('P') + getsizeof((1 << bits)-1))
+
+
+def _build(graph, flags, tx, sizes, scales, bits, multipliers, work, wire, width=0,
+           dot_bytes=0, column_bytes=0):
     vectors = [None] * len(sizes)
     vectors[-1] = tx.vector(len(graph))
     for j, flag in enumerate(flags):
         if type(flag) is not bool:
             raise ValueError('PATH_SAMPLING_TERMINAL_RESULT_INVALID')
         vectors[-1][j] = int(flag)
-    scans = groups = hits = 0
+    scans = groups = hits = hints = 0
+    # Keep only the two adjacent frontiers when they fit in pre-admitted
+    # space. Never skip the durable row, final digest, or cold CDF access.
+    hot = None
+    pressure = sum(layer.size for layer in graph) >= _DOT_AT
     for i in range(len(graph)-1,-1,-1):
         work.layer = i
         layer = graph[i]
         cache = OrderedDict()
         values = vectors[i] = tx.vector(i)
-        following = vectors[i+1]
-        aliases, dead = _suffix_aliases(following, sizes[i+1])
+        following = vectors[i+1] if hot is None else hot
+        hot = [None] * sizes[i] if _column_bytes(sizes[i], bits[i]) <= column_bytes else None
+        aliases, dead = _suffix_aliases(following, sizes[i+1], broad=bool(width and sizes[i+1] > CACHE_ENTRIES))
+        share_blocks = (pressure and 1 < len(multipliers[i]) <= MAX_ROWS
+                        and any(q != 1 for q in multipliers[i]))
+        if share_blocks:
+            cache = _DotCache(dot_bytes)
+            probes = 0
+            for row, (total, matched, length, scanned), probes in _weighted_blocks(
+                    layer, aliases, dead, multipliers[i], following, cache, work, width):
+                scans += scanned
+                groups += length
+                hits += matched
+                if total < 0 or total.bit_length() > bits[i]:
+                    raise ValueError('SCALED_NUMERATOR_BOUND')
+                wire.observe('state', i, row, total, scales[i], work)
+                values[row] = total
+                if hot is not None:
+                    hot[row] = total
+            hints += probes
+            cache.clear()
+            del aliases
+            work.emit('complete_layer',rows=layer.row_count,scanned_edges=scans,group_hits=hits)
+            continue
         for row in range(layer.row_count):
-            portions = {}
             start, stop = layer.row_bounds(row)
+            scans += stop-start
+            portions = {}
             for _, successor, slot in layer.records(start,stop):
                 index = aliases[successor]
                 if index != dead:
                     portions.setdefault(multipliers[i][slot],[]).append(index)
-            scans += stop-start
             groups += len(portions)
             total = None
             for q, successors in portions.items():
@@ -256,10 +425,12 @@ def _build(graph, flags, tx, sizes, scales, bits, multipliers, work, wire):
                 raise ValueError('SCALED_NUMERATOR_BOUND')
             wire.observe('state',i,row,total,scales[i],work)
             values[row] = total
+            if hot is not None:
+                hot[row] = total
         cache.clear()
         del aliases
         work.emit('complete_layer',rows=layer.row_count,scanned_edges=scans,group_hits=hits)
-    return vectors, dict(scanned_edges=scans,groups=groups,group_hits=hits)
+    return vectors, dict(scanned_edges=scans,groups=groups,group_hits=hits,group_index_probes=hints)
 
 
 def _fraction(numerator, denominator, work):
@@ -403,14 +574,29 @@ def evaluate_scaled(graph, terminal_flags, *, pool, law_schedule, address,
     else:
         storage = nullcontext(pool)
     with storage as workspace:
-        ram = _ram(workspace,sizes,scales,bits,degree,q_bytes,graph_arithmetic_bytes)
+        ram, dot_bytes = _ram(workspace,sizes,scales,bits,degree,q_bytes,graph_arithmetic_bytes)
+        width, extra_ram = _group_window(sizes, bits, ram) if edges >= _DOT_AT else (0, 0)
+        ram += extra_ram
+        if width:
+            # Reuse the LRU reservation and only available space inside
+            # the fixed arithmetic budget. No change to either work limit.
+            dot_slack = min(24 << 20, MAX_MASS_STORAGE_BYTES - ram)
+            dot_bytes += dot_slack
+            ram += dot_slack
+        # Preserve the exact LRU eviction schedule and its published logical
+        # operation count. Frontiers can use only the space left after it.
+        target = max(_column_bytes(n, b) for n, b in zip(sizes[:-1], bits[:-1], strict=True))
+        column_bytes = min((MAX_MASS_STORAGE_BYTES - ram) // 2, target)
+        ram += 2 * column_bytes
         work.emit('storage_preflight',storage_preflight=dict(
+            adjacent_column_bytes=column_bytes,
             **bounds, arithmetic_ram_reserved_bytes=ram, max_scaled_bits=max(bits),
             max_common_denominator_bits=max(s.bit_length() for s in scales),
             max_receipt_bits=max_receipt_bits, edges=edges, state_rows=sum(sizes),
             layers=len(graph)))
         with workspace.open(sizes,edges,bits,**({'replay_reads':extra} if extra else {})) as tx:
-            vectors, stats = _build(graph,terminal_flags,tx,sizes,scales,bits,q,work,wire)
+            with tx.grouped_appends():
+                vectors, stats = _build(graph,terminal_flags,tx,sizes,scales,bits,q,work,wire,width,dot_bytes,column_bytes)
             if stats['scanned_edges'] != edges:
                 raise ValueError('SCALED_EDGE_COUNT')
             for attempt in range(attempts):

@@ -298,6 +298,8 @@ def validate_grammar_source(semantic):
         "major7": (0, 4, 7, 11), "minor7": (0, 3, 7, 10), "diminished": (0, 3, 6), "sus4": (0, 5, 7)}
     from .constrained_voicing import expected_passings
     passings, _ = expected_passings(semantic)
+    from .polyphony import sustained_bass_notes
+    bass_members = sustained_bass_notes(semantic)
     for event in events.values():
         if event.get("sound_kind") != "pitched" or not event["notes"] or voices[event["voice_id"]]["role"] not in {"bass", "support", "block_chord", "broken_chord", "cross_staff_motion"}:
             continue
@@ -326,6 +328,8 @@ def validate_grammar_source(semantic):
                 require(len(event['notes']) == 1 and event['notes'][0]['sounding_midi'] == passing[0],
                     'GRAMMAR_PASSING_EXACT_PITCH')
                 allowed = {passing[0] % 12}
+            elif event['event_id'] in bass_members:
+                allowed = {bass_members[event['event_id']] % 12}
             else:
                 allowed = {_pitch_class(harmony["bass_step"] or harmony["root_step"],
                     harmony["bass_alter"] if harmony["bass_step"] else harmony["root_alter"])}

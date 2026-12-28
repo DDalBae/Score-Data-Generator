@@ -189,7 +189,21 @@ def _layout(index, score, engraving):
             left = max([left_edge] + [b[2] for b in clef_boxes]) + gap
             right = min(event_box[0], boundary) - gap
         boxes = [envelope_for_shapes(index, shapes)["bbox_xyxy"] for _, shapes in blocks]
-        positions = bounded_positions(boxes, space, left, right)
+        try:
+            positions = bounded_positions(boxes, space, left, right)
+        except ValueError as exc:
+            # A grace group at a system entrance may take a fraction of a
+            # space from the key. Only then borrow available space to the
+            # left of the restated clef. Keep the full gap at BOTH edges,
+            # including the opening barline, and leave the grace fixed.
+            if (str(exc) != 'STATE_DISPLAY_LOCAL_CAPACITY' or header is None
+                    or len(clefs) != 1 or pair['cautionary']):
+                raise
+            left = left_edge + gap
+            boxes = [*clef_boxes, *boxes]
+            positions = bounded_positions(boxes, space, left, right)
+            blocks.insert(0, (clefs[0], list(index.descendant_shapes(clefs[0]))))
+            joint_clef = True
         for (node, shapes), box, x in zip(blocks, boxes, positions):
             matrix = frame @ index.matrices[node]
             if abs(matrix.b) > 1e-9 or abs(matrix.c) > 1e-9 or matrix.a <= 0:

@@ -18,6 +18,11 @@ MIXED_PARTS = {
 }
 
 
+# A custom wind pair can have two players of the same instrument. Keep
+# eligibility separate from the independently checked names and ordinals.
+NUMBERED_PART_FAMILIES = frozenset(('wind_string_trio', 'string_quartet', *MIXED_PARTS))
+
+
 def policy_for(logical_family):
     """The two new explicit routes never widen a historical family."""
     return MIXED_POLICY if logical_family in MIXED_PARTS else POLICY

@@ -408,11 +408,20 @@ def build_inventory(index, source_mapping, engraving_mapping, page_no, *, diagno
             'voice_id': event['voice_id'], 'grace_group_id': grace}, 'notehead')
         evidence[identity]['staff_surface_id'] = surface.surface_id
         _require(contours_from_evidence(evidence[identity]) == contours, 'HEAD_LITERAL_REPLAY')
-    expected = {identity for identity, (event, _) in notes.items() if event['measure_index'] in page_measures}
+    # One printed head can represent a whole sequence of tied leaves.
+    # Rebuild the exact cover before asking for heads and beams. No missing
+    # attack, grace or partially covered beam can be waived by the SVG.
+    from score_data_generator.notation.sustain_carriers import allocate, carrier_maps
+    held = allocate(source, engraving)
+    _, by_tone = carrier_maps(held)
+    represented = set(held['represented_relation_ids'])
+    expected = {by_tone[key]['carrier_id'] if key in by_tone else key
+        for key, (event, _) in notes.items() if event['measure_index'] in page_measures}
     _require(set(heads_by_note) == expected, 'ALL_PAGE_NOTEHEAD_MEMBERSHIP')
 
     native_groups = [node for node in index.elements if 'beam' in _classes(node) and _actual(index, node)]
     relations = [row for row in printed[2].values() if row['kind'] == 'beam'
+        and row['relation_id'] not in represented
         and any(events[identity]['measure_index'] in page_measures for identity in row['event_ids'])]
     _require(len({source_id(node) for node in native_groups}) == len(native_groups)
         and {source_id(node) for node in native_groups} == {row['relation_id'] for row in relations}, 'NATIVE_BEAM_SOURCE_MEMBERSHIP')
@@ -471,14 +480,28 @@ def build_inventory(index, source_mapping, engraving_mapping, page_no, *, diagno
         if kind is None:
             continue
         system_id = _system(index, shape.element, systems)
-        stroke = kind in {'hand_bracket', 'fingering_bracket', 'unbeamed_stem'}
+        ledger = kind == 'rest' and index.ancestor(shape.element, 'ledgerLines') is not None
+        stroke = ledger or kind in {'hand_bracket', 'fingering_bracket', 'unbeamed_stem'}
         identity = f'{page_id}.visual_{shape.shape_number:05d}'
         record = _evidence(index, shape, _obstacle_owner(index, shape.element, source, notes, events), kind, stroke=stroke,
             native_stylesheet=native_stylesheet)
         contours = contours_from_evidence(record)
         _require(bool(contours), 'REQUIRED_OBSTACLE_WITHOUT_INK')
-        result['obstacles'].append({'id': identity, 'kind': kind, 'system_id': system_id,
-            'contours': _wire_contours(contours)})
+        obstacle = {'id': identity, 'kind': kind, 'system_id': system_id,
+            'contours': _wire_contours(contours)}
+        if ledger:
+            # A displaced half/whole rest has its own small horizontal line.
+            # Keep the stroke in the obstacle set, bound only to its own glyph.
+            carrier = index.ancestor(shape.element, 'rest')
+            if carrier is None:
+                carrier = index.ancestor(shape.element, 'mRest')
+            glyphs = [item for item in index.descendant_shapes(carrier) if item.visible
+                      and _actual(index, item.element)
+                      and GLYPHS.get(codepoint(item.element), '').startswith('rest_')]
+            _require(len(glyphs) == 1 and source_id(carrier) == record['source_owner'].get('event_id'),
+                     'REST_LEDGER_SOURCE')
+            obstacle['rest_glyph_id'] = f'{page_id}.visual_{glyphs[0].shape_number:05d}'
+        result['obstacles'].append(obstacle)
         evidence[identity] = record
     return {'inventory': result, 'evidence': evidence, 'staff_evidence': staff_evidence,
         **({'diagnostic': {'status': 'PARTIAL_RAW_VECTOR_ONLY', 'full_inventory_status': 'UNOBSERVED',

@@ -305,7 +305,11 @@ def label_groups(source, page_policy):
                     for key, row in pairs.items()}
     parts={s['staff_id']:s['part_id'] for s in source.get('staves',())}
     result={}
-    for group in source.get('staff_groups',()):
+    groups = source.get('staff_groups', ())
+    if source.get('percussion_groove') is not None and page_policy.get('part_label_display') is not None:
+        from .score_display import display_groups
+        groups = display_groups(source, part_label_display=page_policy['part_label_display'])
+    for group in groups:
         if not group['staff_ids'] or group['child_group_ids']:continue
         owners={parts[s] for s in group['staff_ids']}
         if len(owners)!=1:raise ValueError('PART_LABEL_DISPLAY_LEAF_OWNER')

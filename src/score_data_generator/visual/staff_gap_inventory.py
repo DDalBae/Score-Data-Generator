@@ -196,8 +196,22 @@ def _classify(index, shape, system, source, tables, known):
             return role, owner, {'kind': 'stem', 'event_id': owner['event_id'],
                 'group_id': owner['group_id'], 'head_weight': _weight(event['display_staff_id'], system)}
         return role, owner, _staff_motion(owner['display_staff_id'], system)
-    if index.ancestor(element, 'ledgerLines') is not None:
+    ledger = index.ancestor(element, 'ledgerLines')
+    if ledger is not None:
         carrier = index.ancestor(element, 'lineDash')
+        # A displaced rest owns its stroke directly. build_inventory already
+        # joined this precise shape to one rest glyph and its source event.
+        if carrier is None and known is not None and known['role'] == 'rest':
+            rest = index.parents.get(ledger)
+            event = events.get(source_id(rest))
+            _require(index.parents.get(element) is ledger and event is not None
+                and event['kind'] in {'rest', 'mrest'} and not event['notes']
+                and any(index.ancestor(element, token) is rest for token in ('rest', 'mRest')),
+                'REST_LEDGER_SOURCE_CARRIER')
+            owner = {'event_id': event['event_id'], 'voice_id': event['voice_id'],
+                'display_staff_id': event['display_staff_id']}
+            _require(known['source_owner'] == owner, 'REST_LEDGER_SOURCE_EVENT')
+            return 'rest', owner, _staff_motion(owner['display_staff_id'], system)
         _require(carrier is not None, 'LEDGER_SOURCE_CARRIER')
         ids = carrier.get('data-related', '').split()
         _require(bool(ids) and all(identity.startswith('#') and identity[1:] in notes for identity in ids),

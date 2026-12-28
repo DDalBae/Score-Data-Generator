@@ -36,7 +36,6 @@
   },
   "primary_pages": 2,
   "quarter_bpm": 96,
-  "root_seed": 26111641,
   "section_strategy_pattern": [
     "functional",
     "line_first"

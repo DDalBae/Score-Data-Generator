@@ -12,6 +12,7 @@ from itertools import product
 import re
 
 from score_data_generator.contracts import canonical_sha256
+from .piano_engraving import PIANO_LAYOUT_FAMILIES, keyboard_pair
 
 POLICY = 'piano-register-notation-v1'
 MAX_EXPANSIONS = 4096
@@ -120,7 +121,7 @@ def check_context(family, intent):
     if 'piano_display' not in page:
         return
     normalize(page['piano_display'])
-    if (family != 'piano_grand_staff' or intent.get('composition', {}).get('policy_id') != 'composable-music-v1'
+    if (family not in PIANO_LAYOUT_FAMILIES or intent.get('composition', {}).get('policy_id') != 'composable-music-v1'
             or page.get('piano_engraving') != {'policy_id': 'piano-beam-clearance-v1'}):
         _fail('COMPOSITION_OR_CLEARANCE_SCOPE')
 
@@ -133,17 +134,15 @@ def display_source_identity(origin_score_id, selection):
 
 
 def _inventory(source):
-    if (type(source) is not dict or selected(source) or source.get('family') != 'piano_grand_staff'
+    if (type(source) is not dict or selected(source) or source.get('family') not in PIANO_LAYOUT_FAMILIES
             or source.get('temporal_domain') is not None or source.get('view_projection') is not None
-            or len(source.get('parts', [])) != 1 or source['parts'][0].get('instrument_id') != 'piano'
-            or len(source.get('staves', [])) != 2 or not 1 <= len(source.get('measures', [])) <= 128
+            or not 1 <= len(source.get('measures', [])) <= 128
             or source.get('composition', {}).get('resolved_presentation', {}).get('piano_engraving')
                 != {'policy_id': 'piano-beam-clearance-v1'}
             or 'piano_display' in source['composition']['resolved_presentation']):
         _fail('SOURCE_SCOPE')
-    staves = {s['number']: s['staff_id'] for s in source['staves']}
-    if set(staves) != {1, 2} or any(s['part_id'] != source['parts'][0]['part_id'] or s.get('sound_kind') != 'pitched'
-            for s in source['staves']):
+    staves = keyboard_pair(source)
+    if not staves:
         _fail('SOURCE_STAVES')
     prefix, durations, total = {}, {}, Fraction(0)
     for measure in source['measures']:
@@ -236,6 +235,48 @@ def _original_offset(source, event, times, events):
         and times[r['event_ids'][0]] <= at <= times[r['event_ids'][-1]])
 
 
+def _octave_members(source, events, times, staff, start, end, spans):
+    """Check the full interval before displacing any of its written notes."""
+    original = events
+    if any(s['staff_id'] == staff and max(start, _q(s['start'])) < min(end, _q(s['end'])) for s in spans):
+        _fail('OTTAVA_OVERLAP')
+    for relation in source['relations']:
+        if relation['kind'] == 'ottava' and relation['staff_id'] == staff:
+            a, b = _relation_interval(relation, times, original)
+            if max(start, a) < min(end, b):
+                _fail('EXISTING_OTTAVA_LOCK')
+    members = sorted((e for e in events.values() if e['display_staff_id'] == staff
+        and e.get('notes') and start <= times[e['event_id']] < end), key=lambda e: (times[e['event_id']], e['voice_id'], e['event_id']))
+    if len(members) < 2 or times[members[0]['event_id']] != start or times[members[0]['event_id']] == times[members[-1]['event_id']]:
+        _fail('OTTAVA_ATTACK_ENDPOINTS')
+    member_ids = {e['event_id'] for e in members}
+    for event in events.values():
+        if event['display_staff_id'] != staff or not event.get('notes'):
+            continue
+        at, release = times[event['event_id']], times[event['event_id']] + _q(event['duration'])
+        if at < start < release or at < end < release:
+            _fail('OTTAVA_HELD_BOUNDARY')
+    for relation in source['relations']:
+        ids = set(relation['event_ids'])
+        if relation['kind'] in {'tie', 'beam', 'tuplet'} and ids & member_ids and not ids <= member_ids:
+            _fail('OTTAVA_SPLIT_GROUP')
+    if any(g.get('anchor_event_id') in member_ids for g in source.get('grace_groups', [])):
+        _fail('OTTAVA_GRACE_SCOPE')
+    unsupported = False
+    for control in source.get('notation_controls', []):
+        if control['kind'] not in {'pedal', 'glissando', 'tremolo_single', 'tremolo_pair'}:
+            continue
+        affected = [events[k] for k in control.get('event_ids', [])]
+        if affected and any(e['display_staff_id'] == staff for e in affected):
+            a = min(times[e['event_id']] for e in affected)
+            b = max(times[e['event_id']] + _q(e['duration']) for e in affected)
+            unsupported |= max(start, a) < min(end, b)
+    pedal = source.get('pedal_timeline')
+    if pedal is not None and pedal.get('policy_id') != 'piano-independent-pedals-v2' or unsupported:
+        _fail('OTTAVA_UNSUPPORTED_SPAN')
+    return members
+
+
 def _program(source, program):
     """Apply only declared display operations and return exact inverse rows."""
     inv = _inventory(source)
@@ -246,7 +287,8 @@ def _program(source, program):
     intervals = []
     for row in program['routes']:
         start, end = _time(row['start'], inv), _time(row['end'], inv, end=True)
-        if row['voice_id'] not in {v['voice_id'] for v in source['voices']}:
+        if row['voice_id'] not in {v['voice_id'] for v in source['voices']
+                if v['semantic_staff_id'] in staves.values()}:
             _fail('ROUTE_VOICE')
         if any(voice == row['voice_id'] and max(start, a) < min(end, b) for voice, a, b in intervals):
             _fail('ROUTE_OVERLAP')
@@ -271,6 +313,8 @@ def _program(source, program):
                         _fail('ROUTE_CROSS_STAFF_LOCK')
         for event in members:
             destination = staves[row['staff_number']]
+            if event['semantic_staff_id'] not in staves.values() or event['display_staff_id'] not in staves.values():
+                _fail('ROUTE_PART')
             if event['display_staff_id'] != destination:
                 route_rows.append({'event_id': event['event_id'], 'origin_display_staff_id': event['display_staff_id'],
                     'display_staff_id': destination})
@@ -306,42 +350,7 @@ def _program(source, program):
     for row in program['ottavas']:
         staff = staves[row['staff_number']]
         start, end = _time(row['start'], inv), _time(row['end'], inv, end=True)
-        if any(s['staff_id'] == staff and max(start, _q(s['start'])) < min(end, _q(s['end'])) for s in spans):
-            _fail('OTTAVA_OVERLAP')
-        for relation in source['relations']:
-            if relation['kind'] == 'ottava' and relation['staff_id'] == staff:
-                a, b = _relation_interval(relation, times, original)
-                if max(start, a) < min(end, b):
-                    _fail('EXISTING_OTTAVA_LOCK')
-        members = sorted((e for e in events.values() if e['display_staff_id'] == staff
-            and e.get('notes') and start <= times[e['event_id']] < end), key=lambda e: (times[e['event_id']], e['voice_id'], e['event_id']))
-        if len(members) < 2 or times[members[0]['event_id']] != start or times[members[0]['event_id']] == times[members[-1]['event_id']]:
-            _fail('OTTAVA_ATTACK_ENDPOINTS')
-        member_ids = {e['event_id'] for e in members}
-        for event in events.values():
-            if event['display_staff_id'] != staff or not event.get('notes'):
-                continue
-            at, release = times[event['event_id']], times[event['event_id']] + _q(event['duration'])
-            if at < start < release or at < end < release:
-                _fail('OTTAVA_HELD_BOUNDARY')
-        for relation in source['relations']:
-            ids = set(relation['event_ids'])
-            if relation['kind'] in {'tie', 'beam', 'tuplet'} and ids & member_ids and not ids <= member_ids:
-                _fail('OTTAVA_SPLIT_GROUP')
-        if any(g.get('anchor_event_id') in member_ids for g in source.get('grace_groups', [])):
-            _fail('OTTAVA_GRACE_SCOPE')
-        unsupported = False
-        for control in source.get('notation_controls', []):
-            if control['kind'] not in {'pedal', 'glissando', 'tremolo_single', 'tremolo_pair'}:
-                continue
-            affected = [events[k] for k in control.get('event_ids', [])]
-            if affected and any(e['display_staff_id'] == staff for e in affected):
-                a = min(times[e['event_id']] for e in affected)
-                b = max(times[e['event_id']] + _q(e['duration']) for e in affected)
-                unsupported |= max(start, a) < min(end, b)
-        pedal = source.get('pedal_timeline')
-        if pedal is not None and pedal.get('policy_id') != 'piano-independent-pedals-v2' or unsupported:
-            _fail('OTTAVA_UNSUPPORTED_SPAN')
+        members = _octave_members(source, events, times, staff, start, end, spans)
         relation_id = 'display_ottava_' + source['score_id'] + '_' + row['id']
         ids = [e['event_id'] for e in members]
         spans.append({'relation_id': relation_id, 'staff_id': staff, 'start': _pair(start), 'end': _pair(end),
@@ -371,6 +380,14 @@ def _program(source, program):
     return result, route_rows, control_rows, relation_rows, spans
 
 
+def ledger_count(pitch, clef, octaves=0):
+    """Conventional ledger lines at written diatonic height, after a display shift."""
+    # Diatonic position of the bottom line. C4 is the tenor clef.
+    bottom = {'G2': 30, 'F4': 18, 'C4': 22}[clef]
+    pos = (pitch['octave'] - octaves) * 7 + 'cdefgab'.index(pitch['step']) - bottom
+    return max(0, (-pos) // 2, (pos - 8) // 2)
+
+
 def ledger_metrics(source):
     """Count each printed pitched leaf; longest run is within one source voice."""
     counts, longest = [], 0
@@ -385,11 +402,8 @@ def ledger_metrics(source):
             clef = state['clef_shape'] + str(state['clef_line'])
             if clef not in {'G2', 'F4'}:
                 _fail('SOURCE_CLEF_SCOPE')
-            bottom = 30 if clef == 'G2' else 18
             for note in graces.get(event['event_id'], []) + event.get('notes', []):
-                pitch = note['written_pitch']
-                pos = pitch['octave'] * 7 + 'cdefgab'.index(pitch['step']) - bottom
-                count = max(0, (-pos) // 2, (pos - 8) // 2)
+                count = ledger_count(note['written_pitch'], clef)
                 counts.append(count)
                 run = run + 1 if count >= 4 else 0
                 longest = max(longest, run)
@@ -397,8 +411,9 @@ def ledger_metrics(source):
         'note_leaves': len(counts), 'four_plus_leaves': sum(n >= 4 for n in counts), 'longest_four_plus_run': longest}
 
 
-def _cost(source, program):
-    ledger = ledger_metrics(source)
+def _cost(source, program, *, ledger=None):
+    if ledger is None:
+        ledger = ledger_metrics(source)
     return [ledger[k] for k in ('maximum', 'excess_sum', 'four_plus_leaves', 'longest_four_plus_run')] + [
         len(program['ottavas']), len(program['routes']), len(program['clefs'])]
 
@@ -416,10 +431,13 @@ def _merge_program(base, added):
 
 def _search(source, selection):
     base = {name: deepcopy(selection[name]) for name in ('clefs', 'routes', 'ottavas')}
-    derived = _program(source, base)[0]
     if selection['mode'] == 'declared':
+        projected = _program(source, base)
+        after = ledger_metrics(projected[0])
         return base, {'status': 'DECLARED', 'expanded_states': 0, 'candidate_count': 1,
-            'selected_index': 0, 'cost': _cost(derived, base), 'candidate_program_sha256': [canonical_sha256(base)]}
+            'selected_index': 0, 'cost': _cost(projected[0], base, ledger=after),
+            'candidate_program_sha256': [canonical_sha256(base)]}, projected, after
+    _program(source, base)  # Validate fixed constraints before expanding any windows.
     inv = _inventory(source)
     staves, _, durations, _, _, times = inv
     previous_end = Fraction(-1)
@@ -477,31 +495,41 @@ def _search(source, selection):
     seed = canonical_sha256({'policy_id': POLICY, 'music_content_key': music_key, 'display_seed': selection['display_seed'],
         'candidate_program_sha256': [canonical_sha256(p) for p in candidates]})
     index = equal[int(seed[:16], 16) % len(equal)]
+    projected = _program(source, candidates[index])
     return candidates[index], {'status': 'BOUNDED_CHOICE', 'expanded_states': expanded, 'candidate_count': len(candidates),
-        'selected_index': index, 'cost': costs[index], 'candidate_program_sha256': [canonical_sha256(p) for p in candidates]}
+        'selected_index': index, 'cost': costs[index], 'candidate_program_sha256': [canonical_sha256(p) for p in candidates]
+    }, projected, ledger_metrics(projected[0])
 
 
-def bind(origin, selection):
-    origin = _mapping(origin)
+def _solve_display(origin, selection):
     selection = normalize(selection)
     _inventory(origin)
-    program, search = _search(origin, selection)
-    derived, routes, controls, relations, spans = _program(origin, program)
-    return {'policy_id': POLICY, 'selection': selection, 'origin_score_id': origin['score_id'],
+    program, search, projected, after = _search(origin, selection)
+    derived, routes, controls, relations, spans = projected
+    plan = {'policy_id': POLICY, 'selection': selection, 'origin_score_id': origin['score_id'],
         'origin_document_id': origin['document_id'], 'origin_semantic_sha256': canonical_sha256(origin),
         'origin_music_content_key': origin['composition']['music_content_key'],
         'origin_state_timeline': deepcopy(origin['state_timeline']), 'program': program,
         'event_routes': routes, 'control_owners': controls, 'relation_owners': relations,
         'ottava_spans': spans, 'search': search,
-        'ledger': {'before': ledger_metrics(origin), 'after': ledger_metrics(derived)}}
+        'ledger': {'before': ledger_metrics(origin), 'after': after}}
+    return plan, derived
+
+
+def bind(origin, selection):
+    plan, _ = _solve_display(_mapping(origin), selection)
+    return plan
 
 
 def apply(origin, plan):
     origin, plan = _mapping(origin), _mapping(plan)
     if type(plan) is not dict or set(plan) != _PLAN_FIELDS or plan['policy_id'] != POLICY:
         _fail('PLAN_FIELDS')
-    result = _program(origin, plan['program'])[0]
-    result['score_id'] = result['document_id'] = display_source_identity(origin['score_id'], plan['selection'])
+    return _stamp_projection(_program(origin, plan['program'])[0], origin['score_id'], plan)
+
+
+def _stamp_projection(result, origin_id, plan):
+    result['score_id'] = result['document_id'] = display_source_identity(origin_id, plan['selection'])
     result['composition']['resolved_presentation']['piano_display'] = deepcopy(plan['selection'])
     result['piano_display_plan'] = deepcopy(plan)
     _rebind_ossia(result)
@@ -555,8 +583,9 @@ def origin_source(source):
         return deepcopy(source)
     try:
         origin = _inverse(source)
-        expected = bind(origin, source['piano_display_plan']['selection'])
-        if expected != source['piano_display_plan'] or apply(origin, expected) != source:
+        expected, projected = _solve_display(origin, source['piano_display_plan']['selection'])
+        if (expected != source['piano_display_plan']
+                or _stamp_projection(projected, origin['score_id'], expected) != source):
             _fail('SOURCE_BINDING')
         return origin
     except (KeyError, TypeError, IndexError, ZeroDivisionError) as exc:

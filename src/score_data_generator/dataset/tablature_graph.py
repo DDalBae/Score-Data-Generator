@@ -214,10 +214,10 @@ def _paper_diagram_transport(clean, captured, mapping):
 
 
 def validate_tablature_sample(semantic, visual, alignment, staff, metadata, transform, *, _capture_map=None, engraving=None):
-    from .sustain_carriers import expectation, validate_links as validate_sustain_links
+    from .sustain_carriers import validate_links as validate_sustain_links
     from score_data_generator.notation.sustain_carriers import carrier_maps
-    sustain_events, sustain_notes = carrier_maps(expectation(semantic, engraving))
-    validate_sustain_links(semantic, engraving, visual, alignment)
+    sustain = validate_sustain_links(semantic, engraving, visual, alignment)
+    sustain_events, sustain_notes = carrier_maps(sustain) if sustain is not None else ({}, {})
     tab, setups, assignments, notes, diagrams = _source(semantic)
     actual, clean = visual.get("tablature"), alignment.get("tablature")
     require(type(actual) is dict and type(clean) is dict and actual.get("policy_id") == tab["policy_id"]
@@ -234,6 +234,10 @@ def validate_tablature_sample(semantic, visual, alignment, staff, metadata, tran
     fret_rows = _index(actual["fret_symbols"], "note_id")
     require(set(fret_rows) == (page_notes if tab["view_kind"] == "tablature" else set()), "TAB_PAGE_FRET_MEMBERSHIP")
     if tab["view_kind"] == "tablature":
+        from .tab_beams import validate_breaks
+        validate_breaks(semantic, visual, alignment['event_ids'],
+                        represented=(sustain or {}).get('represented_relation_ids', ()),
+                        captured=transform is not None)
         require(staff.get("staff_line_policy") == "native_tab_gap_segments_latent_collinear_completion"
             and staff.get("tablature_geometry_gate") == {"status": "PASSED", "checked_fret_symbols": len(page_notes)}, "TAB_ACTUAL_STAFF_POLICY")
         require(len(semantic["staves"]) == 1 and semantic["staves"][0]["coordinate_policy"] == "tablature_string_lines"

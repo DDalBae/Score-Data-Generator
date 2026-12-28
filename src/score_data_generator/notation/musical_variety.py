@@ -137,14 +137,16 @@ def transition(state, current, before, row):
     return (current, previous, run, cycle, elapsed, current, last_attack, *direction), edge
 
 
-def texture_order(selection, voice, measure, lanes, count):
+def texture_order(selection, voice, measure, lanes, count, *, durations=None, start=None):
     """A phrase-stable order of actual optimized chord members."""
     from .rule_sampling import address, choose
     section = next(s for s in selection['sections'] if s['start_measure'] <= measure < s['start_measure'] + s['measure_count'])
     choice = options(selection)['accompaniment']
+    row = None
     if phrase_selected(selection) and choice == 'auto':
-        choice = next(b['tone_order'] for b in selection['bars']
+        row = next(b for b in selection['bars']
             if b['voice_id'] == voice and b['measure_index'] == measure)
+        choice = row['tone_order']
     if choice == 'auto':
         choice = choose(address(selection['policy'], 'texture', voice, section['section_id'], 'member_order'),
                         ('ascending', 'descending', 'pendulum', 'alberti'))
@@ -157,6 +159,13 @@ def texture_order(selection, voice, measure, lanes, count):
         order = tuple(i for j in range(lanes - 1) for i in (j, lanes - 1))
     if count < lanes:
         raise ValueError('MUSICAL_VARIETY_TEXTURE_ALL_LANES_REQUIRED')
+    if row is not None and 'pulse_contour' in row.get('development',{}):
+        from .phrase_figures import shape_order
+        if durations is None or count != len(durations) or start is None:
+            raise ValueError('PIANO_FIGURE_CLOCK')
+        shaped = shape_order(selection, row, order, lanes, durations, start)
+        if shaped is not None:
+            return shaped
     # Preserve phase after the first presentation. Restarting at 'lanes'
     # made a triadic pendulum identical to repeated ascent for six attacks.
     sequence = tuple(order[i % len(order)] for i in range(count))

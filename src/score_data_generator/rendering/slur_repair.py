@@ -9,9 +9,10 @@ from hashlib import sha256
 from xml.etree import ElementTree as ET
 
 from score_data_generator.geometry.frames import PageFrames
+from score_data_generator.notation.final_slur import realized_guitar_tab, tab_anchor_beams
 from score_data_generator.geometry.readability_paths import actual_contours
-from score_data_generator.geometry.slur_ribbon import (cubic, displacement, native_ribbon,
-    parameter_at_x, ribbon_path, ribbon_shape_checks, smooth_ribbon, smooth_path, arc_shape_checks)
+from score_data_generator.geometry.slur_ribbon import (cubic, native_ribbon,
+    parameter_at_x, ribbon_path, ribbon_shape_checks, smooth_ribbon, smooth_path, arc_shape_checks, tie_crest)
 from score_data_generator.visual.semantic_join import source_id
 from score_data_generator.notation.final_slur import (FINAL_SLUR_POLICY, FINAL_SLUR_DIRECTIONS,
     FINAL_SLUR_SWEEPS, FINAL_SLUR_CLEARANCE_SPACES, FINAL_SLUR_MAX_SHIFT_SPACES,
@@ -79,7 +80,7 @@ def finalize_realized_guitar_slurs(payload, score, raster_size=None):
         return payload
     standard = (staves[0].get("coordinate_policy") == "clef_diatonic_display_steps"
         and staves[0].get("line_count") == 5)
-    tab = _realized_guitar_tab_scope(graph)
+    tab = realized_guitar_tab(graph)
     if not (standard or tab):
         return payload
     actual = finalize_slur_policy(payload, score, policy, raster_size)
@@ -90,28 +91,6 @@ def finalize_realized_guitar_slurs(payload, score, raster_size=None):
             return payload
     return actual
 
-def _realized_guitar_tab_scope(graph):
-    """Actual source-owned two-voice guitar TAB, independent of pitch strategy."""
-    tab = graph.get("tablature") or {}
-    chart = tab.get("harmony_chart") or {}
-    if _guitar_policy(graph) is None:
-        return False
-    parts, staves, voices = (graph.get(key, ()) for key in ("parts", "staves", "voices"))
-    if (len(parts) != 1 or parts[0].get("instrument_id") != "guitar"
-            or len(staves) != 1 or len(voices) != 2):
-        return False
-    part_id = parts[0].get("part_id")
-    projection = graph.get("view_projection") or {}
-    return (staves[0].get("coordinate_policy") == "tablature_string_lines"
-        and staves[0].get("line_count") == 6
-        and tab.get("policy_id") == "modern-string-tab-v2"
-        and tab.get("view_kind") == "tablature"
-        and projection.get("kind") == "part_view"
-        and projection.get("selected_part_ids") == [part_id]
-        and projection.get("source_part_ids") == [part_id]
-        and (not chart or chart['policy'].get('part_id') == part_id))
-
-
 def _realized_tab_text_failures(index, graph, *, relation_kind="slur"):
     """Route actual source-owned outlined fret/control fill witnesses only.
 
@@ -120,7 +99,7 @@ def _realized_tab_text_failures(index, graph, *, relation_kind="slur"):
     actual fill witness, never to invent a collision. Baseline text intrusions
     also count; the old new-symbol check deliberately does not include them.
     """
-    if not _realized_guitar_tab_scope(graph):
+    if not realized_guitar_tab(graph):
         return []
     from score_data_generator.visual.text_readability import audit_text_readability
     from score_data_generator.visual.semantic_join import nearest_source_id
@@ -247,22 +226,26 @@ outlines; the ordinary hard notehead/rest/pedal gate is still run separately.
     return violations
 
 
-def _bump(curves, bumps, box, direction, spacing, *, broad_support=False):
+def _tie_envelope(curves, boxes, direction, spacing):
+    """One smooth displacement over all covered fret digits, from raw every time."""
     front = curves[0]
-    left, right = min(c[0][0] for c in curves), max(c[-1][0] for c in curves)
+    left, right = front[0][0], front[-1][0]
     clearance = spacing * FINAL_SLUR_CLEARANCE_SPACES
-    feather = (right - left) if broad_support else spacing * 2.5
-    lo, hi = box[0] - clearance, box[2] + clearance
-    if not left < lo < hi < right:
-        raise ValueError("FINAL_SLUR_OBSTACLE_AT_PRESERVED_ENDPOINT")
-    a, b, c, d = (parameter_at_x(front, x) for x in
-        (max(left + spacing * .1, lo - feather), lo, hi, min(right - spacing * .1, hi + feather)))
-    samples = [b + (c - b) * n / 16 for n in range(17)]
-    values = [cubic(curve, t)[1] + displacement(bumps, t)[0] for curve in curves for t in samples]
-    below = max(0., box[3] + clearance - min(values))
-    above = min(0., box[1] - clearance - max(values))
-    height = below if direction > 0 else above
-    return a, b, c, d, height
+    # Do not create a fictitious rectangular obstacle between two real
+    # frets. Their depths and horizontal supports are independent.
+    limits = [.5]
+    shifts = [0.]
+    for box in boxes:
+        lo, hi = box[0] - clearance, box[2] + clearance
+        if not left < lo < hi < right:
+            raise ValueError("FINAL_SLUR_OBSTACLE_AT_PRESERVED_ENDPOINT")
+        target = box[3] + clearance if direction > 0 else box[1] - clearance
+        for edge in curves:
+            a, b = parameter_at_x(edge, lo), parameter_at_x(edge, hi)
+            limits.extend((a, b))
+            shifts.extend(target-cubic(edge, a+(b-a)*i/32)[1] for i in range(33))
+    a, d = (parameter_at_x(front, x) for x in (left+spacing*.1, right-spacing*.1))
+    return a, min(limits), max(limits), d, (max(shifts) if direction > 0 else min(shifts))
 
 
 def _smooth_candidate(curves, boxes, direction, spacing, inverse, *, ordinary=True):
@@ -292,14 +275,31 @@ def _smooth_candidate(curves, boxes, direction, spacing, inverse, *, ordinary=Tr
     return height, adjusted, data, checks
 
 
-def _context_tip_repairs(index, graph, spacing):
+def _tab_beam_strips(index, frame):
+    from score_data_generator.geometry.readability_paths import has_filled_ink
+    groups = {}
+    for shape in index.shapes:
+        if not shape.visible or shape.element.tag.rsplit('}', 1)[-1] != 'polygon':
+            continue
+        beam = index.ancestor(shape.element, 'beam')
+        if beam is not None and has_filled_ink(index, shape.element):
+            groups.setdefault(source_id(beam), []).append(tuple(frame.apply(*p) for p in shape.points))
+    return groups
+
+
+def _context_tip_repairs(index, graph, spacing, policy):
     """Only same-staff contextual slurs bound to their exact native anchors."""
     from score_data_generator.notation.expression_plan import RESOURCE_CONTEXT
-    from score_data_generator.geometry.slur_ribbon import correct_tip_overhang
+    from score_data_generator.geometry.slur_ribbon import correct_tip_overhang, outside_beam_tips
     selected = (graph.get('musical_notation') or {}).get('expression_plan') or {}
-    if selected.get('policy_id') != RESOURCE_CONTEXT:
+    contextual = selected.get('policy_id') == RESOURCE_CONTEXT
+    tab = realized_guitar_tab(graph)
+    if not (contextual or tab):
         return {}
     frame = PageFrames(index.root_viewbox, index.raster_size).svg_to_raster
+    strips = _tab_beam_strips(index, frame) if tab else {}
+    events = {e['event_id']: e for e in graph['events']}
+    stems = {v['voice_id']: v.get('stem_direction') for v in graph.get('voices', ())}
     relations = {r['relation_id']: r for r in graph['relations'] if r['kind'] == 'slur'}
     staves = {e['event_id']: e.get('display_staff_id', e.get('semantic_staff_id'))
               for e in graph['events']}
@@ -317,13 +317,30 @@ def _context_tip_repairs(index, graph, spacing):
         if len(staff) != 1 or None in staff:
             continue
         d = shape.element.get('d', '')
-        fixed = correct_tip_overhang(d, frame @ index.matrices[shape.element], spacing)
-        if fixed is None:
+        matrix = frame @ index.matrices[shape.element]
+        ends = tab_anchor_beams(relation, events) if tab else ()
+        outside = None
+        if ends:
+            side = {'above': -1, 'below': 1}.get(owner.get('data-curvedir'))
+            if side and side == {'up': -1, 'down': 1}.get(stems.get(relation.get('voice_id'))):
+                if any(key and key not in strips for key in ends):
+                    raise ValueError('TAB_SLUR_MISSING_ANCHOR_BEAM')
+                local = {key: strips[key] for key in ends if key}
+                outside = outside_beam_tips(d, matrix, local, ends, side,
+                    spacing * policy['clearance_staff_spaces'], spacing * policy['max_shift_staff_spaces'])
+        fixed = correct_tip_overhang(d, matrix, spacing) if contextual and not outside else None
+        if not (fixed or outside):
             continue
         anchors = relation['note_ids'] or relation['event_ids']
         if (owner.get('data-startid') != '#' + anchors[0]
                 or owner.get('data-endid') != '#' + anchors[-1]):
             raise ValueError('FINAL_SLUR_RENDERED_SOURCE_ANCHOR_MISMATCH')
+        if outside:
+            data, shifts, crossed, checks = outside
+            repairs[shape.shape_number] = dict(node_number=shape.node_number,
+                source_id=relation['relation_id'], original_d=d, path=data, beam_tip_dy=shifts,
+                shape_checks=checks, bumps=[], obstacles=crossed)
+            continue
         data, shifts, checks = fixed
         repairs[shape.shape_number] = dict(node_number=shape.node_number,
             source_id=relation['relation_id'], original_d=d, path=data, tip_shifts=shifts,
@@ -346,7 +363,6 @@ readability then checks every actual notehead/rest/pedal against every slur.
     from score_data_generator.visual.readability import audit_readability
     from score_data_generator.contracts import canonical_sha256
     graph = score.as_mapping() if hasattr(score, "as_mapping") else score
-    joint_obstacles = not tie
     semantic_hash = canonical_sha256(graph)
     baseline = SvgIndex(payload, raster_size)
     report = audit_readability(baseline, score)
@@ -359,7 +375,7 @@ readability then checks every actual notehead/rest/pedal against every slur.
     tips = {}
     if (tie or not report["hard_failures"]) and not initial_tuplets and not initial_texts:
         if not tie:
-            tips = _context_tip_repairs(baseline, graph, report["staff_space_px"])
+            tips = _context_tip_repairs(baseline, graph, report["staff_space_px"], policy)
         if not tips:
             return payload, {"policy": policy, "status": "UNCHANGED_NO_HARD_SLUR_CONFLICT", "fragments": []}
     mutable = ET.fromstring(payload)
@@ -394,19 +410,19 @@ readability then checks every actual notehead/rest/pedal against every slur.
         if not failures:
             break
         seen = set()
-        # One smooth envelope per ribbon avoids several short, steep bumps
-        # through a run of real rest obstacles. Endpoints, thickness and the
-        # existing displacement/ink gates still decide acceptance.
+        # Keep the real obstacle union for the slur's common height. A TAB
+        # tie retains each fret separately but crosses them in one gesture.
         boxes = {}
-        if joint_obstacles:
-            for failure in failures:
-                number, obstacle_number = failure['shape_numbers']
-                box = _target_box(index, index.shapes[obstacle_number - 1])
-                if number in boxes:
-                    old = boxes[number]
-                    box = (min(old[0], box[0]), min(old[1], box[1]),
-                        max(old[2], box[2]), max(old[3], box[3]))
-                boxes[number] = box
+        by_shape = {}
+        for failure in failures:
+            number, obstacle_number = failure['shape_numbers']
+            box = _target_box(index, index.shapes[obstacle_number - 1])
+            by_shape.setdefault(number, {})[obstacle_number] = box
+            if number in boxes:
+                old = boxes[number]
+                box = (min(old[0], box[0]), min(old[1], box[1]),
+                    max(old[2], box[2]), max(old[3], box[3]))
+            boxes[number] = box
         routed = set()
         for failure in sorted(failures, key=lambda r: (r["shape_numbers"], r["owner_ids"])):
             number, obstacle_number = failure["shape_numbers"]
@@ -448,10 +464,10 @@ readability then checks every actual notehead/rest/pedal against every slur.
                     "original_d": original_shape.element.get("d", ""), "node_number": original_shape.node_number}
             state = paths[number]
             state['obstacles'].add(other)
-            if joint_obstacles and number in routed:
+            if number in routed:
                 continue
             routed.add(number)
-            box = boxes[number] if joint_obstacles else _target_box(index, obstacle)
+            box = boxes[number]
             if not tie:
                 state['obstacle_boxes'][other] = box
                 events = {e['event_id']: e for e in graph.get('events', ())}
@@ -477,27 +493,22 @@ readability then checks every actual notehead/rest/pedal against every slur.
                 node.set('data-omr-slur-policy', FINAL_SLUR_POLICY)
                 node.set('data-omr-original-path-sha256', sha256(state['original_d'].encode()).hexdigest())
                 continue
-            if policy["direction"] == "nearest_space" and not state["bumps"]:
-                options = [_bump(state["curves"], (), box, d, report["staff_space_px"]) for d in (state["side"], -state["side"])]
-                state["side"] = 1 if min(options, key=lambda row: abs(row[4]))[4] >= 0 else -1
-            bump = _bump(state["curves"], state["bumps"], box, state["side"], report["staff_space_px"],
-                broad_support=joint_obstacles)
-            state["bumps"].append(bump)
-            state["obstacles"].add(other)
+            state['obstacle_boxes'].update(by_shape[number])
+            obstacles = state['obstacle_boxes'].values()
+            sides = (state['side'], -state['side']) if policy['direction'] == 'nearest_space' else (state['side'],)
+            proposals = [_tie_envelope(state['curves'], obstacles, side, report['staff_space_px']) for side in sides]
+            state['bumps'] = [min(proposals, key=lambda row: abs(row[4]))]
             node = elements[state["node_number"] - 1]
             node.set("d", ribbon_path(state["curves"], state["bumps"], state["inverse"],
                 max_shift_px=report["staff_space_px"] * FINAL_SLUR_MAX_SHIFT_SPACES))
-            if tie:
-                from score_data_generator.contracts import canonical_json_bytes
-                from score_data_generator.notation.tab_tie_placement import POLICY
-                node.set("data-omr-tab-tie-policy", POLICY)
-                node.set("data-omr-tab-tie-repair", canonical_json_bytes({
-                    "original_path": state["original_d"],
-                    "repair_matrix": list(state["inverse"].inverse().as_tuple()),
-                    "bumps": [list(b) for b in state["bumps"]],
-                    "staff_space_px": report["staff_space_px"]}).decode("utf-8"))
-            else:
-                node.set("data-omr-slur-policy", FINAL_SLUR_POLICY)
+            from score_data_generator.contracts import canonical_json_bytes
+            from score_data_generator.notation.tab_tie_placement import POLICY
+            node.set("data-omr-tab-tie-policy", POLICY)
+            node.set("data-omr-tab-tie-repair", canonical_json_bytes({
+                "original_path": state["original_d"],
+                "repair_matrix": list(state["inverse"].inverse().as_tuple()),
+                "bumps": [list(b) for b in state["bumps"]],
+                "staff_space_px": report["staff_space_px"]}).decode("utf-8"))
             node.set("data-omr-original-path-sha256", sha256(state["original_d"].encode()).hexdigest())
         actual = ET.tostring(mutable, encoding="utf-8", xml_declaration=True)
         index = SvgIndex(actual, raster_size)
@@ -505,6 +516,7 @@ readability then checks every actual notehead/rest/pedal against every slur.
     for number, state in paths.items():
         if tie:
             state["shape_checks"] = ribbon_shape_checks(state["curves"], state["bumps"])
+            state["shape_checks"]['tie_crest'] = tie_crest(state['curves'], state['bumps'])
         shape = index.shapes[number - 1]
         actual_points = [p for contour in actual_contours(index, shape) for p in contour]
         if any(not (0 <= x <= raster_size[0] and 0 <= y <= raster_size[1]) for x, y in actual_points):
@@ -516,9 +528,11 @@ readability then checks every actual notehead/rest/pedal against every slur.
     remaining_texts = _realized_tab_text_failures(index, graph, relation_kind=relation_kind)
     fragments = [{"source_id": state["source_id"], "shape_number": number,
         "obstacle_ids": sorted(state["obstacles"]), "paired_edge_thickness": "EXACT_VECTOR_PRESERVED",
-        "endpoint_positions_and_tangents": "PRESERVED" if tie else "POSITIONS_PRESERVED_TANGENTS_BOUNDED",
+        "endpoint_positions_and_tangents": ("X_PRESERVED_STEM_SIDE_ATTACHMENT" if 'beam_tip_dy' in state
+            else "PRESERVED" if tie else "POSITIONS_PRESERVED_TANGENTS_BOUNDED"),
         "geometry_bumps": [list(b) for b in state["bumps"]],
-        **({"tangent_control_dx_px": list(state['tip_shifts']), "routing": "paired_tip_overhang"}
+        **({"beam_tip_dy_px": state['beam_tip_dy'], "routing": "outside_anchor_beam"}
+           if 'beam_tip_dy' in state else {"tangent_control_dx_px": list(state['tip_shifts']), "routing": "paired_tip_overhang"}
            if tips else {"smooth_control_shift_px": state['smooth_height'], "routing": "whole_fragment_single_arc"}
            if not tie else {}),
         "shape_checks": state["shape_checks"],

@@ -12,6 +12,12 @@ ORDERS = ('ascending', 'descending', 'pendulum', 'alberti')
 MOTIVE_TRANSFORMS = ('identity', 'retrograde', 'inversion', 'rotate')
 
 
+def has_inner_staff_pair(policy):
+    """Only the four-voice texture has lower support above a separate bass."""
+    return (isinstance(policy, dict) and policy.get('policy_id') == PIANO_POLICY
+            and policy.get('piano_voice_count') == 4)
+
+
 def selected(value):
     from .musical_variety import phrase_selected
     return phrase_selected(value)
@@ -33,13 +39,20 @@ def normalize(value, *, role_policy=False):
             raise ValueError('FUNCTIONAL_DIALOGUE_SELECTION')
         fields.add('phrase_interaction')
     if role_policy:
-        from .role_motion import FORMS
+        from .role_motion import FORMS, NAMED_FORMS
         fields.add('phrase_form')
         if value.get('phrase_form') not in (*FORMS,'unselected') or (value.get('phrase_form')=='unselected') == bool(value.get('development')):
             raise ValueError('ROLE_FORM_DEVELOPMENT_AUTHORITY')
+        if 'form_scope' in value:
+            if (value['form_scope'] != 'outline' or value.get('phrase_form') not in NAMED_FORMS
+                    or 'selection_mode' not in value
+                    or value.get('repetition_windows')):
+                raise ValueError('ROLE_FORM_OUTLINE_AUTHORITY')
+            fields.add('form_scope')
     if type(value) is not dict or set(value) != fields:
         raise ValueError('PHRASE_TEXTURE_SELECTION_FIELDS')
-    old = {k: deepcopy(value[k]) for k in fields - {'texture_palette', 'piano_inner_voice', 'phrase_form', 'selection_mode', 'phrase_interaction'}}
+    old = {k: deepcopy(value[k]) for k in fields - {'texture_palette', 'piano_inner_voice', 'phrase_form',
+                                                  'selection_mode', 'phrase_interaction', 'form_scope'}}
     # Retain the established target/range/overlap validation. New declarations
     # must also name a material section and a distinct contextual voice.
     windows = old['repetition_windows']
@@ -115,12 +128,185 @@ def _melody_bands(selection, plans, roles):
     return result
 
 
+PIANO_RANGES = {'melody': (62,92), 'broken_chord': (48,74), 'bass': (28,52)}
+
+
+def automatic_sustained_register(selection):
+    from .phrase_variation import sustained_clock
+    return (selection.get('register_style') == 'balanced' and sustained_clock(selection)
+            and selection['sampling'].get('selection_mode') is not None)
+
+
+def sustained_ranges(selection):
+    """Distinguish a requested register from an automatic two-line texture."""
+    near = automatic_sustained_register(selection)
+    return {'melody': (65,91) if near else (72,100),
+            'broken_chord': (50,76) if near else (50,70),
+            'bass': (28,48), 'support': (44,64)}
+
+
+def _centers(ranges, selection, start, role, voice):
+    from .register_plan import choose_center
+    lo, hi = ranges[role]
+    return {band: choose_center(range(lo+9, hi-8), lo, hi, band, selection['register_seed'],
+                                'part_1', voice, start)
+            for band in ('lower', 'middle', 'upper')}
+
+
+def _lane_pairs(upper, lower):
+    """One vote per distinct pair, with room for at least one triad below.
+
+    At the very bottom of the upper window a three-semitone clearance
+    still leaves twelve pitches below it. The windows may overlap. Only
+    the actually occupied time intervals will constrain the moving notes.
+    """
+    distinct = {}
+    for a, top in upper.items():
+        for b, moving in lower.items():
+            if top - moving >= 14:
+                distinct.setdefault((top, moving), (a, b))
+    if not distinct:
+        raise ValueError('SUSTAINED_REGISTER_ORDER')
+    return distinct
+
+
+def _bind_sustained(plan, voices):
+    from .rule_sampling import address
+    from .selection_law import draw, episode
+    selection = plan['policy']
+    if not automatic_sustained_register(selection):
+        return
+    roles = {role: voice for voice, role in voices}
+    if not {'melody', 'broken_chord'} <= roles.keys():
+        # A per-lane pulse lookup needs no register selection.
+        return
+    ranges = sustained_ranges(selection)
+    fixed = {}
+    prior = None
+    for section in plan['sections']:
+        sid, start = section['section_id'], section['start_measure']
+        upper = _centers(ranges, selection, start, 'melody', roles['melody'])
+        lower = _centers(ranges, selection, start, 'broken_chord', roles['broken_chord'])
+        pairs = _lane_pairs(upper, lower)
+
+        def price(pair):
+            top, moving = pair
+            gap = top - moving
+            return (5*max(0, gap - 16) + 3*max(0, top - 79)
+                    + 4*int(prior == pair) + 2*max(0, 61 - moving))
+
+        selected = draw(episode(selection, 'phrase_register', sid),
+                        address(selection, 'register', sid, 'phrase_lanes'),
+                        tuple(pairs), costs=[price(pair) for pair in pairs])
+        fixed[roles['melody'], sid], fixed[roles['broken_chord'], sid] = pairs[selected]
+        prior = selected
+    for row in plan['bars']:
+        key = row['voice_id'], row['section_id']
+        if key in fixed:
+            row['register_band'] = fixed[key]
+
+
+def _contact_pairs(pairs, upper, lower, width, *, shared_span=7):
+    def overlap(pair):
+        return width - abs(upper[pair[0]] - lower[pair[1]])
+    shared = min(shared_span, max(map(overlap, pairs)))
+    return tuple(pair for pair in pairs if overlap(pair) >= shared)
+
+
+def _joint_bands(domain, top, middle, *, exchange, exposed):
+    """Keep the fifth for literal handoffs; allow closer position variants.
+
+    The old max-overlap filter routinely left just one lower/upper pair.
+    For other phrases a third of actual shared room (a fourth for moving
+    figures) is enough for the timed feasibility pass to consider it. Exclude
+    disjoint regions and never enlarge the compass or simultaneous width.
+    """
+    target = 9 if exposed or exchange else 7
+    tight = _contact_pairs(domain, top, middle, 18, shared_span=target)
+    if exchange:
+        return tight
+    candidates = _contact_pairs(domain, top, middle, 18, shared_span=5 if exposed else 4)
+    return tuple(pair for pair in candidates if
+                 pair in tight or top[pair[0]] - middle[pair[1]] <= 14)
+
+
+def bind_register_contact(plan, voices):
+    """Couple balanced piano windows to the actual reserved responder.
+
+    Run after the dialogue owner has chosen both the addressee and the
+    measure. An intent to hand off may have gone to the bass instead.
+    """
+    from .rule_sampling import address
+    from .selection_law import draw, laws_for, mode_for
+    selection = plan['policy']
+    if plan.get('kind') == 'sustained':
+        _bind_sustained(plan, voices)
+        return
+    if not mobile_register(selection) or selection['sampling']['logical_family']!='grouped_piano':
+        return
+    opts = selection['sampling']['variety']
+    roles = dict(voices)
+    rows = plan['bars']
+    development = plan['development']
+    if (opts['accompaniment']!='auto' or 'broken_chord' not in roles.values()
+            or opts.get('repetition_windows') or plan['theory']['style']=='strict-four-part-v1'):
+        return
+    bands = {(b['voice_id'],b['section_id']): b['register_band']
+             for b in rows if roles[b['voice_id']]=='melody'}
+    chord = next(v for v, role in roles.items() if role=='broken_chord')
+    names = ('lower','middle','upper')
+    domain = tuple((a,b) for a in names for b in names)
+    exchange = {d['section_id'] for d in development.get('interactions', ())
+                if d['responder_role']=='broken_chord'}
+    prior_pair = None
+    for (v,sid), target in tuple(bands.items()):
+        if roles[v]!='melody':
+            continue
+        phrase = [b for b in rows if b['voice_id']==chord and b['section_id']==sid]
+        motion = sum(b['texture']=='voiced_arpeggio' for b in phrase)
+        law, = laws_for(mode_for(selection), selection['root_seed'],'phrase_register',(sid,))
+        # Reconstruct the ordinary register owner's finite candidates, not
+        # a second seeded pitch decision. Only the exact timed graph below
+        # can authorize the final chord and moving order.
+        start = min(r['measure_index'] for r in phrase)
+        top = _centers(PIANO_RANGES, selection, start, 'melody', v)
+        middle = _centers(PIANO_RANGES, selection, start, 'broken_chord', chord)
+        pairs = domain
+        if selection.get('register_style')=='balanced':
+            pairs = _joint_bands(domain, top, middle, exchange=sid in exchange, exposed=bool(motion))
+        def cost(pair):
+            a,b = map(names.index, pair)
+            spread = top[pair[0]] - middle[pair[1]]
+            pressure = max(0,spread-10) * (2 + 4*motion//len(phrase))
+            if selection.get('register_style')=='balanced' and prior_pair==(a,b):
+                pressure += 5
+            return 4*abs(a-names.index(target)) + pressure + 5*max(0,7-spread)
+        bands[v,sid], bands[chord,sid] = draw(law,
+            address(selection,'register',v,chord,sid,'voicing_pair'), pairs,
+            costs=[cost(pair) for pair in pairs])
+        prior_pair = (names.index(bands[v,sid]), names.index(bands[chord,sid]))
+        # Keep the same legal compass. Choose an octave region for the
+        # unpinned bass at the same time as the line it will support.
+        for low in (key for key,role in roles.items() if role=='bass'):
+            anchor = middle[bands[chord,sid]]
+            goals = _centers(PIANO_RANGES, selection, start, 'bass', low)
+            ordered = tuple(name for name in names if goals[name]<anchor)
+            if not ordered:
+                raise ValueError('DEVELOPMENT_BASS_REGION_ORDER')
+            bands[low,sid] = draw(law,address(selection,'register',low,sid,'bass_contact'),
+                ordered,costs=[5*max(0,anchor-goals[name]-17) for name in ordered])
+    for row in rows:
+        key = row['voice_id'],row['section_id']
+        if key in bands:
+            row['register_band'] = bands[key]
+
+
 def _accompaniment_paths(selection, rows, roles, development, theory):
     """Pick the gesture over a whole phrase before resolving local intervals.
 
     A gesture can continue, break into a moving figure or settle into a
     different texture. Its change point belongs to this voice, not the lead.
-    There are at most 3 + 3 * 2 * 3 distinct paths in a four-bar phrase.
+    All feasible re-entries participate, including A-B-A within a phrase.
     """
     from .rule_sampling import address
     from .selection_law import draw, laws_for, mode_for
@@ -135,47 +321,85 @@ def _accompaniment_paths(selection, rows, roles, development, theory):
                 if Fraction(*h['duration']) >= Fraction(3,8)}
     prior = {}
     orders = {}
+    realized = {}
     for phrase in development['phrases']:
         v = phrase['voice_id']
         if roles[v] != 'broken_chord':
             continue
         context = plans[phrase['section_id']]
         measures = range(phrase['start_measure'],phrase['end_measure']+1)
-        n = len(measures)
         identity = phrase['phrase_id']
         law, = laws_for(mode_for(selection),selection['root_seed'],'texture_phrase',(identity,))
-        paths = [(a,)*n for a in palette]
-        paths.extend((a,)*cut + (b,)*(n-cut) for a in palette for b in palette
-                     if a != b for cut in range(1,n))
-        # A bar of short harmonies cannot carry a complete three-note figure.
-        # A one-pattern palette still permits the existing interval owner
-        # to reject an impossible request, never substitute another texture.
-        if len(palette) > 1:
-            paths = [path for path in paths if all(p != 'voiced_arpeggio' or m in spacious
-                     for m,p in zip(measures,path,strict=True))]
+        # Condition the whole path, without preselecting either one gesture
+        # or one change point. An interrupted arpeggio can recur after an
+        # answering chord. A single-pattern palette remains a hard lock.
+        from .path_sampling import sample_paths
+        active = set()
+        layers = []
+        cadential = {h['measure_index'] for h in theory['intervals']
+                     if h.get('production')=='cadential' and Fraction(*h['onset'])==0
+                     and Fraction(*h['duration'])>=Fraction(3,4)}
+        foreground = context['lead_voice']==v
+        for m in measures:
+            feasible = tuple(p for p in palette if p != 'voiced_arpeggio'
+                             or m in spacious or len(palette)==1)
+            if foreground and m in cadential:
+                feasible = tuple(p for p in feasible if p!='offbeat_chords') or feasible
+            if not feasible:
+                raise ValueError('PHRASE_NO_TEXTURE')
+            if foreground and bars[v,m]['activity']=='dense' and any(p!='sustained_chords' for p in feasible):
+                active.add(m)
+            layers.append(feasible)
+
+        # Read the earlier *part's* trajectory for this subject. Its
+        # original lead may have been a different player. Only already
+        # realized bars can influence the new run, never a future draw.
+        memory = {m: realized.get((v,bars[v,m]['development'].get('material_measure')))
+                  for m in measures}
         first = bars[v,measures[0]]['texture']
-        def cost(path):
-            value = 5 * int(path[0] != first) + 3 * int(path[0] == prior.get(v))
-            for m,p in zip(measures,path,strict=True):
-                lead = bars[context['lead_voice'],m]
-                take_over = context['lead_voice'] == v or lead['activity'] in ('silence','release','sparse')
-                if context['purpose'] == 'closure' and m == measures[-1]:
-                    value += 8 * int(p != 'sustained_chords')
-                elif take_over:
-                    # A resting lead leaves room for a moving accompaniment.
-                    # Favor a genuine moving line for the foreground role.
-                    value += (11 if context['lead_voice'] == v else 8) * int(p != 'voiced_arpeggio')
-                elif lead['activity'] == 'dense':
-                    value += 7 * int(p == 'voiced_arpeggio')
-            return value
-        path = draw(law,address(selection,'texture','phrase_path',v,identity),paths,
-                    costs=[cost(p) for p in paths])
-        prior[v] = path[-1]
+        def advance(state, candidate, j):
+            last, moving, run = state
+            m = measures[j]
+            quiet = bars[v,m]['activity'] in ('silence','release','sparse')
+            subject = bars[context['lead_voice'],m]['activity']
+            penalty = 3*int(j==0 and candidate!=first)
+            if quiet or context['purpose']=='closure' and j==len(measures)-1:
+                penalty += 9 * int(candidate != 'sustained_chords')
+            elif foreground or subject in ('silence','release','sparse'):
+                penalty += 6 * int(candidate=='sustained_chords') + 2 * int(candidate=='offbeat_chords')
+            elif subject=='dense':
+                penalty += 5 * int(candidate=='voiced_arpeggio')
+            previous = memory[m]
+            if previous is not None:
+                reprise = context['purpose'] == 'return'
+                penalty += 7*int((previous[0] == candidate) != reprise)
+            if last == candidate:
+                penalty += 6*int(run>=2) + 5*int(run>=3)
+            elif run==1:
+                penalty += 3
+            return (candidate, moving or (m in active and candidate!='sustained_chords'),
+                    min(3,run+1) if last==candidate else 1),penalty
+
+        old, length = prior.get(v,(None,0))
+        result = sample_paths(tuple(layers),(old,False,length),advance,
+            law=law, address=address(selection,'texture','phrase_path',v,identity),
+            terminal=lambda state: not active or state[1])
+        path = [layers[j][index] for j,index in enumerate(result.path)]
         for m,p in zip(measures,path,strict=True):
             bars[v,m]['texture'] = p
-            if m == measures[0] or path[m-measures[0]-1] != p:
-                order = draw(law,address(selection,'texture','phrase_order',v,identity,m),ORDERS)
+            if m == measures[0] or old != p:
+                previous = memory[m]
+                source = previous[1] if previous is not None else None
+                if source is not None and context['purpose'] != 'return':
+                    source = {'ascending':'descending', 'descending':'ascending',
+                              'pendulum':'alberti', 'alberti':'pendulum'}[source]
+                order = draw(law,address(selection,'texture','phrase_order',v,identity,m),ORDERS,
+                    costs=[8*int(source is not None and source != o)
+                           + 4*int(source is None and o==orders.get((v,m-1))) for o in ORDERS])
             orders[v,m] = order
+            realized[v,m] = (p,order)
+            old,length = p, min(3,length+1) if old==p else 1
+        prior[v] = old,length
     return orders
 
 
@@ -231,8 +455,8 @@ def condition_rows(selection, rows, sections, voices, theory, development):
     protected={(d['voice_id'],m) for d in (theory or {}).get('suspensions',[])
         for m in (d['from_measure'],d['from_measure']+1)}
     from .advanced_tonality import held_measure
-    from .music_development import evolving
-    variable = evolving(selection)
+    from .music_development import interlocking
+    variable = interlocking(selection)
     orders = _accompaniment_paths(selection,rows,roles,development,theory) if variable else {}
     bands = _melody_bands(selection, plans, roles) if variable else {}
     for row in rows:
@@ -268,7 +492,7 @@ def condition_rows(selection, rows, sections, voices, theory, development):
     if variable:
         _voice_materials(selection,rows,roles,development)
     from .music_development import bind_phrase_materials
-    bind_phrase_materials(rows,development)
+    bind_phrase_materials(rows,development,selection)
     for w in options(selection)['repetition_windows']:
         if (w['voice_id'] not in roles or w['context_voice_id'] not in roles
                 or w['material_section'] not in by_sec

@@ -73,7 +73,9 @@ def typed_display_staves(score):
 
 
 def typed_display_groups(score, *, part_label_display=None):
-    if getattr(getattr(score, "view_projection", None), "kind", None) != "compact_satb":
+    project_kit = (part_label_display is not None and
+                   getattr(getattr(score, 'percussion', None), 'groove', None) is not None)
+    if not project_kit and getattr(getattr(score, "view_projection", None), "kind", None) != "compact_satb":
         return score.staff_groups
     from score_data_generator.notation.score_display import display_groups
     from .topology import StaffGroup

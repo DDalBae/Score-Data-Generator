@@ -32,11 +32,19 @@ def laws_for(mode, seed, scope, episodes):
         ('context_weighted', 'free')) for episode in episodes)
 
 
+def episode(selection, scope, identity):
+    """Resolve one stable law for a whole, typed musical decision group."""
+    policy = selection.get('policy', selection)
+    mode = mode_for(policy)
+    return (laws_for(mode, policy['root_seed'], scope, (identity,))[0]
+            if mode is not None else 'context_weighted')
+
+
 def draw(mode, address, candidates, *, costs=None, weights=None):
     """A conditional local draw, not a whole-path uniformity claim."""
     from .rule_sampling import choose
     mode = normalize_mode(mode)
     if mode == 'mixed':
         raise ValueError('MUSIC_EPISODE_LAW_MUST_BE_RESOLVED')
-    return choose(address, candidates, costs=costs if mode == 'context_weighted' else None,
+    return choose(address, candidates, law=mode, costs=costs if mode == 'context_weighted' else None,
                   weights=weights if mode == 'context_weighted' else None)

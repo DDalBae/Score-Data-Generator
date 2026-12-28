@@ -8,6 +8,100 @@ from .tonal_grammar import scale_spell
 from score_data_generator.contracts.composition_strategy import StrategyPlacement
 
 
+def rank_path(domain, sounding, *, law, address, broken_chord=False, moving=(), subject=False):
+    """One path per complete motif contour, before the register is selected.
+
+    Rank zero is the first note. Rests have no rank and interrupt the
+    approach. The finite motif must depart at least once. Rearticulation
+    elsewhere stays possible, including while planning a literal reprise.
+    Inside one uninterrupted broken-chord figure each new attack visits
+    another member. A moving call can mark individual unaccented attacks
+    for continuation. Entry after a rest remains free. A subject reserved
+    for distant development needs two audible intervals. Saturate that
+    count in the path state so complete legal continuations retain mass.
+    """
+    from .path_sampling import sample_paths
+    if (not (3 if subject else 2) <= len(sounding) <= 16 or sounding[0] != 0 or
+            any(left >= right for left, right in zip(sounding, sounding[1:])) or
+            0 not in domain or not 2 <= len(domain) <= 5):
+        raise ValueError('STRATEGY_CONTOUR_FRAME')
+
+    def advance(state, rank, j):
+        prior, interval, moved = state
+        step = rank - prior
+        if abs(step) > 2:
+            return None
+        detached = sounding[j + 1] != sounding[j] + 1
+        if (broken_chord or sounding[j + 1] in moving) and not detached and not step:
+            return None
+        cost = 0
+        if not detached:
+            cost = 9 * int(step == 0) + 2 * int(abs(step) > 1)
+            if interval is not None:
+                cost += 12 * int(step == interval == 0)
+                if abs(interval) > 1 and not (abs(step) == 1 and step * interval < 0):
+                    cost += 7
+        progress = min(2, moved + int(step != 0)) if subject else moved or rank != 0
+        return (rank, None if detached else step, progress), cost
+
+    return sample_paths((domain,) * (len(sounding) - 1), (0, None, False), advance,
+                        law=law, address=address,
+                        terminal=lambda state: state[2] == 2 if subject else state[2])
+
+
+def _moving_domain(layers, left, right):
+    """Reachable, non-stationary, connected pitches including fixed edges.
+
+    An independent run inside a line can proceed by step, third or fourth.
+    This is a local intent. Its alternative still has the full registral
+    domain. No constraint is inferred across a rest.
+    """
+    future = (right,) if right is not None else ()
+    rows = []
+    for layer in reversed(layers):
+        options = tuple(n for n in layer if not future or any(
+            0 < abs(n-p) <= 5 for p in future))
+        if not options:
+            return ()
+        rows.append(options)
+        future = options
+    if left is not None and not any(0 < abs(left-n) <= 5 for n in future):
+        return ()
+    return tuple(reversed(rows))
+
+
+def line_path(layers, *, left, right, partner, law, address):
+    """Select a connected continuation or leave this run open.
+
+    Costs apply only to weighted paths. A free draw first chooses one
+    feasible intent and, when connected, counts each complete pitch path
+    once. Partner directions are from an earlier, already planned line.
+    """
+    from .path_sampling import sample_paths
+    if not 1 <= len(layers) <= 8 or len(layers) != len(partner):
+        raise ValueError('STRATEGY_LINE_RUN')
+    if len(layers) == 1 and left is None and right is None:
+        return None
+    active = _moving_domain(layers, left, right)
+    if not active or draw(law, [*address, 'connection'], ('advance', 'open'),
+                          costs=(0, 12 if right is not None else 6)) == 'open':
+        return None
+
+    def advance(prior, pitch, j):
+        cost = 0
+        if prior is not None:
+            step = pitch - prior
+            if not 0 < abs(step) <= 5:
+                return None
+            cost = 3*max(0, abs(step)-2) + 5*int(step*partner[j] > 0)
+        if j == len(active)-1 and right is not None:
+            cost += 3*max(0, abs(right-pitch)-2)
+        return pitch, cost
+
+    path = sample_paths(active, left, advance, law=law, address=[*address, 'motion'])
+    return tuple(row[j] for row, j in zip(active, path.path, strict=True))
+
+
 def _written_steps_match(pitches, key, part, spelling_key):
     from .composition_strategy import spell_sounding_pitch
     degrees = [spell_sounding_pitch(pitch, spelling_key[0], part.transposition_semitones,

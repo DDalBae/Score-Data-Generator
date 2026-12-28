@@ -54,6 +54,25 @@ def test_delayed_attack_or_structurally_required_slur():
     assert entry_audit(data)=={'continuous_for_slur':1}
 
 
+@pytest.mark.parametrize('quiet', ['held_inner', 'sparse_line'])
+def test_short_triad_reserves_two_degrees_at_the_correct_group(quiet):
+    from score_data_generator.notation.phrase_flow import _cover_short_group
+    rows = {v: dict(phrase_role=role, activity='sparse', development={})
+            for v, role in [('second', quiet), ('viola', 'lead')]}
+    triads = [dict(onset=[0, 1]), dict(onset=[3, 8])]
+    groups = (F(3, 8), F(3, 8))
+    _cover_short_group(rows, list(rows), triads, {0}, groups)
+    assert rows['viola']['development'].pop('entry_plan') == ['cover', 'material']
+    assert rows['second']['development'] == {}
+    # Two genuinely mobile lines can cover a plain chord together.
+    rows['second']['phrase_role'] = 'counterline'
+    _cover_short_group(rows, list(rows), triads, {0, 1}, groups)
+    assert all(not b['development'] for b in rows.values())
+    triads[1]['seventh'] = True
+    _cover_short_group(rows, list(rows), triads, {0, 1}, groups)
+    assert rows['viola']['development']['entry_plan'] == ['material', 'cover']
+
+
 def test_tie_leaf_not_attack_and_actual_duration():
     def q(n,d=1):
         return dict(numerator=n,denominator=d)

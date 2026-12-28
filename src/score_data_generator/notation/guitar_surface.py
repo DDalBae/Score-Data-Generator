@@ -130,30 +130,17 @@ def _triplet_options(rows, domains, setup, checked):
                 yield preparation, delayed, resolution, held, arrival, number
 
 
-def choose_triplet(rows, domains, setup, ordinary, *, optional_fifth=False, edge_limit=None,
-        _work=None, _options=None, _memo=None):
-    """Exact finite local oracle target; no truncation, top-K, or fallback.
+_PREPARED_BINDINGS = 64
+_LOCAL_ROWS = 4096
 
-    A joint solve may retain invariant candidates. Logical checks still charge
-    their complete enumeration on reuse; physical computations are separate.
-    """
-    from .guitar_voicing import movement, PROCEDURAL_GRAPH_EDGES
+
+def _inner_paths(options, rows, _memo):
+    """Exact bass feasibility and internal motion, before either outside edge."""
     from .guitar_realization import _finger_compatible, _memoized
-    best = None; checks = 0
-    limit = PROCEDURAL_GRAPH_EDGES if edge_limit is None else edge_limit
-    def checked():
-        nonlocal checks
-        checks+=1
-        if _work is not None:_work(1)
-        if checks>limit:raise ValueError('GUITAR_SURFACE_FINITE_EDGE_BUDGET_EXHAUSTED')
-    if _options is None:
-        options=_triplet_options(rows,domains,setup,checked)
-    else:
-        options,checks=_options
-        if _work is not None:_work(checks)
-        if checks>limit:raise ValueError('GUITAR_SURFACE_FINITE_EDGE_BUDGET_EXHAUSTED')
+    from .guitar_voicing import movement
+    use_bass = any('reserved_positions' in r for r in rows)
     for preparation,delayed,resolution,held,arrival,number in options:
-        if any('reserved_positions' in r for r in rows):
+        if use_bass:
             compatible=True
             for r,v in zip(rows,(preparation,delayed,resolution),strict=True):
                 reserved=r.get('reserved_positions',())
@@ -171,13 +158,95 @@ def choose_triplet(rows, domains, setup, ordinary, *, optional_fifth=False, edge
                         for held in (tuple((p,) for p in reserved) or ((),))):
                     compatible=False;break
             if not compatible:continue
-        cost = (movement(ordinary[0], preparation) + movement(preparation, delayed)
-            + movement(delayed, resolution) + movement(resolution, ordinary[1]))
-        identity = repr(tuple((v.string_frets, v.finger_numbers, v.barres)
-            for v in (preparation, delayed, resolution)))
-        choice = cost, identity, held, arrival, number
+        inner = movement(preparation, delayed) + movement(delayed, resolution)
+        shapes = preparation, delayed, resolution
+        identity = repr(tuple((v.string_frets, v.finger_numbers, v.barres) for v in shapes))
+        yield (inner, identity, held, arrival, number), shapes
+
+
+def _bound_inner_paths(retained, rows, memo):
+    # The immutable retained enumeration owns the setup, spelling and
+    # strings. Only the exact bass reservations affect feasibility here.
+    # A solve never stores a final answer for another exterior or request.
+    options, _ = retained
+    bindings = memo.setdefault('prepared_bindings', {})
+    key = id(retained), tuple(row.get('reserved_positions') for row in rows)
+    known = bindings.get(key)
+    if known is not None and known[0] is retained:
+        _, table, count = known
+        if count:
+            hits = memo.setdefault('hits', {})
+            hits['finger'] = hits.get('finger', 0) + count
+        return table
+    paths = _inner_paths(options, rows, memo)
+    room = _LOCAL_ROWS - memo.get('prepared_rows', 0)
+    if len(bindings) >= _PREPARED_BINDINGS or len(options) > room:
+        return paths
+    prior = len(memo.get('values', ()))
+    computed = memo.get('computes', {}).get('finger', 0)
+    hits_before = memo.get('hits', {}).get('finger', 0)
+    # Movement sees only exterior frets. Among rows with identical
+    # preparation and arrival frets, the minimum of the complete inner
+    # comparison key wins for every exterior. This is a local minimum
+    # objective, never the weighted event sampler.
+    reduced = {}
+    for rank, shapes in paths:
+        edge = shapes[0].string_frets, shapes[2].string_frets
+        if edge not in reduced or rank < reduced[edge][0]:
+            reduced[edge] = rank, shapes
+    table = tuple(reduced.values())
+    # Fold a group only if every finger result would be a cache hit on
+    # replay. The bounded lookup may otherwise owe fresh computation.
+    misses = memo.get('computes', {}).get('finger', 0) - computed
+    if len(memo.get('values', ())) - prior == misses:
+        queries = memo.get('hits', {}).get('finger', 0) - hits_before + misses
+        bindings[key] = retained, table, queries
+        memo['prepared_rows'] = memo.get('prepared_rows', 0) + len(table)
+    return table
+
+
+def choose_triplet(rows, domains, setup, ordinary, *, optional_fifth=False, edge_limit=None,
+        _work=None, _options=None, _memo=None):
+    """Exact finite local oracle target; no truncation, top-K, or fallback.
+
+    A joint solve may retain invariant candidates. Logical checks still charge
+    their complete enumeration on reuse; physical computations are separate.
+    """
+    from .guitar_voicing import movement, PROCEDURAL_GRAPH_EDGES
+    best = None; checks = 0
+    limit = PROCEDURAL_GRAPH_EDGES if edge_limit is None else edge_limit
+    def checked():
+        nonlocal checks
+        checks+=1
+        if _work is not None:_work(1)
+        if checks>limit:raise ValueError('GUITAR_SURFACE_FINITE_EDGE_BUDGET_EXHAUSTED')
+    if _options is None:
+        options=_triplet_options(rows,domains,setup,checked)
+    else:
+        options,checks=_options
+        if _work is not None:_work(checks)
+        if checks>limit:raise ValueError('GUITAR_SURFACE_FINITE_EDGE_BUDGET_EXHAUSTED')
+    if _options is None or _memo is None:
+        paths = _inner_paths(options, rows, _memo)
+    else:
+        paths = _bound_inner_paths(_options, rows, _memo)
+    # Encounter order breaks exact ties. Never apply the minimum for one
+    # incoming/outgoing chord to a different pair.
+    left, right = {}, {}
+    for (inner, identity, held, arrival, number), shapes in paths:
+        preparation, _, resolution = shapes
+        a, b = preparation.string_frets, resolution.string_frets
+        if len(left) >= 256:
+            left.clear()
+        if len(right) >= 256:
+            right.clear()
+        if a not in left:
+            left[a] = movement(ordinary[0], preparation)
+        if b not in right:
+            right[b] = movement(resolution, ordinary[1])
+        choice = inner + left[a] + right[b], identity, held, arrival, number
         if best is None or choice < best[0]:
-            best = choice, (preparation, delayed, resolution)
+            best = choice, shapes
     if best is None:
         raise ValueError('GUITAR_SURFACE_NO_LEGAL_PREPARED_SHAPE_PATH')
     return best[1], best[0][2], best[0][3], best[0][4], best[0][0], checks
@@ -287,6 +356,10 @@ def _prepared_windows(rows, setup, selection):
             raise ValueError('GUITAR_SURFACE_ADJACENT_BAR_BOUNDARY')
         domains = [candidates(r['harmony'], setup, optional_fifth=selection['optional_fifth'],
             sounding_range=(r['low'], r['high']), algorithm=PROCEDURAL_POLICY) for r in (a, c)]
+        from .guitar_chart import rhythm_selected
+        if rhythm_selected(selection):
+            from .guitar_voicing import printed_chord_domain
+            domains = [printed_chord_domain(domain) for domain in domains]
         states += sum(len(d) for d in domains)
         if states > PROCEDURAL_GRAPH_STATES:
             raise ValueError('GUITAR_SURFACE_FINITE_STATE_BUDGET_EXHAUSTED')
@@ -402,11 +475,18 @@ def _joint_prepared_windows(windows,setup,checked):
     return tuple(result)
 
 
-def _bind_joint_windows(windows,bass_intervals,structural):
-    positions={h:min((p,i+1,v.string_frets[i]) for i,p in enumerate(v.sounding_midi)
-        if p is not None) for _,_,h in bass_intervals for v in (structural[h],)}
-    return tuple({**window,'triple':tuple({**row,'reserved_positions':tuple(sorted({positions[h]
-        for a,b,h in bass_intervals if a<row['time']+row['duration'] and row['time']<b}))}
+def _joint_bass_owners(windows, bass_intervals):
+    """Freeze time dependencies only. Pitches and strings vary by binding."""
+    return {row['key']: frozenset(h for a,b,h in bass_intervals
+        if a < row['time'] + row['duration'] and row['time'] < b)
+        for window in windows for row in window['triple']}
+
+
+def _bind_joint_windows(windows, owners, structural):
+    positions = {h: min((p, i+1, v.string_frets[i]) for i,p in enumerate(v.sounding_midi)
+        if p is not None) for h in set().union(*owners.values()) for v in (structural[h],)}
+    return tuple({**window, 'triple': tuple({**row, 'reserved_positions':
+        tuple(sorted({positions[h] for h in owners[row['key']]}))}
         for row in window['triple'])} for window in windows)
 
 
@@ -490,6 +570,50 @@ def joint_structural_path(source, selection, base_path, base_cost):
     return path,result['cost'],result['receipt']
 
 
+def _interior_classes(harmony_ids, domains, exposed):
+    """Factor a bass-only interior harmony out of the feasibility state.
+
+    A prepared upper attack supplies its own full shape. When every other
+    upper attack and both movement references are independent of this
+    harmony, feasibility reads only its bottom (pitch, string, fret).
+    Do not merge its structural movement scores or its tie-break keys.
+    """
+    from .guitar_realization import _positions
+    choices = []
+    for j in range(1, len(domains)-1):
+        if harmony_ids[j] in exposed or not all(domains[j]):
+            continue
+        classes = {}
+        for shape in domains[j]:
+            classes.setdefault(min(_positions(shape)), []).append(shape)
+        if 0 < len(classes) < len(domains[j]):
+            choices.append((Fraction(len(classes), len(domains[j])), j,
+                            tuple(tuple(c) for c in classes.values())))
+    if not choices:
+        return None
+    _, index, classes = min(choices)
+    return index, classes
+
+
+def _structural_bindings(domains, projection):
+    """Minimize an exact component objective, never a sampling distribution."""
+    from itertools import product
+    from .guitar_voicing import movement
+    if projection is None:
+        for values in product(*domains):
+            yield values, 1
+        return
+    j, classes = projection
+    for values in product(*domains[:j], classes, *domains[j+1:]):
+        # The two exterior shapes are fixed for this comparison. All
+        # remaining terms are identical inside the class. Stable repr order
+        # on a single shape is also repr order inside the surrounding tuple.
+        best = min(values[j], key=lambda v: (
+            movement(values[j-1], v) + movement(v, values[j+1]),
+            repr(_shape_identity(v))))
+        yield (*values[:j], best, *values[j+1:]), len(values[j])
+
+
 def _joint_structural_path(source, selection, base_path, base_cost):
     """Exact finite connected-component choice with a fixed ordinary exterior.
 
@@ -498,11 +622,10 @@ def _joint_structural_path(source, selection, base_path, base_cost):
     event planner's unchanged sustain/string/tie constraints before selection.
     No pitch, event, duration or accepted receipt is edited after generation.
     """
-    from itertools import product
     from math import prod
     from .guitar_chart import realization_ranges
     from .guitar_voicing import candidates, PROCEDURAL_POLICY, PROCEDURAL_GRAPH_STATES, PROCEDURAL_GRAPH_EDGES
-    from .guitar_realization import structural_feasibility_plan as plan, _harmony
+    from .guitar_realization import structural_feasibility_plan as plan, _harmony, _feasibility_clock
     if not joint_selected(selection):
         raise ValueError('GUITAR_JOINT_EXPLICIT_SELECTION_REQUIRED')
     if (len(source['voices'])!=2 or sorted(v['role'] for v in source['voices'])!=['bass','melody']):
@@ -551,6 +674,8 @@ def _joint_structural_path(source, selection, base_path, base_cost):
             raise ValueError('GUITAR_JOINT_FINITE_WORK_BUDGET_EXHAUSTED')
     progress('start')
     windows=_joint_prepared_windows(windows,setup,prepared_checked)
+    bass_owners = _joint_bass_owners(windows, bass_intervals)
+    clock = _feasibility_clock(source)
     rejected={
         'GUITAR_SURFACE_NO_LEGAL_PREPARED_SHAPE_PATH',
         'GUITAR_REALIZATION_PREPARED_STRING_CONFLICT',
@@ -564,25 +689,39 @@ def _joint_structural_path(source, selection, base_path, base_cost):
             sounding_range=ranges[i],algorithm=PROCEDURAL_POLICY) for i in range(lo,hi+1)]
         domain_states+=sum(len(d) for d in domains)
         count=prod(len(d) for d in domains)
-        if domain_states+total_states+count>PROCEDURAL_GRAPH_STATES:
-            raise ValueError('GUITAR_JOINT_FINITE_STATE_BUDGET_EXHAUSTED')
+        projection = None
+        if domain_states + total_states + count > PROCEDURAL_GRAPH_STATES:
+            covered = {r['key'] for w in windows if w['triple'][0]['key'] in window_keys
+                       for r in w['triple']}
+            exposed = {w[side] for w in windows for side in ('before','after')}
+            exposed.update(_harmony(source, e)['harmony_id'] for e in clock[0]
+                           if e['voice_id'] not in bass and clock[1][id(e)] not in covered)
+            projection = _interior_classes(ids[lo:hi+1], domains, exposed)
+            needed = count
+            if projection is not None:
+                j, classes = projection
+                needed = count // len(domains[j]) * len(classes)
+            if domain_states + total_states + needed > PROCEDURAL_GRAPH_STATES:
+                raise ValueError('GUITAR_JOINT_FINITE_STATE_BUDGET_EXHAUSTED')
+            if total_work + count > PROCEDURAL_GRAPH_EDGES:
+                raise ValueError('GUITAR_JOINT_FINITE_WORK_BUDGET_EXHAUSTED')
         best=None;legal=0;start_work=total_work
-        for values in product(*domains):
-            total_states+=1;work(1)
+        for values, multiplicity in _structural_bindings(domains, projection):
+            total_states+=1;work(multiplicity)
             candidate=path[:];candidate[lo:hi+1]=values
             mapping=dict(zip(ids,candidate,strict=True))
             try:
                 surface,witnesses=allocate(source,selection,mapping,
                     _window_keys=window_keys,_work=work,_memo=memo,
-                    _prepared=(local,voice,setup,_bind_joint_windows(windows,bass_intervals,mapping)))
+                    _prepared=(local,voice,setup,_bind_joint_windows(windows,bass_owners,mapping)))
                 # This is still a pre-event skeleton. Finished note pitches and
                 # persisted realization receipts are not used by plan().
-                plan(source,selection,mapping,surface=surface,_work=work,_memo=memo)
+                plan(source,selection,mapping,surface=surface,_work=work,_memo=memo,_clock=clock)
             except ValueError as error:
                 if str(error).split(':',1)[0] not in rejected:
                     raise
                 continue
-            legal+=1
+            legal+=multiplicity
             cost=_component_cost(candidate,lo,hi,witnesses)
             identity=repr(tuple(_shape_identity(v) for v in values))
             choice=(cost,identity)
@@ -599,7 +738,7 @@ def _joint_structural_path(source, selection, base_path, base_cost):
     # failure, never another candidate retry or an omitted prepared window.
     structural=dict(zip(ids,path,strict=True))
     surface,_=allocate(source,selection,structural,_work=work,_memo=memo,
-        _prepared=(local,voice,setup,_bind_joint_windows(windows,bass_intervals,structural)))
+        _prepared=(local,voice,setup,_bind_joint_windows(windows,bass_owners,structural)))
     plan(source,selection,structural,surface=surface,_work=work,_memo=memo)
     cost=_structural_cost(path)
     from .guitar_chart import JointComputationCounts
@@ -609,7 +748,8 @@ def _joint_structural_path(source, selection, base_path, base_cost):
         **{k+'_cache_hits':v for k,v in memo.get('hits',{}).items()}))
     receipt=dict(algorithm=JOINT_POLICY,objective=JOINT_OBJECTIVE,
         base_structural_cost=base_cost,structural_cost=cost,
-        candidate_bindings=total_states,work_units=total_work,components=receipts,
+        candidate_bindings=sum(c['candidate_bindings'] for c in receipts),
+        work_units=total_work,components=receipts,
         work_measure='logical_enumeration_units_v1',logical_work_units=total_work,
         computation_counts=computation_counts)
     progress('complete')

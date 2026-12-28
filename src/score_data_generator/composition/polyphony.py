@@ -10,6 +10,24 @@ from score_data_generator.core.music_types import binary_durations as durations_
 from .tonality import spelled_scale_pitch
 
 
+def _melodic_domain(harmonic, state, low, high, prior, ascending):
+    """Admit a harmony candidate only if its eventual scale spelling fits.
+
+    For instance D-sharp 5 can be inside the active window while its
+    diatonic D5 is below it. The entire first chord must be feasible before
+    choosing a held member. Subsequent chords keep that exact pitch.
+    """
+    def legal(pitch):
+        if not low <= pitch.midi <= high:
+            return False
+        up = pitch.diatonic > prior if prior is not None and pitch.diatonic != prior else ascending
+        note = spelled_scale_pitch(pitch.diatonic, state.key_fifths, state.key_mode,
+                                   state.minor_policy, ascending=up)
+        return low <= note.midi <= high
+
+    return tuple(pitch for pitch in harmonic if legal(pitch))
+
+
 def allocate_piano_texture(intent, parts, staves, voices, measures, *, seed=None):
     from score_data_generator.notation.accompaniment_patterns import POLICIES
     if intent['polyphony']['policy_id'] in POLICIES:
@@ -61,6 +79,9 @@ class PianoTextureAllocation:
         self.part = next(p for p in parts if p.instrument_id == "piano")
         self.upper, self.lower = sorted((s for s in staves if s.part_id == self.part.part_id), key=lambda s: s.number)
         self.voices = {v.voice_id: v.voice_id.rsplit("_", 1)[1] for v in voices if v.part_id == self.part.part_id}
+        if self.varied:
+            from score_data_generator.notation.phrase_variation import pulse_rows
+            self.pulses = pulse_rows(self.controlled, self.meter, self.voices.values())
         fast = next(v for v, role in self.voices.items() if role == "arpeggio")
         supports = tuple(v for v in self.voices if v != fast)
         self.windows = (tuple(PolyphonyWindow(w["start_measure"], w["end_measure"], fast, supports)
@@ -77,13 +98,62 @@ class PianoTextureAllocation:
         self.previous_melody = {}
         self.melody_directions = {}
         self.register_plan = None
+        self.arpeggio_domains = {}
+        self.arpeggio_path = {}
+        self.melody_intervals = {}
+        self.bass_domains, self.bass_path = {}, {}
+        self.chord_release = {}
+        self.attack_history = {}
+        self.sample_chords = self.policy.partial_ties and 'state_context' not in intent.get('grammar', {})
+
+    def bind_arpeggio_domains(self, chords, harmonies, phrases):
+        from score_data_generator.notation.register_plan import window_for
+        lane = next(v for v, role in self.voices.items() if role == 'arpeggio')
+        for number, tones in chords.items():
+            window = window_for(self.register_plan, lane, number)
+            if window is None:
+                raise ValueError('SUSTAINED_MISSING_REGISTER')
+            allowed = tuple(sorted({p.midi for p in tones
+                if window['written_min'] <= p.midi <= window['written_max']}))
+            if len(allowed) < 2:
+                raise ValueError('SUSTAINED_ARPEGGIO_CAPACITY')
+            self.arpeggio_domains[number] = (allowed, window['center_midi'])
+
+        from score_data_generator.notation.phrase_variation import moving_pedal
+        if moving_pedal(self.controlled):
+            from .musical_grammar import _pc
+            bass = next(v for v, role in self.voices.items() if role == 'bass')
+            endings = {p.end_measure for p in phrases if p.voice_id==bass and p.cadence!='continuation'}
+            roots = {h.anchor.measure_index: _pc(h.bass_step or h.root_step,
+                     h.bass_alter if h.bass_step else h.root_alter) for h in harmonies}
+            for h in harmonies:
+                if h.bass_step is not None:
+                    continue
+                n = h.anchor.measure_index
+                band = window_for(self.register_plan, bass, n)
+                values = [p.midi for p in chords[n] if band['written_min'] <= p.midi <= band['written_max']]
+                self.bass_domains[n] = values, band['center_midi'], roots[n], None if n in endings else roots.get(n+1)
+
+    def bind_melody(self, events):
+        """Attach whole sounded intervals, including all chord and tie leaves."""
+        from score_data_generator.notation.phrase_texture import automatic_sustained_register
+        if not automatic_sustained_register(self.controlled):
+            return
+        lead = next(v for v, role in self.voices.items() if role == 'melody')
+        for event in events:
+            if event.voice_id == lead and event.notes:
+                self.melody_intervals.setdefault(event.measure_index, []).append((
+                    event.onset, event.onset + event.duration,
+                    min(n.sounding_midi for n in event.notes)))
+        if not self.melody_intervals:
+            raise ValueError('SUSTAINED_MELODY_BEFORE_ARPEGGIO')
 
     def entry(self, voice_id):
         if self.controlled is None:
             return Fraction(0)
         from score_data_generator.notation.phrase_variation import planned_cells
         cursor=Fraction(0)
-        for durations,rests,_ in planned_cells(self.voices[voice_id],1,self.meter,asdict(self.policy),self.variation,controlled=self.controlled):
+        for durations,rests,_ in planned_cells(self.voices[voice_id],1,self.meter,asdict(self.policy),self.variation,controlled=self.controlled,rows=self.pulses):
             for i,(base,dots,ratio) in enumerate(durations):
                 if i not in rests:
                     return cursor
@@ -98,7 +168,23 @@ class PianoTextureAllocation:
         if self.varied and role is not None:
             from score_data_generator.notation.phrase_variation import planned_cells, cell_duration
             rows = planned_cells(role, measure, (state.meter_count, state.meter_unit),
-                asdict(self.policy), self.variation, target=target, controlled=self.controlled)
+                asdict(self.policy), self.variation, target=target, controlled=self.controlled,rows=self.pulses)
+            if role == 'arpeggio' and self.arpeggio_domains:
+                from score_data_generator.notation.phrase_variation import arpeggio_motion
+                path = arpeggio_motion(self.controlled, self.variation, measure, rows,
+                                       *self.arpeggio_domains[measure],
+                                       melody=self.melody_intervals.get(measure, ()))
+                self.arpeggio_path.update({(measure, time): midi for time, midi in path.items()})
+            if role == 'bass' and measure in self.bass_domains:
+                from score_data_generator.notation.phrase_variation import low_figure
+                times, t = [], Fraction()
+                for values, rests, _ in rows:
+                    for k, atom in enumerate(values):
+                        if k not in rests:
+                            times.append(t)
+                        t += cell_duration(((atom,), (), False))
+                path = low_figure(self.controlled, measure, times, *self.bass_domains[measure])
+                self.bass_path.update({(measure,t): midi for t,midi in path.items()})
             chosen, cursor = [], Fraction(0)
             for row in rows:
                 end = cursor + cell_duration(row)
@@ -189,16 +275,78 @@ class PianoTextureAllocation:
             center=window['center_midi'] if window is not None else 79
             low=window['written_min'] if window is not None else self.part.declared_range.written_min
             high=window['written_max'] if window is not None else self.part.declared_range.written_max
-            candidates = sorted(harmonic, key=lambda p: (abs(p.midi - center), p.midi))
-            root = candidates[phrase.motive_degrees[int(onset * 4) % 4] % min(3, len(candidates))]
-            from score_data_generator.notation.rule_sampling import selected as rule_selected, address, choose
-            if rule_selected(self.controlled):
-                legal = sorted((p for p in harmonic if low <= p.midi <= high), key=lambda p: (p.midi, p.diatonic))
-                root = choose(address(self.controlled, 'pitch', voice.voice_id, measure,
-                    onset.numerator, onset.denominator), legal,
-                    costs=[abs(p.midi-root.midi) + abs(p.midi-center) for p in legal])
             cadence = phrase.cadence != "continuation" and measure == phrase.end_measure and onset + duration == (
                 self.measure_durations[measure] if self.meter_aware else 1)
+            key = (voice.voice_id, measure)
+            if self.arpeggio_domains and self.sample_chords and not cadence and key in self.chord_release:
+                release, prior = self.chord_release[key]
+                if release == onset:
+                    from score_data_generator.notation.phrase_variation import held_chord
+                    domain = {}
+                    for p in harmonic:
+                        tone = spelled_scale_pitch(p.diatonic, state.key_fifths, state.key_mode,
+                                                   state.minor_policy, ascending=True)
+                        if low <= tone.midi <= high:
+                            domain[tone.midi] = tone
+                    held = self.tie_pitches[key]
+                    domain[held.midi] = held
+                    direction = phrase.motive_degrees[int(onset * 4) % 4]
+                    memory = self.attack_history.get(key, ())
+                    shape = held_chord(self.controlled, measure, onset, domain, held.midi, prior,
+                                       direction, preceding=memory[:-1])
+                    self.attack_history[key] = (*memory[-2:], shape)
+                    chord = [domain[midi] for midi in shape]
+                    self.previous_melody[voice.voice_id] = chord[-1].diatonic
+                    self.chord_release[key] = (onset + duration, shape)
+                    return chord
+            from score_data_generator.notation.rule_sampling import selected as rule_selected, address
+            sampled = rule_selected(self.controlled)
+            prior = self.previous_melody.get(voice.voice_id)
+            if sampled:
+                harmonic = _melodic_domain(harmonic, state, low, high, prior,
+                                           self.melody_directions.get(voice.voice_id, True))
+                if not harmonic:
+                    raise ValueError('POLYPHONY_SPELLED_REGISTER_CAPACITY')
+            candidates = sorted(harmonic, key=lambda p: (abs(p.midi - center), p.midi))
+            root = candidates[phrase.motive_degrees[int(onset * 4) % 4] % min(3, len(candidates))]
+            if sampled:
+                legal = sorted(harmonic, key=lambda p: (p.midi, p.diatonic))
+                # Keep the declared register and its full legal domain. Price
+                # a distant outer line against the moving lane's actual
+                # chord members, rather than its nominal staff or clef.
+                contact = None
+                if self.arpeggio_domains and self.controlled.get('register_style') == 'balanced':
+                    domain, _ = self.arpeggio_domains[measure]
+                    contact = domain[-1]
+                last = prior
+                from score_data_generator.notation.selection_law import draw, episode
+                memory = self.attack_history.get(key, ())
+                if (self.arpeggio_domains and self.controlled['sampling'].get('selection_mode')
+                        and self.policy.texture != 'chordal_melody' and not self.policy.partial_ties
+                        and not cadence and last is not None and memory and len(legal)>1):
+                    # Condition free selection on an actual phrase intention.
+                    # A deliberately static line and a moving line remain
+                    # distinct. A moving line keeps every feasible direction.
+                    episode_law = episode(self.controlled, 'melodic_motion', measure)
+                    develop = draw(episode_law, address(self.controlled, 'motive',
+                        voice.voice_id, measure, 'progress'), (True, False), weights=(6, 1))
+                    if develop:
+                        moving = [p for p in legal if p.diatonic != last]
+                        candidate = [p for p in moving if not (len(memory) == 3 and
+                                     memory[0] == memory[2] and memory[1] == (p.midi,))]
+                        legal = candidate or moving or legal
+                def line_cost(p):
+                    cost = abs(p.midi-root.midi) + abs(p.midi-center)
+                    if len(memory) == 3 and memory[0] == memory[2] != memory[1] == (p.midi,):
+                        cost += 24
+                    if contact is not None:
+                        cost += 3*max(0, p.midi-contact-9)
+                        cost += 9*int(last == p.diatonic)
+                    return cost
+                root = draw(episode(self.controlled, 'melodic_motion', measure),
+                    address(self.controlled, 'pitch', voice.voice_id, measure,
+                    onset.numerator, onset.denominator), legal,
+                    costs=[line_cost(p) for p in legal])
             cadence_pitch = min((replace(selected[0], octave=octave) for octave in range(1, 8)
                 if low <= replace(selected[0], octave=octave).midi
                     <= high), key=lambda p: abs(p.midi - center)) if cadence else None
@@ -212,7 +360,6 @@ class PianoTextureAllocation:
             # The harmonic owner proposes chord/register candidates; melody
             # spelling follows the common active scale and actual contour.
             # Resolve every leaf before IDs and any retained partial tie.
-            prior = self.previous_melody.get(voice.voice_id)
             spelled = []
             for pitch in selected:
                 if prior is not None and pitch.diatonic != prior:
@@ -222,7 +369,6 @@ class PianoTextureAllocation:
                     ascending=self.melody_directions.get(voice.voice_id, True)))
             selected = spelled
             if self.policy.partial_ties:
-                key = (voice.voice_id, measure)
                 # The first chord leaf persists, while other leaves articulate.
                 # Choose it before the next event/leaf IDs exist.
                 if onset and key in self.tie_pitches:
@@ -238,6 +384,11 @@ class PianoTextureAllocation:
                 selected[replace_index] = root_pitch
                 selected.sort(key=lambda p: p.midi)
             self.previous_melody[voice.voice_id] = selected[-1].diatonic
+            if self.arpeggio_domains:
+                self.attack_history[key] = (*self.attack_history.get(key, ())[-2:],
+                                            tuple(p.midi for p in selected))
+            if self.arpeggio_domains and self.sample_chords:
+                self.chord_release[key] = (onset + duration, tuple(p.midi for p in selected))
         return selected
 
     def relations(self, identity, events):

@@ -8,7 +8,8 @@ from score_data_generator.dataset.source_performance import validate_bytes
 from score_data_generator.notation.source_performance import ENSEMBLE_PROFILE, preview
 
 
-def test_instrumental_global_points_use_the_actual_meter_and_an_independent_clock():
+@pytest.mark.parametrize("family", ("ensemble_score_bounded", "piano_vocal", "choir_satb_open", "lead_sheet"))
+def test_instrumental_global_points_use_the_actual_meter_and_an_independent_clock(family):
     from fractions import Fraction
     from score_data_generator.notation.source_performance import point_clock, _clock
     from score_data_generator.dataset.source_performance import _boundary_clock
@@ -22,7 +23,7 @@ def test_instrumental_global_points_use_the_actual_meter_and_an_independent_cloc
                       onset=dict(numerator=0, denominator=1))
         return dict(control_id=f't{bar}', kind='tempo', scope='global', placement='above',
                     anchor=anchor, metronome_bpm=bpm, beat_unit=4, beat_dots=dots)
-    source = dict(family='ensemble_score_bounded', composition=composition,
+    source = dict(family=family, composition=composition,
                   composition_strategy=dict(selection=dict(policy_id='instrumental-section-strategy-v1')),
                   tempo_timeline=dict(policy_id=BAR_POLICY),
                   staves=[dict(staff_id='s', part_id='p', number=1)],
@@ -34,6 +35,11 @@ def test_instrumental_global_points_use_the_actual_meter_and_an_independent_cloc
     assert _clock(projection, Fraction(7)) == Fraction(70, 9) + Fraction(35, 6) + Fraction(14, 3)
     with pytest.raises(ValueError, match='EXPLICIT_TEMPO'):
         point_clock(source)
+    for other in (dict(source, family='piano_grand_staff'), dict(source, composition_strategy={})):
+        with pytest.raises(ValueError, match='EXPLICIT_TEMPO'):
+            point_clock(other, profile=ENSEMBLE_PROFILE)
+        with pytest.raises(ValueError, match='PERFORMANCE_BAR_CONTEXT'):
+            _boundary_clock(other)
     source['time_controls'][1]['anchor']['staff_id'] = 'other'
     with pytest.raises(ValueError, match='OWNER'):
         point_clock(source, profile=ENSEMBLE_PROFILE)

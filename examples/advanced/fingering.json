@@ -135,9 +135,7 @@
         },
         "score_variation": {
           "policy_id": "controlled-score-variation-v1",
-          "level": "detailed",
-          "variation_seed": 0,
-          "register_seed": 0
+          "level": "detailed"
         },
         "piano_hand_plan": {
           "policy_id": "piano-hand-plan-v1",
@@ -321,7 +319,6 @@
     "mode": "one",
     "paired_count": 0
   },
-  "root_seed": 26101222,
   "schema_version": "sdg_generation_request",
   "split": {
     "validation_per_thousand": 200

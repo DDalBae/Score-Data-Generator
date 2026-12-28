@@ -5,12 +5,19 @@ PROCEDURAL_FORMS = ('binary', 'ternary', 'rondo', 'theme_variations', 'through_c
 PROCEDURAL_DENSITIES = dict(D1='sparse', D2='medium', D3='medium', D4='dense', D5='dense')
 
 
-def _body_pages(family, bars, grade, *, functional):
+def _body_pages(family, bars, grade, *, functional, staves=1):
     """Estimate printable run length, independent of the music seed.
 
     A lightly scored 12-bar piano piece can use four to six systems on
     one page. Other resources and dense piano keep the conservative target.
     """
+    if not functional and staves >= 5:
+        # Budget complete systems, not one single-staff line per part.
+        # The geometry owner still proves the actual page fit.
+        systems = max(1, 12 // staves)
+        per_system = 2 if grade in ('D4', 'D5') else 3
+        per_page = systems * per_system
+        return min(8, (bars + per_page - 1) // per_page)
     if family == 'grouped_piano' and grade in ('D1','D2'):
         return (bars+11)//12
     return min(4 if functional else 8, (bars+7)//8 *
@@ -70,6 +77,7 @@ def musical_music(value, family, *, canonical=False):
         raise ValueError('PROCEDURAL_STRATEGY_REQUEST_FIELDS')
     result = {**musical_defaults(family), **deepcopy(value)}
     selected = result['composition_strategy'] = normalize(value['composition_strategy'])
+    from score_data_generator.notation.instrumental_strategy import frame_limit
     if value.get('harmony') is not None:
         raise ValueError('COMPOSITION_STRATEGY_HARMONY_DUAL_AUTHORITY')
     result['harmony'] = None
@@ -106,7 +114,7 @@ def musical_music(value, family, *, canonical=False):
     exact = dict(register_profiles=['normal'], page_counts=[1], rest_plan='none', continuity_spans=[], tie_at_page_boundary=False, continuity_policy='all_selected_pages')
     if any((result[k] != v for k, v in exact.items())):
         raise ValueError('PROCEDURAL_STRATEGY_REQUEST_FRAME')
-    if len(result['meters']) != 1 or len(result['concert_fifths']) != 1 or type(result['concert_fifths'][0]) is not int or (not -3 <= result['concert_fifths'][0] <= 3) or (result['densities'] != [PROCEDURAL_DENSITIES[selected['difficulty']]]) or (len(result['measure_counts']) != 1) or (type(result['measure_counts'][0]) is not int) or (not 8 <= result['measure_counts'][0] <= 32) or (len(result['part_counts']) != 1) or (len(result['textures']) != 1):
+    if len(result['meters']) != 1 or len(result['concert_fifths']) != 1 or type(result['concert_fifths'][0]) is not int or (not -3 <= result['concert_fifths'][0] <= 3) or (result['densities'] != [PROCEDURAL_DENSITIES[selected['difficulty']]]) or (len(result['measure_counts']) != 1) or (type(result['measure_counts'][0]) is not int) or (not 8 <= result['measure_counts'][0] <= frame_limit(selected)) or (len(result['part_counts']) != 1) or (len(result['textures']) != 1):
         raise ValueError('PROCEDURAL_STRATEGY_REQUEST_AXES')
     normalize_groups(result['meters'][0], selected['beat_groups'])
     intent = build_musical_intent(family, measure_count=result['measure_counts'][0], page_count=1, meter=tuple(result['meters'][0]), concert_fifths=result['concert_fifths'][0], part_count=result['part_counts'][0], texture=result['textures'][0], harmony=None, rest_plan='none', navigation=result['navigation'], time_controls=result['time_controls'], composition=result['composition'], composition_strategy=selected, page_layout=result['page_layout'], instrumentation=result.get('instrumentation'), notation=result.get('notation'), **{'tempo_timeline': result['tempo_timeline']} if 'tempo_timeline' in result else {}, **{'tablature': result['tablature']} if 'tablature' in result else {}, **{'ensemble_context': result['ensemble_context']} if 'ensemble_context' in result else {})
@@ -117,6 +125,7 @@ def musical_music(value, family, *, canonical=False):
 
 def resolve_request(value):
     """Intersect locks before addressed choice; explicit off never means auto."""
+    from score_data_generator.notation.instrumental_strategy import measure_limit
     from .automatic_music import CURRENT_POLICY, FunctionalIntent, ResolvedMusicRequest, FAMILIES, resolve_functional_strategy
     from score_data_generator.notation.rule_sampling import choose, integer
     from score_data_generator.notation.capability_routing import resolve, policy_for
@@ -155,10 +164,9 @@ def resolve_request(value):
     def equal(a, b):
         return type(a) is type(b) and a == b
 
-    # The per-ensemble streams below are resolved after the capability draw.
-    # Keep early specialised routes and shared controls (tempo, layout) out
-    # of this address. In particular labels and printable page counts do not
-    # change metre, key or the amount of ornamentation.
+    # Bind independent musical streams to the chosen resources, including
+    # the short-score and rhythm-section routes that return before the
+    # ordinary topology resolver. Display choices never enter this address.
     ensemble_stream = ()
 
     def musical_address(axis, key):
@@ -171,7 +179,7 @@ def resolve_request(value):
         raw = value.get(key, missing)
         original_raw = original_value.get(key, missing)
         address = (musical_address(axis, key) if key in
-                   ('meter', 'beat_groups', 'concert_fifths', 'tuplet')
+                   ('meter', 'beat_groups', 'concert_fifths', 'tuplet', 'selection_mode')
                    else [policy, seed, axis, key])
         if key == 'composition_strategy' and independent and automatic(raw):
             # Couple only the organization draw to musical resources. A layout,
@@ -193,13 +201,17 @@ def resolve_request(value):
     else:
         receipts.append(dict(field='root_seed', origin='explicit', selected=seed))
     value['root_seed'] = seed
+    if value.get('preset') == 'rock_pop_fullkit' or value.get('family') in (
+            'sustained_piano', 'two_voice_drum_kit'):
+        ensemble_stream = (value.get('preset') or value['family'],)
     if value.get('preset') == 'rock_pop_fullkit':
         from .musical_request import resolve_band_request
         return resolve_band_request(value, seed, receipts, pick)
     if value.get('family') in ('sustained_piano', 'two_voice_drum_kit'):
         from .rhythmic_request import resolve_rhythmic_request
         return resolve_rhythmic_request(value, seed, receipts, pick)
-    scope = value.pop('development_scope', 'shared' if locked('composition_strategy') else 'independent')
+    # Selecting the pitch grammar alone does not lock the phrase clocks.
+    scope = value.pop('development_scope', 'independent')
     if scope not in ('shared', 'independent'):
         raise ValueError('MUSIC_DEVELOPMENT_SCOPE')
     independent = scope == 'independent'
@@ -208,7 +220,6 @@ def resolve_request(value):
                          authority='automatic strategy address and instrumental section development; '
                                    'functional phrase development has its own form and family streams'))
     from score_data_generator.notation.selection_law import MODES
-    value['selection_mode'] = pick('selection_mode', MODES, 'selection_law')
     from score_data_generator.notation.instrument_techniques import SHARED_STATE_POLICY, BOWED_STRINGS, MUTED_BRASS
     state_value = value.get('technique_state_plan')
     if state_value is not None and state_value is not False and (state_value != SHARED_STATE_POLICY):
@@ -305,8 +316,8 @@ def resolve_request(value):
                     reasons.append('GUITAR_REALIZATION_REQUIRES_GUITAR')
                 if value.get('guitar_realization') == 'rhythm_chart' and 'phrase_interaction' in original_value:
                     reasons.append('FUNCTIONAL_DIALOGUE_REQUIRES_TWO_VOICES')
-                if value.get('phrase_form') == 'evolving' and family not in (
-                        'grouped_piano','fretted_guitar','wind_string_trio','string_quartet'):
+                from score_data_generator.notation.music_development import FLEXIBLE_FAMILIES
+                if value.get('phrase_form') == 'evolving' and family not in FLEXIBLE_FAMILIES:
                     reasons.append('FUNCTIONAL_FORM_SCOPE')
                 if 'phrase_interaction' in original_value and family not in ('grouped_piano', 'fretted_guitar'):
                     reasons.append('FUNCTIONAL_PHRASE_INTERACTION_TOPOLOGY')
@@ -368,7 +379,8 @@ def resolve_request(value):
                     reasons.append('NONFUNCTIONAL_FORM_SCOPE')
                 if locked('meter') and (type(value['meter']) is not list or not all((type(n) is int for n in value['meter'])) or tuple(value['meter']) not in GROUPS):
                     reasons.append('NONFUNCTIONAL_METRIC_SCOPE')
-                if locked('body_measures') and (type(value['body_measures']) is not int or not 8 <= value['body_measures'] <= 32):
+                if locked('body_measures') and (type(value['body_measures']) is not int or not
+                        8 <= value['body_measures'] <= measure_limit(strategy, independent)):
                     reasons.append('NONFUNCTIONAL_LENGTH_SCOPE')
                 if locked('primary_pages') and (type(value['primary_pages']) is not int or not 1 <= value['primary_pages'] <= 8):
                     reasons.append('NONFUNCTIONAL_DOCUMENT_SCOPE')
@@ -416,6 +428,7 @@ def resolve_request(value):
             receipts.append(dict(field='instrument', origin='explicit_parts', selected=route.parts[0].instrument_id))
     if independent:
         ensemble_stream = (family, [[p.instrument_id, p.role] for p in route.parts])
+    value['selection_mode'] = pick('selection_mode', MODES, 'selection_law')
     if strategy == 'functional':
         if 'occurrence_plan' in value:
             # Functional anchored expressions have a different required-target
@@ -556,7 +569,10 @@ def resolve_request(value):
         return ResolvedMusicRequest(resolved.request,
             tuple(receipts) + _functional_receipts(resolved.choices, original_value, receipts),
             _view_presentation(family, resolved.presentation), resolved.presentation_seed, requested_pages, policy)
-    count = pick('body_measures', tuple(range(8, 33)), 'structure')
+    # Keep the automatic page envelope. A locked extended line has
+    # its own exact page and payload checks in print allocation.
+    limit = measure_limit(strategy, independent) if locked('body_measures') else 32
+    count = pick('body_measures', range(8, limit + 1), 'structure')
     meters = tuple((list(m) for m in GROUPS if not locked('beat_groups') or any((equal(value['beat_groups'], list(g)) for g in GROUPS[m]))))
     meter = pick('meter', meters, 'metric')
     groups = pick('beat_groups', tuple((list(g) for g in GROUPS[tuple(meter)])), 'metric')
@@ -569,7 +585,7 @@ def resolve_request(value):
     receipts.append(dict(field='phrase_form', origin='auto_plan' if form == 'auto' else 'explicit', selected=form, authority='composition strategy section planner'))
     pages = value.get('primary_pages', 'auto')
     if pages == 'auto':
-        pages = _body_pages(family, count, grade, functional=False)
+        pages = _body_pages(family, count, grade, functional=False, staves=len(route.parts))
     if type(pages) is not int or not 1 <= pages <= 8:
         raise ValueError('PROCEDURAL_PRIMARY_PAGES')
     receipts.append(dict(field='primary_pages', origin='explicit' if locked('primary_pages') else 'estimated_document', selected=pages))
@@ -659,9 +675,8 @@ def resolve_request(value):
         poly_domain = (True,) if 'phrase_interaction' in original_value else (False, True)
     value['instrumental_polyphony'] = pick('instrumental_polyphony', poly_domain, 'topology')
     music['composition_strategy']['instrumental_polyphony'] = value['instrumental_polyphony']
-    # A single marimba can answer in a second voice only after its public
-    # topology selects that voice. Keep solo and explicit strategy choices intact.
-    if (family == 'pitched_marimba' and value['instrumental_polyphony']
+    # Solo dialogue becomes eligible only after the polyphony draw.
+    if (family in ('fretted_guitar', 'pitched_marimba') and value['instrumental_polyphony']
             and not locked('composition_strategy') and 'phrase_interaction' not in music['composition_strategy']):
         select_opening()
     if strategy == 'section_sequence':
@@ -729,8 +744,8 @@ def resolve_request(value):
             music['instrumentation']['range_profile'] = RESOURCE_PROFILE
             receipts.append(dict(field='range_profile', origin='derived', selected=RESOURCE_PROFILE,
                 authority='selected instrumental resources; explicit declared ranges remain locked'))
-        from score_data_generator.notation.part_labels import repeated_string_labels
-        labels = repeated_string_labels(music['instrumentation']['parts'])
+        from score_data_generator.notation.part_labels import repeated_instrument_labels
+        labels = repeated_instrument_labels(music['instrumentation']['parts'])
         if labels is not None:
             page['part_labels'] = labels
     if 'ensemble_context' in value:
@@ -768,6 +783,10 @@ def resolve_request(value):
         context_policy = RESOURCE_CONTEXT
         groups = {group(p.instrument_id) for p in route.parts}
         techniques = {'fermata:normal'}
+        if scope == 'independent' and expression != 'sparse':
+            # Opportunity only. The anchor owner checks the actual pickup,
+            # intensity, detached release and clock before either attack.
+            techniques.update(('articulation:marcato','articulation:staccatissimo'))
         if groups & {'wind', 'bowed', 'fretted', 'keyboard', 'vocal'}:
             techniques |= {'ornament:trill', 'ornament:mordent', 'ornament:turn'}
         if 'bowed' in groups:
@@ -802,13 +821,21 @@ def resolve_request(value):
             raw[key] = deepcopy(value[key])
     # This request first describes a logical score. Its physical page
     # allocation is a separate, later operation with its own exact bounds.
-    # Keep the explicit public limit in the receipt, and only split limits
-    # which exactly match an admitted long document.
+    # For an automatic long ensemble, the initial bar-count estimate can
+    # still grow after resolving the actual onset grid. Record the physical
+    # ceiling separately. An exact page request retains its original contract.
     cap = raw.get('budgets', {}).get('max_pages_per_parent')
-    if type(cap) is int and 4 < cap == pages:
+    if type(cap) is int and pages > cap:
+        raise ValueError('GENERATION_EXPANSION_BUDGET:max_pages_per_parent')
+    from score_data_generator.notation.instrumental_strategy import print_page_limit
+    physical_limit = print_page_limit(music['composition_strategy'], route.wire_family, count)
+    estimate_only = (not locked('primary_pages') and not music['views']['part_indices']
+                     and physical_limit > 8 and pages > 4)
+    if type(cap) is int and (4 < cap == pages or estimate_only and pages < cap <= physical_limit):
         raw['budgets']['max_pages_per_parent'] = 4
         receipts.append(dict(field='max_pages_per_parent', origin='physical_document',
-                             selected=cap, logical_limit=4))
+                             selected=cap, logical_limit=4,
+                             **({'constraint': 'auto_ceiling'} if pages < cap else {})))
     ps = value.get('presentation_seed', integer([policy, seed, 'presentation'], 2 ** 63))
     if type(ps) is not int or not 0 <= ps < 2 ** 63:
         raise ValueError('PROCEDURAL_PRESENTATION_SEED')

@@ -48,11 +48,37 @@ def selected(engraving):
     return selection(engraving) is not None
 
 
+PIANO_LAYOUT_FAMILIES = frozenset(('piano_grand_staff', 'piano_vocal'))
+
+
+def keyboard_pair(source):
+    """Resolve local piano staff numbers even when a separate singer comes first."""
+    family = source.get('family')
+    parts, rows = source.get('parts', []), source.get('staves', [])
+    extra = int(family == 'piano_vocal')
+    if (family not in PIANO_LAYOUT_FAMILIES or source.get('temporal_domain') is not None
+            or len(parts) != 1 + extra or len(rows) != 2 + extra
+            or parts[-1].get('instrument_id') != 'piano'
+            or not parts[-1].get('part_id')
+            or len({p.get('part_id') for p in parts}) != len(parts)
+            or any(not row.get('staff_id') or type(row.get('number')) is not int for row in rows)
+            or len({row.get('staff_id') for row in rows}) != len(rows)):
+        return None
+    ordered = sorted(rows, key=lambda row: row['number'])
+    for i, row in enumerate(ordered):
+        if (row['number'] != i + 1 or row.get('sound_kind') != 'pitched'
+                or row.get('part_id') != parts[0 if i < extra else -1]['part_id']):
+            return None
+    if extra and parts[0].get('family') != 'vocal':
+        return None
+    return {n: row['staff_id'] for n, row in enumerate(ordered[extra:], 1)}
+
+
 def check_context(family, music):
     if _page_selection(music.get('page_layout')) is None:
         return
     composition = music.get('composition')
-    if (family != 'piano_grand_staff' or type(composition) is not dict
+    if (family not in PIANO_LAYOUT_FAMILIES or type(composition) is not dict
             or composition.get('policy_id') != 'composable-music-v1'):
         raise ValueError('PIANO_ENGRAVING_COMPOSITION_SCOPE')
 
@@ -67,8 +93,5 @@ def validate_binding(source, engraving):
         raise ValueError('PIANO_ENGRAVING_SOURCE_BINDING')
     if actual is None:
         return
-    parts, staves = source.get('parts', []), source.get('staves', [])
-    if (source.get('family') != 'piano_grand_staff' or source.get('temporal_domain') is not None
-            or len(parts) != 1 or parts[0].get('instrument_id') != 'piano'
-            or len(staves) != 2 or any(s.get('part_id') != parts[0].get('part_id') for s in staves)):
+    if keyboard_pair(source) is None:
         raise ValueError('PIANO_ENGRAVING_SOURCE_SCOPE')

@@ -253,8 +253,16 @@ def validate_clean(source, engraving, visual, alignment, staff, *, final_svg_sha
     from score_data_generator.notation.score_display import staff_aliases
     aliases = {**staff_aliases(source), **{k: k for k in printed_staves if 'host_staff_id' in printed_staves[k]}}
     surfaces, staff_ids = _staff_rows(payload, visual, staff, objects, contours_from_evidence)
+    from .sustain_carriers import validate_links
+    from score_data_generator.notation.sustain_carriers import carrier_maps
+    holds = validate_links(source, engraving, visual, alignment)
+    event_map, tone_map = carrier_maps(holds) if holds else ({}, {})
     for head in inv['heads']:
-        obj = objects.get(head['id']); event, grace = notes[head['note_id']]
+        obj = objects.get(head['id'])
+        event, grace = notes[head['note_id']]
+        nid, eid = head['note_id'], event['event_id']
+        tone_ids = tone_map[nid]['note_ids'] if nid in tone_map else [nid]
+        event_ids = event_map[eid]['event_ids'] if eid in event_map else [eid]
         alternate = auxiliary.get(event['event_id'])
         if alternate:
             require(obj is not None and obj.get('owner_kind') == 'ossia_alternative'
@@ -265,7 +273,8 @@ def validate_clean(source, engraving, visual, alignment, staff, *, final_svg_sha
                 and obj.get('host_staff_id') == alternate['host_staff_id']
                 and obj['tone_ids'] == obj['semantic_event_ids'] == [], 'PIANO_CLEARANCE_ALTERNATIVE_HEAD_OWNER')
         require(obj is not None and obj['class_key'].startswith('notehead_')
-            and (alternate or obj['tone_ids'] == [head['note_id']] and obj['semantic_event_ids'] == [event['event_id']])
+            and nid == tone_ids[0] and eid == event_ids[0]
+            and (alternate or obj['tone_ids'] == tone_ids and obj['semantic_event_ids'] == event_ids)
             and head['event_id'] == event['event_id']
             and head['is_grace'] is (grace is not None) and head['display_staff_id'] == aliases[event['display_staff_id']]
             and obj['system_id'] == head['system_id'] and obj['display_staff_id'] == head['display_staff_id']
@@ -346,6 +355,18 @@ def validate_clean(source, engraving, visual, alignment, staff, *, final_svg_sha
             if category == 'obstacles':
                 require(record['role'] == row['kind'] and record['source_owner'] ==
                     _obstacle_owner(record, source, notes, events, owner), 'PIANO_CLEARANCE_OBSTACLE_SOURCE_OWNER')
+                if 'rest_glyph_id' in row or (obj and obj['class_key'] == 'ledger_line' and row['kind'] == 'rest'):
+                    glyph = objects.get(row.get('rest_glyph_id'))
+                    event_id = record['source_owner'].get('event_id')
+                    require(obj and obj['class_key'] == 'ledger_line' and glyph
+                        and glyph['class_key'].startswith('rest_')
+                        and event_id in events and events[event_id]['kind'] in {'rest', 'mrest'}
+                        and glyph['source_svg_id'] == obj['source_svg_id'] == event_id
+                        and glyph['system_id'] == obj['system_id']
+                        and record['vector_components'][0]['kind'] == 'stroke'
+                        and any('ledgerLines' in t['attributes'].get('class','').split()
+                                for t in record['ancestor_chain']),
+                        'PIANO_CLEARANCE_REST_LEDGER_GLYPH')
                 if region is not None:
                     expected_kind = 'fingering' if region['role'] == 'fingering' else (
                         'hand_label' if region.get('owner_kind') == 'piano_hand' else 'text')

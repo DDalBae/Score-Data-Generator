@@ -25,33 +25,46 @@ def require_response_dynamic(events, controls, incoming_notes, voice, measure, o
     return marks[0]['control_id']
 
 
-def _check_procedural_reply(semantic, plan):
-    from score_data_generator.notation.expression_trajectory import occurrences
-    strategy = semantic.get('composition_strategy') or {}
+def _check_procedural_entry(semantic, plan, resolved):
+    """Verify the exact new attack of each winning motif-entry dynamic.
+
+    Other parts' controls have already been filtered by resolve_plan. A
+    surviving control must belong to the selected player, even if a different
+    player has a dynamic at precisely the same time.
+    """
     if plan['policy_id'] != RESOURCE_CONTEXT:
         return
-    points = {r['id'] for r in occurrences(semantic, plan)['points']}
+    from score_data_generator.notation.expression_trajectory import entry_subject
+    strategy = semantic['composition_strategy']
+    points = {r['occurrence_id']: r for r in resolved if r['target'].startswith('dynamic:')}
     incoming = {n for r in semantic['relations'] if r['kind'] == 'tie' for n in r['note_ids'][1:]}
     visible = {v['voice_id'] for v in semantic['voices']}
+    sections = {s['section_id']: s for s in strategy['sections']}
+    placements = {p['placement_id']: p['voice_id'] for p in strategy['placements']}
     for exchange in strategy['interactions']:
-        if (exchange['timing_kind'] not in ('handoff', 'held_answer', 'overlap', 'delayed')
-                or exchange['section_id'] + '_entry' not in points):
+        ident = exchange['section_id']
+        point = points.get(ident + '_entry')
+        if point is None:
             continue
-        voice = exchange['response_voice_id']
-        if voice not in visible:
-            require((semantic.get('view_projection') or {}).get('kind') == 'part_view',
-                'RESPONSE_EXPRESSION_PART_OWNER')
-            continue
-        slots = [s for s in strategy['rhythm_slots'] if s.get('placement_id') == exchange['response_placement_id']
-            and s['voice_id'] == voice and not s['rest']]
-        require(bool(slots), 'RESPONSE_EXPRESSION_PLACEMENT')
+        role = entry_subject(strategy, sections[ident], exchange, plan['policy_id'])
+        placement = exchange[role + '_placement_id']
+        voice = placements[placement]
+        if role == 'response':
+            require(voice == exchange['response_voice_id'], 'RESPONSE_EXPRESSION_PART_OWNER')
+        if role == 'call':
+            require(voice == exchange['leader_voice_id'], 'RESPONSE_EXPRESSION_PART_OWNER')
+        require(voice in visible, 'RESPONSE_EXPRESSION_PART_OWNER')
+        slots = [s for s in strategy['rhythm_slots'] if s.get('placement_id') == placement and not s['rest']]
+        require(slots and all(s['voice_id'] == voice for s in slots), 'RESPONSE_EXPRESSION_PLACEMENT')
         first = min(slots, key=lambda s: (s['measure_index'], _ratio(s['onset'])))
-        require_response_dynamic(semantic['events'], semantic['notation_controls'], incoming,
-            voice, first['measure_index'], _ratio(first['onset']))
+        control_id = require_response_dynamic(
+            semantic['events'], semantic['notation_controls'], incoming,
+            voice, first['measure_index'], _ratio(first['onset']), point['target'].split(':', 1)[1])
+        require(control_id == point['control']['control_id'], 'RESPONSE_EXPRESSION_DYNAMIC_OWNER')
 
 
-def _check_release(semantic, control):
-    """Replay a breath against performed durations across the player's staves."""
+def _check_release(semantic, control, *, ensemble=False):
+    """Count actual sounding events rather than trusting the planned gap."""
     cursor = 0
     starts = {}
     for measure in semantic['measures']:
@@ -60,6 +73,16 @@ def _check_release(semantic, control):
     part_by_staff = {s['staff_id']: s['part_id'] for s in semantic['staves']}
     anchor = next(e for e in semantic['events'] if [e['event_id']] == control['event_ids'])
     release = starts[anchor['measure_index']] + _ratio(anchor['onset']) + _ratio(anchor['duration'])
+    if ensemble:
+        # The independent score check sees all parts and all held leaves.
+        # Even a different part sounding into the gap invalidates a pause.
+        stop = min(cursor, release + Fraction(1,16))
+        require(_ratio(anchor['duration']) >= Fraction(1,8) and release <= cursor
+                and not any(e['notes'] and
+                            (at := starts[e['measure_index']] + _ratio(e['onset'])) < stop
+                            and at + _ratio(e['duration']) > release for e in semantic['events']),
+                'PHRASE_PAUSE_INTERSECTION')
+        return
     owner = part_by_staff[anchor['semantic_staff_id']]
     require(release < cursor and not any(
         e['notes'] and part_by_staff[e['semantic_staff_id']] == owner
@@ -242,13 +265,13 @@ def validate_expression_document(semantic, visual, alignment, document, engravin
     plan = selected_plan(semantic)
     if plan is None:
         return
-    _check_procedural_reply(semantic, plan)
     require(type(engraving) is dict and type(engraving.get("systems")) is list,
         "EXPRESSION_PLAN_ENGRAVING_REQUIRED")
     systems = engraving["systems"]
     from score_data_generator.notation.document_context import page_measures
     local = page_measures(engraving, visual.get('page_no'))
     resolved = _expression_rows(semantic, plan, systems=systems, document_context=local is not None)
+    _check_procedural_entry(semantic, plan, resolved)
     events = {event["event_id"]: event for event in semantic["events"]}
     declared = {row["control"]["control_id"]: row for row in resolved if row["control"]["kind"] == "hairpin"}
     chains = _index([row for row in document.get("chains", []) if row.get("kind") == "hairpin"],
@@ -260,6 +283,9 @@ def validate_expression_document(semantic, visual, alignment, document, engravin
         control = occurrence["control"]
         if plan['policy_id'] == RESOURCE_CONTEXT and occurrence['target'] == 'breath:comma':
             _check_release(semantic, control)
+        if (plan['policy_id'] == RESOURCE_CONTEXT and occurrence['target'] == 'fermata:normal'
+                and semantic['composition_strategy']['selection'].get('development_scope') == 'independent'):
+            _check_release(semantic, control, ensemble=True)
         if control["kind"] == "hairpin":
             continue
         number = events[control["event_ids"][0]]["measure_index"]

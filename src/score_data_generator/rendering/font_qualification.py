@@ -18,6 +18,11 @@ def score_glyph_requirements(score: dict, engraving=None) -> dict:
     # Qualify their real heads/flags before native, in addition to source ink.
     from score_data_generator.notation.sustain_carriers import allocate
     for carrier in allocate(score, engraving or {})['carriers']:
+        if carrier['mode'] == 'whole_measure_rest':
+            # A complete 6/8 or 3/4 bar still uses the contextual rest glyph.
+            # It has no duration override, flag, or dot on its MEI carrier.
+            required.add('E4E3')
+            continue
         notation = carrier['notated_duration']
         base = notation['base']
         required.add({1: 'E0A2', 2: 'E0A3'}.get(base, 'E0A4'))

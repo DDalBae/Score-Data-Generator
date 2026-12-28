@@ -3,6 +3,44 @@ import argparse
 from pathlib import Path
 
 
+def _fill_template(request):
+    """Resolve omitted random inputs before validating an explicit plan.
+
+    Only the opt-in CLI template path may fill these fields. The batch schema
+    and the on-disk plan still require concrete, validated integers.
+    """
+    from copy import deepcopy
+    from secrets import randbits
+
+    if (type(request) is not dict or request.get("schema_version") != "sdg_generation_request"
+            or type(request.get("families")) is not list):
+        raise ValueError("Expected an sdg_generation_request template")
+    result = deepcopy(request)
+
+    def supply(obj, name, bits):
+        if name not in obj:
+            obj[name] = randbits(bits)
+
+    supply(result, "root_seed", 63)
+    for family in result["families"]:
+        if type(family) is not dict or type(family.get("music")) is not dict:
+            raise ValueError("Expected family music in the template")
+        music = family["music"]
+        variation = music.get("score_variation")
+        if type(variation) is dict and variation.get("policy_id") == "controlled-score-variation-v1":
+            supply(variation, "variation_seed", 16)
+            supply(variation, "register_seed", 16)
+        grammar = music.get("grammar")
+        phrase = grammar.get("phrase_variation") if type(grammar) is dict else None
+        if type(phrase) is dict and phrase.get("policy_id") == "phrase-variation-v1":
+            supply(phrase, "variation_seed", 32)
+        percussion = music.get("percussion")
+        pattern = percussion.get("phrase_distribution") if type(percussion) is dict else None
+        if type(pattern) is dict and pattern.get("policy_id") == "role-aware-phrase-distribution-v1":
+            supply(pattern, "variation_seed", 4)
+    return result
+
+
 def plan_request(argv):
     from score_data_generator.cli.general import _repository, _new_output, _protected, _emit
     parser = argparse.ArgumentParser(prog="score-data-generator plan --request", description=(
@@ -11,6 +49,8 @@ def plan_request(argv):
         "split and execution budgets. No model/OCR/training. Other pilot options are rejected."))
     _repository(parser)
     parser.add_argument("--request", type=Path, required=True, help="sdg_generation_request JSON")
+    parser.add_argument("--example-template", action="store_true",
+        help="draw omitted random inputs in an explicit generation template locally")
     parser.add_argument("--output", type=Path, help="new immutable plan path; default stdout")
     args = parser.parse_args(argv)
     from score_data_generator.filesystem.records import read_json, safe_mkdir_chain, write_json
@@ -18,6 +58,8 @@ def plan_request(argv):
     from score_data_generator.planning.generation_plan import compile_generation_plan, parent_chunks
     profile = load_profile(args.repository_root)
     raw = read_json(args.request)
+    if args.example_template:
+        raw = _fill_template(raw)
     from score_data_generator.planning.diverse_batch import SCHEMA, MusicBatchPlan
     if raw.get('schema_version') == SCHEMA:
         plan = MusicBatchPlan.compile(profile.execution_binding(), raw)

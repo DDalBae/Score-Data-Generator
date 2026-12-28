@@ -2,6 +2,7 @@
 
 No MIDI writer, composer, renderer, native library or stored PASS is imported.
 """
+from score_data_generator.contracts.metrical_preview import ENSEMBLE_FAMILIES
 from score_data_generator.notation.rule_sampling import POLICIES as RULE_SAMPLING_POLICIES
 import hashlib
 import struct
@@ -82,7 +83,7 @@ def _decimal(value):
 def _boundary_clock(source):
     """Count actual quarters and integrate each printed interval independently."""
     from score_data_generator.notation.tempo_timeline import BAR_POLICY, validate_source
-    require(source.get('family') == 'ensemble_score_bounded'
+    require(source.get('family') in ENSEMBLE_FAMILIES
             and source.get('composition_strategy', {}).get('selection', {}).get('policy_id')
             == 'instrumental-section-strategy-v1'
             and source.get('tempo_timeline') == {'policy_id': BAR_POLICY}, 'PERFORMANCE_BAR_CONTEXT')
@@ -317,13 +318,17 @@ def _metrical_grace_scope(source):
 def _kit_scope(source):
     from score_data_generator.notation.percussion_registry import kit_mapping
     from score_data_generator.notation.percussion_grace import preview_context
+    from score_data_generator.notation.percussion_techniques import validate_source as technique_controls, expected_hit_map
+    owned = technique_controls(source)
+    selected_hits = expected_hit_map(source)
     has_grace_selection = 'percussion_grace_plan' in source or bool(source.get('grace_groups'))
     explicit_graces = has_grace_selection and preview_context(source)
     require(source.get('family')=='drumset' and source.get('sound_kind')=='unpitched'
         and 'temporal_domain' not in source and len(source.get('voices',[]))==2
         and len(source.get('parts',[]))==1 and source['parts'][0]['instrument_id']=='drumset'
         and (not has_grace_selection or explicit_graces)
-        and all(c['kind'] in {'articulation','sticking'} for c in source.get('notation_controls',[])),
+        and all(c['kind'] in {'articulation', 'sticking'} or c['control_id'] in owned
+                for c in source.get('notation_controls', [])),
         'PERFORMANCE_TWO_VOICE_KIT_SCOPE')
     mapping=kit_mapping(source['kit_map_id']);seen=set()
     for event in source['events']:
@@ -335,7 +340,7 @@ def _kit_scope(source):
                 and note['instrument_id'] in mapping
                 and type(note.get('playback_midi_key')) is int
                 and tuple(note[k] for k in ('display_staff_step','notehead_kind','technique','playback_midi_key'))
-                    ==mapping[note['instrument_id']], 'PERFORMANCE_KIT_LOCATOR')
+                    ==selected_hits.get(note['note_id'], mapping[note['instrument_id']]), 'PERFORMANCE_KIT_LOCATOR')
             seen.add(note['note_id'])
     for measure in source['measures']:
         for voice in source['voices']:
@@ -350,9 +355,12 @@ def _kit_scope(source):
     if explicit_graces:
         from .percussion_graph import validate_grace_source
         validate_grace_source(source)
-        if 'score_variation' not in source:
+        if 'percussion_groove' in source:
             from .percussion_groove import validate_source as validate_groove
             validate_groove(source)
+        if 'score_variation' in source:
+            from .score_variation import validate_source as validate_variation
+            validate_variation(source)
         inventory = []
         for group, occurrence in zip(source['grace_groups'], source['percussion_grace_plan']['occurrences'], strict=True):
             ids = [note['note_id'] for note in group['notes']]
@@ -367,7 +375,7 @@ def _kit_scope(source):
 def _ensemble_scope(source):
     from score_data_generator.notation.percussion_registry import kit_mapping, KIT_MAP_ID, METERED_KIT_MAP_ID
     from score_data_generator.notation.instrument_registry import ENSEMBLE_GM_PROGRAMS
-    require(source.get('family') in {'ensemble_score_bounded', 'piano_vocal', 'choir_satb_open', 'lead_sheet'}
+    require(source.get('family') in ENSEMBLE_FAMILIES
             and not source.get('temporal_domain') and not source.get('view_projection')
             and 1 <= len(source['parts']) <= 12,
             'PERFORMANCE_ENSEMBLE_METRICAL_SCOPE')
@@ -437,7 +445,27 @@ def _ensemble_scope(source):
         directions.append({k:c[k] for k in ('control_id', 'kind', 'text', 'anchor')})
     untimed = []
     curve = source.get('tempo_timeline', {}).get('policy_id') == 'anchored-tempo-curve-v2'
+    declared = ((source.get('musical_notation') or {}).get('occurrence_plan') or {}).get('occurrences', ())
+    if any(row.get('target') == 'tremolo_single:unmeasured' for row in declared):
+        from score_data_generator.notation.occurrences import validate_source as occurrences
+        occurrences(source)
     for c in source.get('notation_controls', ()):
+        if c['kind'] == 'tremolo_single':
+            ids = c['event_ids']
+            event = live.get(ids[0]) if len(ids) == 1 else None
+            oid = (c.get('occurrence') or {}).get('occurrence_id')
+            require(event and event['notes'] and not c['note_ids']
+                and event['display_staff_id'] == c['staff_id'] and event['voice_id'] == c['voice_id']
+                and instrument_for_voice[event['voice_id']] == 'marimba'
+                and c.get('value') == 'unmeasured'
+                and c.get('performance_policy') == 'UNRESOLVED_UNMEASURED_PERFORMANCE'
+                and any(row['id'] == oid and row['target'] == 'tremolo_single:unmeasured'
+                        and row['attachment'] == 'event' and row['strokes'] == c['strokes']
+                        for row in declared), 'PERFORMANCE_ENSEMBLE_ROLL_OWNER')
+            untimed.append(dict(control_id=c['control_id'], kind=c['kind'], staff_id=c['staff_id'],
+                voice_id=c['voice_id'], event_ids=ids, note_ids=[], value=c['value'],
+                strokes=c['strokes'], performance_policy=c['performance_policy']))
+            continue
         if c['kind'] not in {'arpeggio', 'pedal', 'fermata', 'glissando'} or c['kind'] == 'fermata' and curve:
             continue
         event_ids, note_ids = c['event_ids'], c['note_ids']
@@ -464,9 +492,15 @@ def _ensemble_scope(source):
         from .instrumentation import validate_instrumentation
         from .tablature_graph import _source
         from score_data_generator.notation.instrumental_strategy import VOICES
-        require(source.get('instrumentation', {}).get('policy_id') == VOICES
-                and source.get('composition_strategy') and len(parts) == 1
-                and source['parts'][0]['instrument_id'] == 'guitar' and len(source['voices']) == 2
+        from score_data_generator.notation.instrument_registry import POLICY as SINGLE
+        selector = (source.get('composition_strategy') or {}).get('selection', {})
+        policy = source.get('instrumentation', {}).get('policy_id')
+        solo = (policy == SINGLE and len(source['voices']) == 1
+                and source['voices'][0]['role'] == 'melody'
+                and selector.get('instrumental_polyphony') is False
+                and all(len(event['notes']) <= 1 for event in source['events']))
+        require((solo or (policy == VOICES and len(source['voices']) == 2))
+                and selector and len(parts) == 1 and source['parts'][0]['instrument_id'] == 'guitar'
                 and tab.get('view_kind') == 'standard' and tab.get('policy_id') == 'modern-string-tab-v2'
                 and set(tab) == {'policy_id', 'view_kind', 'setups', 'assignments', 'diagrams'}
                 and not source.get('instrument_techniques'), 'PERFORMANCE_ENSEMBLE_GUITAR_SCOPE')
@@ -540,7 +574,20 @@ def validate_bytes(source, midi, timing, *, performance_source=None):
     if metrical or reference or kit or visiting or ensemble:
         require(timing['performance_scope'] == scope, 'PERFORMANCE_METRICAL_SCOPE_BINDING')
     tab_reference = (reference or ensemble) and scope.get('tablature_performance') == 'SOURCE_NOTE_PITCH_AND_METRICAL_TIME_ONLY'
-    require((metrical or ((kit or ensemble) and scope.get('excluded_graces')) or (not source.get('grace_groups'))) and (not source.get('tablature') or tab_reference) and (visiting or not any((source.get('navigation', {}).get(k) for k in ('repeats', 'endings', 'marks')))) and all((c['kind'] in {'dynamic', 'articulation', 'hairpin', 'fermata'} | ({'sticking','ornament','breath','arpeggio','pedal','glissando'} if ensemble else {'sticking'} if kit else set()) or (c['kind'] == 'fingering' and c.get('control_id') in finger_controls) for c in source.get('notation_controls', []))) and (ensemble or all((e.get('sound_kind', 'pitched') == ('unpitched' if kit else 'pitched') for e in source['events']))) and (not any((r['kind'] in {'gliss', 'glissando', 'trill', 'ottava', 'pedal'} for r in source.get('relations', [])))), 'PERFORMANCE_UNSUPPORTED_CONTROL')
+    # The kit has already reconstructed the technique/legend owners and
+    # playback keys above. Other profiles retain their own control scope.
+    allowed = {'dynamic', 'articulation', 'hairpin', 'fermata'}
+    if ensemble:
+        allowed.update({'sticking', 'ornament', 'breath', 'arpeggio', 'pedal', 'glissando', 'tremolo_single'})
+    require((metrical or ((kit or ensemble) and scope.get('excluded_graces')) or not source.get('grace_groups'))
+            and (not source.get('tablature') or tab_reference)
+            and (visiting or not any(source.get('navigation', {}).get(k) for k in ('repeats', 'endings', 'marks')))
+            and (kit or all(c['kind'] in allowed or (c['kind'] == 'fingering' and c.get('control_id') in finger_controls)
+                            for c in source.get('notation_controls', [])))
+            and (ensemble or all(e.get('sound_kind', 'pitched') == ('unpitched' if kit else 'pitched')
+                                 for e in source['events']))
+            and not any(r['kind'] in {'gliss', 'glissando', 'trill', 'ottava', 'pedal'} for r in source.get('relations', [])),
+            'PERFORMANCE_UNSUPPORTED_CONTROL')
     expected_time = visit_time if visiting else timing_projection(source) if curve else initial_time
 
     def numeric_tree(actual, expected):
@@ -709,6 +756,10 @@ def validate_bytes(source, midi, timing, *, performance_source=None):
         if glissandi:
             result.update(unperformed_glissandi=len(glissandi),
                           continuous_pitch_motion='NOT_COMPUTED_PERFORMANCE')
+        rolls = [r for r in scope.get('unperformed_notation', ()) if r['kind'] == 'tremolo_single']
+        if rolls:
+            result.update(unperformed_rolls=len(rolls),
+                          roll_subdivision='UNRESOLVED_UNMEASURED_PERFORMANCE')
     if visiting:
         result.update(performance_profile=scope['policy_id'], playback_visits=len(visit_map), state_replay='VERIFIED_AGAINST_PRINTED_SOURCE_AT_EACH_VISIT')
     if metrical:

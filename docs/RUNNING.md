@@ -9,11 +9,13 @@ python -B tools/source_python.py --help
 python -B tools/source_python.py compose --request examples/piano.json --options examples/options/two-pages.json --midi notes --output ../piano-demo
 ```
 
+These requests make fresh choices each time. Keep the resulting JSON and output directories private. Use the saved composition for preview so every view refers to the same piece.
+
 The launcher selects this checkout's `src` for one subprocess. It ignores user-site packages. For optional packages use the same interpreter and its active environment. A separately installed CLI needs this checkout's active resource declarations. Run it from the checkout or use `--repository-root` where supported.
 
 | Output | Use |
 | --- | --- |
-| `request.json`, `options.json`, `resolved.json` | Inspect the original conditions and selected seed |
+| `request.json`, `options.json`, `resolved.json` | Inspect the original conditions and choices made locally |
 | `plan.json`, `selection.json` | Inspect explicit and automatically selected decisions |
 | `source.json`, `engraving.json`, `score.mei` | Inspect the full typed score and its initial engraving |
 | `views/<id>/` | Inspect each requested projection, with its own layout |

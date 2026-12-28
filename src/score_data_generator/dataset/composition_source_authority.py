@@ -199,9 +199,16 @@ def _intent(music, family, root, count, local):
     page = music['page_layout']
     validate_page_policy(page)
     breaks = page['exact_breaks']
-    require(page['profile'] == 'standard' and page['length_mode'] == 'fixed' and (page['page_format'] == 'A4_portrait') and ('part_labels' not in page or music.get('ensemble_context') is not None or (rule_route is not None and (rule_route.logical_family == 'string_quartet' or rule_route.policy_id == 'mixed-ensemble-capability-v1'))) and (not breaks or (len(breaks) == 1 and all((sum(breaks[0]) == n for n in music['measure_counts'])))), 'COMPOSITION_REQUEST_FIXED_A4')
+    require(page['profile'] == 'standard' and page['length_mode'] == 'fixed'
+            and page['page_format'] == 'A4_portrait'
+            and (not breaks or (len(breaks) == 1 and all(sum(breaks[0]) == n for n in music['measure_counts']))),
+            'COMPOSITION_REQUEST_FIXED_A4')
     if 'part_labels' in page:
+        from score_data_generator.notation.capability_routing import NUMBERED_PART_FAMILIES
         from score_data_generator.notation.part_labels import normalize_for_instrumentation
+        require(music.get('ensemble_context') is not None or
+                (rule_route is not None and rule_route.logical_family in NUMBERED_PART_FAMILIES),
+                'COMPOSITION_REQUEST_PART_LABEL_SCOPE')
         require(page['part_labels'] == normalize_for_instrumentation(page['part_labels'], music['instrumentation']).as_mapping(), 'COMPOSITION_REQUEST_PART_LABELS')
     grammar = _grammar(music['grammar'], meter, measures, family=family, music=music) if 'grammar' in music else None
     metric = metric_context_from_grammar(grammar, meter, grammar['beat_groups'], measures) if grouped else None
@@ -493,8 +500,9 @@ def _validate_source_plan(plan):
         selected_algorithms.update(selected_layout_algorithms(music, [music.get('views', {})]))
     if any(joint_selected(g['music'].get('tablature', {}).get('harmony_chart')) for g in groups):
         selected_algorithms['guitar_joint_selection'] = JOINT_POLICY
-    require(all(algorithms.get(k) == v for k, v in selected_algorithms.items()),
-        'COMPOSITION_RUN_SELECTED_GUITAR_ALGORITHMS')
+    require(('piano_inner_rests' in algorithms) == ('piano_inner_rests' in selected_algorithms)
+        and all(algorithms.get(k) == v for k, v in selected_algorithms.items()),
+        'COMPOSITION_RUN_SELECTED_LAYOUT_ALGORITHMS')
     from .state_display import algorithm_version
     algorithm_version(algorithms, require_current=True)
     require(type(algorithms) is dict and set(algorithms) == {"dispatch", "parent_bindings_sha256", "execution",
@@ -723,14 +731,14 @@ def validate_sample_authority(identity, parent, source, selected=None):
     require(checked is not None and parent['parent_id'] in checked[0], 'COMPOSITION_SAMPLE_PLAN_AUTHORITY')
     frozen, owner_plan = (checked[0][parent['parent_id']], checked[1])
     intent = frozen['intent']
+    from .piano_display import music_source, validate_requested as validate_display
+    validate_display(source, source if selected is None else selected, intent.get('page_layout', {}).get('piano_display'))
     if 'composition_strategy' in intent:
         from .composition_strategy import validate_requested
         require(parent.get('source_composition') == frozen['composition'] and parent.get('source_engraving_key') == frozen['engraving_key'], 'STRATEGY_PARENT_PRESENTATION_IDENTITY')
         for actual in actual_sources:
             validate_requested(actual, intent, frozen)
         return
-    from .piano_display import music_source, validate_requested as validate_display
-    validate_display(source, source if selected is None else selected, intent.get('page_layout', {}).get('piano_display'))
     grouped = grouped_meter(intent)
     metric = metric_context_from_grammar(intent['grammar'], (intent['meter_count'], intent['meter_unit']), intent['grammar']['beat_groups'], intent['measure_count']) if grouped else None
     require(parent.get('source_composition') == frozen['composition'] and parent.get('source_engraving_key') == frozen['engraving_key'], 'COMPOSITION_SAMPLE_PRESENTATION_IDENTITY')
@@ -768,16 +776,20 @@ def validate_sample_authority(identity, parent, source, selected=None):
             validate_view_selection(selected, frozen)
     for displayed in actual_sources:
         actual = music_source(displayed)
+        requested_bows = frozenset()
         if instrumental:
             from .instrument_techniques import validate_requested_techniques
-            validate_requested_techniques(actual, intent.get('techniques'))
+            requested_bows = validate_requested_techniques(actual, intent.get('techniques'))
         if 'notation' in intent:
             from score_data_generator.notation.composable_expressions import check_source
             check_source(actual)
             declared = intent['notation']
             require(actual.get('musical_notation') == {'policy_id': declared['policy'], 'targets': declared['targets'], 'joints': declared['joints'], 'spans': declared['spans'], 'fingering': declared['fingering'], 'attachments': [list(item) for item in sorted(declared['attachments'].items())], **({'expression_plan': declared['expression_plan']} if 'expression_plan' in declared else {}), **({'combination_policy': declared['combination_policy']} if 'combination_policy' in declared else {}), **({'occurrence_plan': declared['occurrence_plan']} if 'occurrence_plan' in declared else {}), **({'grace_selection': declared['grace_selection']} if 'grace_selection' in declared else {})}, 'COMPOSITION_SAMPLE_NOTATION_REQUEST_BINDING')
         else:
-            other_controls = actual.get('notation_controls', [])
+            # The technique request may own a bow direction at the return to
+            # arco even when no separate expression plan was requested.
+            other_controls = [row for row in actual.get('notation_controls', [])
+                              if row['control_id'] not in requested_bows]
             if 'fingering_plan' in intent:
                 from .fingering import validate_requested
                 fingers = validate_requested(source, actual, intent['fingering_plan'])

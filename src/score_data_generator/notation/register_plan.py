@@ -147,6 +147,14 @@ def fixed_obligations(harmony_policy, harmonies, voices, parts):
     return {'algorithm': OBLIGATION_ALGORITHM, 'locks': tuple(locks)}
 
 
+def choose_center(centers, lo, hi, band, seed, part, lane, start):
+    """One address for plan estimates and actual post-obligation selection."""
+    target = centers[0] if band == 'lower' else centers[-1] if band == 'upper' else (lo + hi) // 2
+    ranked = sorted(centers, key=lambda n: (abs(n - target), n))[:min(8, max(1, (len(centers) + 2) // 3))]
+    token = f'{POLICY}:{seed}:{part}:{lane}:{start}'
+    return ranked[int.from_bytes(sha256(token.encode()).digest()[:8], 'big') % len(ranked)]
+
+
 def resolve(policy, parts, voices, phrases, measure_count, *, obligations=None, guitar_chart=None,
             joint_context=None):
     """Freeze finite domains before pitch allocation; one window per region.
@@ -159,7 +167,9 @@ def resolve(policy, parts, voices, phrases, measure_count, *, obligations=None, 
     reader. Its optimum is conditional on this plan, not a joint optimum.
     Omission preserves the original v1 choice and wire representation exactly.
     Selected ordinary instrumental material additionally filters support centers
-    by actual overlapping bass domains; widths and bass/melody choices stay fixed.
+    by actual overlapping bass domains. For an automatic bass an impossible
+    overlap also conditions the admissible centers before pitch assignment.
+    Declared ranges, widths, fixed bass pitches and octaves stay fixed.
     If a shared register leaves no complementary third/seventh pair, prefer
     the nearest legal support center before any pitches have been selected.
     """
@@ -201,7 +211,8 @@ def resolve(policy, parts, voices, phrases, measure_count, *, obligations=None, 
     windows = []
     rows = policy['voices']
     timed_domains = None
-    support_centers, guides = {}, {}
+    support_centers, melody_centers, guides, tracks = {}, {}, {}, {}
+    bass_regions = {}
     if joint_context is not None:
         from .register_feasibility import selected, topology
         require(type(joint_context) is dict and set(joint_context) == {'context', 'instrumentation',
@@ -225,10 +236,12 @@ def resolve(policy, parts, voices, phrases, measure_count, *, obligations=None, 
         require(voice['part_id'] == row['part_id'] and row['part_id'] in part_map, 'PART_OWNER')
         part = part_map[row['part_id']]
         if joint_context is not None and voice['role'] == 'support' and timed_domains is None:
-            from .register_feasibility import support_domains
+            from .register_feasibility import _auto_tonal, support_domains
             timed_domains = support_domains(joint_context['context'], joint_context['selection'],
                 joint_context['harmony_policy'], joint_context['harmonies'], joint_context['voicing'],
-                parts, voices, joint_context['measures'], phrases, windows, guides=guides)
+                parts, voices, joint_context['measures'], phrases, windows, guides=guides,
+                tracks=tracks if _auto_tonal(joint_context['selection']) else None,
+                bass_regions=bass_regions)
         wlo, whi, slo, shi = bounds(part['instrument_id'], policy['range_profile'])
         declared = part['declared_range']
         require(declared is not None and wlo <= declared['written_min'] <= declared['written_max'] <= whi,
@@ -277,22 +290,23 @@ def resolve(policy, parts, voices, phrases, measure_count, *, obligations=None, 
                 centers = filter_centers(centers, width, offset, region,
                     timed_domains.get(voice['voice_id'], ()))
                 support_centers[len(windows)] = centers
+            if joint_context is not None and voice['role'] == 'melody':
+                melody_centers[len(windows)] = centers
             band = region['band']
-            target = centers[0] if band == 'lower' else centers[-1] if band == 'upper' else (lo + hi) // 2
-            # Select within the band's nearest third, bounded to eight centers.
-            # Explicit narrow domains can have exactly one legal realization.
-            ranked = sorted(centers, key=lambda n: (abs(n - target), n))[:min(8, max(1, (len(centers) + 2) // 3))]
+            if joint_context is not None and voice['role'] == 'bass':
+                bass_regions[len(windows)] = (centers, lo, hi, band, policy['register_seed'])
             voice_token=('guitar-part-shape' if guitar_chart is not None and event_selected(selection) else row['voice_id'])
-            token = f'{POLICY}:{policy["register_seed"]}:{row["part_id"]}:{voice_token}:{region["start_measure"]}'
-            center = ranked[int.from_bytes(sha256(token.encode()).digest()[:8], 'big') % len(ranked)]
+            center = choose_center(centers, lo, hi, band, policy['register_seed'],
+                                   row['part_id'], voice_token, region['start_measure'])
             windows.append({'part_id': row['part_id'], 'voice_id': row['voice_id'],
                 'start_measure': region['start_measure'], 'end_measure': region['end_measure'],
                 'written_min': center - width // 2, 'written_max': center + width // 2,
                 'sounding_min': center - width // 2 + offset, 'sounding_max': center + width // 2 + offset,
                 'center_midi': center})
     if joint_context is not None:
-        from .register_feasibility import prefer_support_pairs
+        from .register_feasibility import connect_registers, prefer_support_pairs
         prefer_support_pairs(windows, support_centers, guides)
+        connect_registers(joint_context, windows, support_centers, melody_centers, tracks)
         order = {r['voice_id']: i for i, r in enumerate(policy['voices'])}
         windows.sort(key=lambda w: (order[w['voice_id']], w['start_measure']))
     result = {'policy': policy, 'windows': windows}

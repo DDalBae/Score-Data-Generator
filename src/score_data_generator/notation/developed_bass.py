@@ -75,9 +75,33 @@ def rhythm(plan, voice, measure, duration, *, fixed=False, onset=Fraction(0)):
             for d in plan.get('theory',{}).get('suspensions',())))
         cadence=is_arrival_bar(plan,measure)
         result=[];cursor=Fraction(0);end=onset+duration
-        for group,span in enumerate(metric_groups(plan['meter'])):
+        entries = row.get('development',{}).get('entry_plan',())
+        groups = metric_groups(plan['meter'])
+        for group,span in enumerate(groups):
             left=max(cursor,onset);right=min(cursor+span,end)
             if left<right:
+                if entries and entries[group]=='span_tail':
+                    if not group or entries[group-1]!='span_head':
+                        raise ValueError('BASS_MISSING_SPAN_HEAD')
+                    cursor+=span
+                    continue
+                if entries and entries[group]=='span_head':
+                    if (protected or left!=cursor or group+1>=len(groups)
+                            or entries[group+1]!='span_tail' or right+groups[group+1]>end):
+                        raise ValueError('BASS_SPAN_HARMONIC_BOUNDARY')
+                    right+=groups[group+1]
+                    if 'pulse_join' in row['development']:
+                        from .pulse_plan import linked_packet
+                        atoms,_,_ = linked_packet(row['development'],right-left)
+                        result.extend((b,d,False) for b,d,_ in atoms)
+                        cursor+=span
+                        continue
+                    held=split_binary(right-left)
+                    if len(held)!=1:
+                        raise ValueError('BASS_SPAN_DURATION')
+                    result.append((*held[0][:2],False))
+                    cursor+=span
+                    continue
                 atoms,rests,_=packet(plan['policy'],row,right-left,group,
                     role='bass',force_attacks=not phrase or protected or cadence)
                 if (rests and not phrase) or any(ratio is not None for _,_,ratio in atoms):

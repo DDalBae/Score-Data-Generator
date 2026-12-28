@@ -51,9 +51,9 @@ def general_options(engraving: dict, selected_font: str, *, percussion: bool=Fal
         planned_time = GroupedTimeLayoutV1.from_mapping(engraving['time_control_layout'])
         options.update(planned_time.native_options())
         options['svgAdditionalAttribute'] += [f'{tag}@{attribute}' for tag in ('tempo', 'dir', 'reh') for attribute in ('tstamp', 'staff', 'mm', 'mm.unit', 'midi.bpm', 'vo')]
-        if grouped:
+        if grouped or (percussion and 'part_label_display' in engraving.get('page_layout', {})):
             options['svgAdditionalAttribute'] += ['grpSym@symbol', 'grpSym@type', 'label@corresp', 'labelAbbr@corresp']
-        elif percussion and time_controls:
+        if not grouped and percussion and time_controls:
             options['svgAdditionalAttribute'] += ['symbol@glyph.auth', 'symbol@glyph.num']
     if musical:
         options['svgAdditionalAttribute'] += ['harm@tstamp', 'harm@staff', 'harm@place', 'harm@type', 'harm@vo', 'symbol@glyph.auth', 'symbol@glyph.num', 'multiRest@num', 'multiRest@block']
@@ -175,9 +175,11 @@ def general_options(engraving: dict, selected_font: str, *, percussion: bool=Fal
             if value not in options['svgAdditionalAttribute']:
                 options['svgAdditionalAttribute'].append(value)
     if 'sustain_notation' in engraving.get('page_layout', {}):
-        from score_data_generator.notation.sustain_carriers import SustainNotation
-        SustainNotation.from_mapping(engraving['page_layout']['sustain_notation'])
-        for value in ('note@corresp', 'chord@corresp', 'tabGrp@corresp'):
+        from score_data_generator.notation.sustain_carriers import SustainNotation, MEASURE_RESTS
+        chosen = SustainNotation.from_mapping(engraving['page_layout']['sustain_notation'])
+        owners = (('mRest@corresp',) if chosen.policy_id == MEASURE_RESTS else
+                  ('note@corresp', 'chord@corresp', 'tabGrp@corresp'))
+        for value in owners:
             if value not in options['svgAdditionalAttribute']:
                 options['svgAdditionalAttribute'].append(value)
     # Multiple selected owners may require the same MEI attribute. Native

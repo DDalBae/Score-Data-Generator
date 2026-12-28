@@ -197,6 +197,18 @@ def _validate_section_harmony_rows(source, visual, engraving):
             'SECTION_HARMONY_TEXT_OWNER')
 
 
+def _groove_only(semantic):
+    return (semantic.get('sound_kind') == 'unpitched' and semantic.get('family') == 'drumset'
+            and semantic.get('percussion_groove') is not None)
+
+
+def _require_no_groove_harmony(semantic, visual, alignment):
+    require(all('harmonies' not in graph for graph in (semantic, visual, alignment or {}))
+            and not any(row.get('owner_kind') == 'harmony' or row.get('role') == 'harmony_symbol'
+                        for row in [*visual.get('text_regions', ()), *visual.get('objects', ())]),
+            'DOCUMENT_GROOVE_UNREQUESTED_HARMONY')
+
+
 def _document_tempo_order(semantic, visual, staff, alignment, page_policy, local):
     """A page with no new tempo inherits source state, not a copied carrier."""
     controls = [c for c in semantic.get('time_controls', []) if c.get('kind') == 'tempo' and c.get('scope') == 'global']
@@ -206,9 +218,16 @@ def _document_tempo_order(semantic, visual, staff, alignment, page_policy, local
     require(visual.get('coordinate_space') == 'CLEAN_PX' and visual.get('page_id') == staff.get('page_id'),
         'DOCUMENT_TEMPO_CLEAN_PAGE')
     harmonies = [h for h in semantic.get('harmonies', []) if h['display'] and h['anchor']['measure_index'] in local]
-    require([h['harmony_id'] for h in visual.get('harmonies', [])] == [h['harmony_id'] for h in harmonies],
+    # A groove has its own time controls and no pitched harmony lane. Bind
+    # the absence on all three wires, never infer an empty pitched score.
+    groove = _groove_only(semantic)
+    if groove:
+        _require_no_groove_harmony(semantic, visual, alignment)
+    actual_harmonies = [] if groove else visual.get('harmonies')
+    require(type(actual_harmonies) is list and
+            [h['harmony_id'] for h in actual_harmonies] == [h['harmony_id'] for h in harmonies],
         'DOCUMENT_HARMONY_PAGE_MEMBERSHIP')
-    for source, row in zip(harmonies, visual['harmonies'], strict=True):
+    for source, row in zip(harmonies, actual_harmonies, strict=True):
         require(all(row.get(k) == v for k,v in source.items()) and len(row.get('fragments', [])) == 1,
             'DOCUMENT_HARMONY_SOURCE')
         fragment = row['fragments'][0]
@@ -257,7 +276,7 @@ def _validate_tempo_order(semantic, visual, staff, alignment=None, *, page_polic
     # expression-free single-part strategy retains the quarter-only control.
     strategy_context = semantic.get('composition_strategy', {}).get('selection', {}).get('policy_id') in ('instrumental-section-strategy-v1',)
     strategy_beat = strategy_context and semantic.get('musical_notation') is not None
-    explicit_beat = strategy_beat or expressive_curve_selected or grouped or part_selected(semantic) or (
+    explicit_beat = _groove_only(semantic) or strategy_beat or expressive_curve_selected or grouped or part_selected(semantic) or (
         (phrase_piano_selected(semantic) or beat_chain_selected(semantic.get("beat_repeats", {}).get("policy")))
         and semantic.get("musical_notation") is not None)
     document_selected="tempo_presentation" in (page_policy or {})
@@ -508,7 +527,9 @@ def _validate_tempo_order(semantic, visual, staff, alignment=None, *, page_polic
         require(alignment.get("page_id") == visual.get("page_id")
             and alignment.get("score_id") == semantic.get("score_id") == visual.get("score_id")
             and alignment.get("time_controls") == visual.get("time_controls")
-            and alignment.get("harmonies") == actual_harmonies, "HARMONY_TEMPO_ALIGNMENT_BINDING")
+            and (alignment.get("harmonies") == actual_harmonies if not _groove_only(semantic)
+                 else all('harmonies' not in graph for graph in (semantic, visual, alignment))),
+            "HARMONY_TEMPO_ALIGNMENT_BINDING")
     harmony_top = min(b[1] for _, b in first) if first else None
     gap, required = (harmony_top-box[3], .75*space) if first else (None, None)
     if first:
@@ -641,8 +662,13 @@ def load_tempo_order(dataset, row, semantic, visual, alignment, transform, read_
     else:
         from .primitive_transport import PrimitiveTransport
         replay = PrimitiveTransport(transform["transform"], page_map=capture_map)
-        identities = {result["control_id"], *(change["control_id"] for change in result.get("tempo_changes", [])),
-            *(h["harmony_id"] for h in semantic["harmonies"])}
+        identities = {result["control_id"], *(change["control_id"] for change in result.get("tempo_changes", []))}
+        lanes = [("time_controls", "control_id")]
+        if _groove_only(semantic):
+            _require_no_groove_harmony(semantic, visual, alignment)
+        else:
+            identities.update(h["harmony_id"] for h in semantic["harmonies"])
+            lanes.append(("harmonies", "harmony_id"))
         for key, identity in (("objects", "visual_id"), ("text_regions", "region_id")):
             before_rows = [r for r in cv[key] if r.get("source_svg_id") in identities]
             after_rows = [r for r in visual[key] if r.get("source_svg_id") in identities]
@@ -656,7 +682,7 @@ def load_tempo_order(dataset, row, semantic, visual, alignment, transform, read_
                 if "baseline" in original:
                     replay.validate(original["baseline"], child["baseline"], prefix="HARMONY_TEMPO_BASELINE")
                 _tempo_capture_owner(original, child)
-        for key, identity in (("time_controls", "control_id"), ("harmonies", "harmony_id")):
+        for key, identity in lanes:
             before = [r for r in cv[key] if r.get(identity) in identities]
             after = [r for r in visual[key] if r.get(identity) in identities]
             require(_tempo_metadata(before) == _tempo_metadata(after), "HARMONY_TEMPO_CAPTURE_OWNER")

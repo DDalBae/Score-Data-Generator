@@ -60,6 +60,7 @@ def normalize(value):
     return normalize_selection(current)
 
 def validate_intent(intent, family):
+    from .instrumental_strategy import frame_limit
     if 'staffed_chord_symbols' in intent.get('page_layout', {}):
         strategy = intent.get('composition_strategy', {})
         if (family != 'lead_sheet' or intent['page_layout']['staffed_chord_symbols'] is not True
@@ -68,7 +69,7 @@ def validate_intent(intent, family):
     s = normalize(intent.get('composition_strategy'))
     required = {'schema_version', 'composition_strategy', 'measure_count', 'page_count', 'meter_count', 'meter_unit', 'part_count', 'texture', 'concert_fifths', 'register_profile', 'time_controls', 'navigation', 'rest_plan', 'harmony', 'targets', 'composition', 'page_layout'}
     optional_tempo = {'tempo_timeline'}
-    if set(intent) - optional_tempo - {'instrumentation', 'notation', 'tablature', 'ensemble_context'} != required or intent['schema_version'] != 'sdg_musical_intent' or family not in {'piano_grand_staff', 'ensemble_score_bounded', 'lead_sheet', 'piano_vocal', 'choir_satb_open'} or (type(intent['measure_count']) is not int) or (not 8 <= intent['measure_count'] <= 32) or (intent['page_count'] != 1) or (type(intent['concert_fifths']) is not int) or (not -4 <= intent['concert_fifths'] <= 4) or (intent['register_profile'] != 'normal') or (intent['rest_plan'] != 'none') or (intent['harmony'] is not None):
+    if set(intent) - optional_tempo - {'instrumentation', 'notation', 'tablature', 'ensemble_context'} != required or intent['schema_version'] != 'sdg_musical_intent' or family not in {'piano_grand_staff', 'ensemble_score_bounded', 'lead_sheet', 'piano_vocal', 'choir_satb_open'} or (type(intent['measure_count']) is not int) or (not 8 <= intent['measure_count'] <= frame_limit(s)) or (intent['page_count'] != 1) or (type(intent['concert_fifths']) is not int) or (not -4 <= intent['concert_fifths'] <= 4) or (intent['register_profile'] != 'normal') or (intent['rest_plan'] != 'none') or (intent['harmony'] is not None):
         raise ValueError('PROCEDURAL_STRATEGY_CONTEXT')
     from .strategy_navigation import normalize as normalize_navigation
     normalize_navigation(intent['navigation'],intent['measure_count'])
@@ -170,7 +171,9 @@ def _sections(seed, count, form, *, policy=POLICY, mode=None):
     lengths = []
     remaining = count
     if mode:
-        from .selection_law import laws_for, draw as choose_length
+        from .selection_law import laws_for
+        from .rule_sampling import choose as choose_length
+        from .development_arc import suffix_count
         law, = laws_for(mode, seed, 'phrase_proportions', (form,))
     for i in range(k - 1):
         legal = tuple((n for n in range(minimum, min(32, remaining - minimum * (k - i - 1)) + 1) if minimum * (k - i - 1) <= remaining - n <= 32 * (k - i - 1)))
@@ -179,8 +182,10 @@ def _sections(seed, count, form, *, policy=POLICY, mode=None):
             # actual remaining span; returns can recall an opening length.
             returning = (form == 'rondo' and i > 0 and i % 2 == 0)
             typical = lengths[0] if returning else Fraction(remaining,k-i)
-            n = choose_length(law, [policy, seed, 'section_span', form, i, *lengths], legal,
-                              costs=[abs(n-typical) for n in legal])
+            n = choose_length([policy, seed, 'section_span', form, i, *lengths], legal,
+                              weights=[suffix_count(remaining-n, (minimum,)*(k-i-1)) for n in legal]
+                              if law == 'free' else None,
+                              costs=[abs(n-typical) for n in legal] if law != 'free' else None)
         else:
             n = draw(seed, 'section_length', i, values=legal, costs=[abs(n - Fraction(count, k)) for n in legal])
         lengths.append(n)
@@ -327,6 +332,9 @@ def stages(intent):
     if selection.get('selection_mode') is not None:
         rows[1]['produces'] += ['field_clock', 'pitch_episodes', 'phrase_register_law']
         rows[2]['requires'] += ['field_clock', 'pitch_episodes', 'phrase_register_law']
+        if selection.get('development_scope') == 'independent':
+            rows[1]['produces'].extend(['window_pulse_contours','independent_slot_releases'])
+            rows[2]['requires'].extend(['window_pulse_contours','independent_slot_releases'])
     if selection.get('surface_policy') == 'tonal_steps':
         rows[1]['produces'].append('tonal_surface_resolutions')
         rows[2]['requires'].append('tonal_surface_resolutions')

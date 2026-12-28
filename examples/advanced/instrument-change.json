@@ -154,8 +154,7 @@
           },
           "phrase_variation": {
             "form": "statement_contrast_return",
-            "policy_id": "phrase-variation-v1",
-            "variation_seed": 0
+            "policy_id": "phrase-variation-v1"
           },
           "policy_id": "planned-tonal-rhythm-v1",
           "style": "naturalistic"
@@ -251,7 +250,6 @@
     ],
     "mode": "one"
   },
-  "root_seed": 261015301,
   "schema_version": "sdg_generation_request",
   "split": {
     "validation_per_thousand": 200

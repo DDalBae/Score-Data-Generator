@@ -134,7 +134,7 @@ def solve_intervals(leaves, setup, predecessors=None, *, max_states=32768):
 
 
 class CourseCapacityError(ValueError):
-    """This simultaneous group cannot fit its declared musical candidates."""
+    """These overlapping slots cannot jointly fit their declared musical candidates."""
     def __init__(self, slots):
         super().__init__('TAB_SUSTAIN_DISTINCT_STRING_MATCHING_EXHAUSTED')
         self.slot_indices = tuple(sorted(slots))
@@ -196,23 +196,26 @@ def choose_shapes(slots, setup, *, max_states=32768):
     rows = sorted(slots, key=lambda row: (row[2],row[0]))
     if len(rows)>8192 or len({r[0] for r in rows})!=len(rows):
         raise ValueError('TAB_RESOURCE_LEAF_BOUND_OR_DUPLICATE')
-    # The addressed musical proposal already determines original sustain/tie
-    # leaves. Alternate chord completions cannot drop or introduce a tied pitch.
-    before = {}
-    locked = {}
-    for key,voice,start,end,domain,tied in rows:
+    # Freeze the common tones, not the complete chord shape. The lower leaf
+    # may be a fresh attack below a held upper voice. Both ends of each link
+    # keep all originally tied pitches. At the transition we also check that
+    # no new shared tone has silently turned into another tie.
+    before, carried, required = {}, {}, {}
+    for key, voice, start, end, domain, tied in rows:
         prior = before.get(voice)
+        if not domain:
+            raise ValueError('TAB_RESOURCE_INTERVAL')
         if tied and prior is not None and prior[1] == start:
-            left,_,pitches=prior
-            held=set(pitches).intersection(domain[0])
-            # Each sustained transition keeps both original shapes: a new
-            # lower leaf must not turn a released key into a false continuation.
-            if held or len(pitches)>1 or len(domain[0])>1:
-                locked[left] = True
-                locked[key] = True
-        before[voice] = (key,end,domain[0])
-    rows = [(key,v,t,z,domain[:1] if key in locked else domain,tie)
-            for key,v,t,z,domain,tie in rows]
+            left, _, pitches = prior
+            common = frozenset(pitches).intersection(domain[0])
+            carried[key] = common
+            for k in (left, key):
+                required.setdefault(k, set()).update(common)
+        before[voice] = (key, end, domain[0])
+    rows = [(key, v, t, z,
+             tuple(notes for notes in domain if required[key].issubset(notes))
+             if key in required else domain, tie)
+            for key, v, t, z, domain, tie in rows]
     eligible = {r[0] for r in rows if len(r[4])>1}
     unlocked = set()
     while conflict := first_course_obstruction(rows,setup,unlocked):
@@ -244,6 +247,9 @@ def choose_shapes(slots, setup, *, max_states=32768):
                 return
             key,voice,_,end,domain,tie = batch[i]
             for pitches in (domain if key in allowed else domain[:1]):
+                if (key in carried and
+                        {p for p in pitches if (voice, p) in released} != carried[key]):
+                    continue
                 def match(j):
                     if j == len(pitches):
                         yield from next_slot(i+1, used, (*chosen,(key,pitches)))
@@ -263,8 +269,10 @@ def choose_shapes(slots, setup, *, max_states=32768):
     def solve(allowed):
         nonlocal visits
         index, active = 0, ()
+        frontier = 0
         failed, stack, result = set(), [], {}
         while index<len(batches):
+            frontier = max(frontier, index)
             start = batches[index][0][2]
             active = tuple(r for r in active if r[1]>=start)
             if len(stack)==index:
@@ -279,6 +287,19 @@ def choose_shapes(slots, setup, *, max_states=32768):
                 failed.add(state)
                 stack.pop()
                 if not index:
+                    # A succession of local matchings may still force a held
+                    # note to change course. Return the impossible prefix from
+                    # the last independent cut to its furthest reachable batch.
+                    # Only the owning automatic anchors can be reconsidered.
+                    if allowed == eligible:
+                        first = 0
+                        latest = 0
+                        for n, batch in enumerate(batches[:frontier+1]):
+                            if latest <= batch[0][2] and not any(b[0] in carried for b in batch):
+                                first = n
+                            latest = max(latest, max(b[3] for b in batch))
+                        raise CourseCapacityError(row[0] for batch in batches[first:frontier+1]
+                                                  for row in batch)
                     return None
                 index -= 1
                 active = stack[index][0][1]
@@ -291,10 +312,7 @@ def choose_shapes(slots, setup, *, max_states=32768):
     local = solve(unlocked)
     if local is not None:
         return local
-    combined = solve(eligible) if unlocked != eligible else None
-    if combined is None:
-        raise ValueError('TAB_SUSTAIN_DISTINCT_STRING_MATCHING_EXHAUSTED')
-    return combined
+    return solve(eligible)
 
 
 def assign(source, setup):

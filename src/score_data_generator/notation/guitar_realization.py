@@ -154,12 +154,21 @@ def _harmony(source, event):
 
 
 def _finger_compatible(positions):
-    from .guitar_voicing import _fingerings
-    if len({s for _, s, _ in positions}) != len(positions):
-        return False
-    frets = tuple(next((f for _, s, f in positions if s == i), None) for i in range(1, 7))
+    frets = [None] * 6
+    for _, string, fret in positions:
+        if not 1 <= string <= 6 or frets[string - 1] is not None:
+            return False
+        frets[string - 1] = fret
     pressed = [f for f in frets if f]
-    return (not pressed or max(pressed) - min(pressed) <= 4) and bool(_fingerings(frets))
+    if pressed and max(pressed) - min(pressed) > 4:
+        return False
+    # The no-barre case in _fingerings always supplies one finger per
+    # pressed course for up to four courses. Only larger sets require
+    # materializing the barre alternatives to answer this existence query.
+    if len(pressed) <= 4:
+        return True
+    from .guitar_voicing import _fingerings
+    return bool(_fingerings(tuple(frets)))
 
 
 def _counted(values, work):
@@ -179,6 +188,46 @@ def _memoized(memo, key, compute):
     result=compute()
     counts=memo.setdefault('computes',{});counts[category]=counts.get(category,0)+1
     if len(values)<1024:values[key]=result
+    return result
+
+
+_SUPPORT_LIMIT = 1024
+
+
+def _sounding_subsets(domain, held, work, memo):
+    """Exact support for an ordered chord domain under active string holds.
+
+    A held string matters until release even when the next preferred shape
+    would otherwise move it. Do not cache unresolved ties or any preference.
+    """
+    if memo is not None:
+        support = memo.setdefault('held_support', {})
+        key = held, domain
+        if key in support:
+            result, queries = support[key]
+            if work is not None:
+                work(len(domain))
+            if queries:
+                hits = memo.setdefault('hits', {})
+                hits['finger'] = hits.get('finger', 0) + queries
+            return result
+        prior = len(memo.get('values', ()))
+        misses = memo.get('computes', {}).get('finger', 0)
+    occupied = {p[1] for p in held}
+    result = []
+    queries = 0
+    for choice in _counted(domain, work):
+        if occupied and any(string in occupied for _, string, _ in choice):
+            continue
+        queries += 1
+        grip = held + choice
+        if _memoized(memo, ('finger', grip), lambda: _finger_compatible(grip)):
+            result.append(choice)
+    result = tuple(result)
+    if memo is not None and len(support) < _SUPPORT_LIMIT:
+        # All skipped finger queries must really hit the immutable table.
+        if len(memo.get('values', ())) - prior == memo.get('computes', {}).get('finger', 0) - misses:
+            support[key] = result, queries
     return result
 
 
@@ -264,13 +313,85 @@ def _cadence_edges(rows, harmony_for, contexts, theory):
     return {k for pair in ends.values() for k in pair}
 
 
-def structural_feasibility_plan(source, selection, structural, *, surface=None, _work=None, _memo=None):
+def _feasibility_clock(source):
+    """Shape-independent attack order and overlap indices for one frozen solve."""
+    from bisect import bisect_left, bisect_right
+    from math import lcm
+    if len(source['events']) > MAX_EVENTS:
+        raise ValueError('GUITAR_REALIZATION_EVENT_BOUND')
+    bass = {v['voice_id'] for v in source['voices'] if v['role'] == 'bass'}
+    starts = {}; cursor = Fraction(0)
+    for m in source['measures']:
+        starts[m['number']] = cursor; cursor += q(m['duration'])
+    rows = sorted((e for e in source['events'] if e['kind'] not in ('rest', 'mrest')),
+        key=lambda e: (starts[e['measure_index']] + q(e['onset']), e['voice_id'] not in bass, e['voice_id']))
+    keys = {id(e): key(e) for e in rows}
+    by_key = {keys[id(e)]: e for e in rows}
+    if len(by_key) != len(rows):
+        raise ValueError('GUITAR_REALIZATION_DUPLICATE_ATTACK')
+    # The local integer grid is exact, not rounded metrical time. In particular
+    # tie/release comparisons retain the original half-open interval semantics.
+    # It never becomes a source duration or an input to the musical RNG.
+    intervals = {id(e): (starts[e['measure_index']] + keys[id(e)][2],
+        starts[e['measure_index']] + keys[id(e)][2] + q(e['duration'])) for e in rows}
+    grid = lcm(*(t.denominator for pair in intervals.values() for t in pair))
+    intervals = {i: tuple(t.numerator * (grid // t.denominator) for t in pair)
+        for i, pair in intervals.items()}
+    low = [intervals[id(e)] for e in rows if e['voice_id'] in bass]
+    begin = [a for a, _ in low]
+    end = [b for _, b in low]
+    overlaps = {}
+    # With nondecreasing releases the intersecting bass holds are a single
+    # range. For a nested input use the exact predicate in the caller.
+    if low and all(a <= b for a,b in zip(end,end[1:])):
+        for e in rows:
+            if e['voice_id'] not in bass:
+                at, until = intervals[id(e)]
+                overlaps[id(e)] = range(bisect_right(end, at), bisect_left(begin, until))
+    durations = {m['number']: q(m['duration']) for m in source['measures']}
+    predecessors = {}
+    declarations = ((source.get('grammar_plan') or {}).get('policy') or {}).get('state_context') or {}
+    for tie in declarations.get('ties', ()):
+        if tie.get('leaf_selection'):
+            continue
+        voice, bar = tie['voice_id'], tie['from_measure']
+        predecessors[voice, bar] = [e for e in rows if e['voice_id'] == voice
+            and e['measure_index'] == bar and keys[id(e)][2] + q(e['duration']) == durations[bar]]
+    return rows, keys, by_key, intervals, overlaps, predecessors
+
+
+def _choose_subset(legal, preferred, address, seed, k):
+    # Position tuples are canonical sorted subsets with unique string
+    # numbers. The preferred tuple is the unique distance-zero optimum.
+    if len(legal) == 1:
+        return legal[0]
+    if preferred in legal:
+        return preferred
+    wanted = set(preferred)
+    best = None
+    nearest = []
+    for candidate in legal:
+        distance = len(set(candidate) ^ wanted)
+        if best is None or distance < best:
+            best = distance
+            nearest = [candidate]
+        elif distance == best:
+            nearest.append(candidate)
+    if len(nearest) == 1:
+        return nearest[0]
+    return min(nearest, key=lambda d: (address(seed, 'attack', k[0], k[1],
+        k[2].numerator, k[2].denominator, d), d))
+
+
+def structural_feasibility_plan(source, selection, structural, *, surface=None, _work=None,
+        _memo=None, _clock=None):
     """Plan before events; readers recompute from rhythm and source authority.
 
     Input event rows contain time/kind/voice only; pitches and stored receipts
     are not inspected. Prepared windows reserve the full distinct pitch set.
     Ordinary ties use a finite adjacent-domain constraint before materialization.
     """
+    from functools import lru_cache
     if not selected(selection):
         raise ValueError('GUITAR_REALIZATION_SELECTION')
     parts = source['parts']; voices = source['voices']
@@ -280,28 +401,8 @@ def structural_feasibility_plan(source, selection, structural, *, surface=None, 
     bass = [v['voice_id'] for v in voices if v['role'] == 'bass']
     if len(voices) == 2 and len(bass) != 1:
         raise ValueError('GUITAR_REALIZATION_TWO_VOICE_BASS_OWNER')
-    if len(source['events']) > MAX_EVENTS:
-        raise ValueError('GUITAR_REALIZATION_EVENT_BOUND')
-    durations = {m['number']: q(m['duration']) for m in source['measures']}
-    starts = {}; cursor = Fraction(0)
-    for m in source['measures']:
-        starts[m['number']] = cursor; cursor += q(m['duration'])
     surface = surface or {}
-    rows = sorted((e for e in source['events'] if e['kind'] not in ('rest', 'mrest')),
-        key=lambda e: (starts[e['measure_index']] + q(e['onset']), e['voice_id'] not in bass, e['voice_id']))
-    if len({key(e) for e in rows}) != len(rows):
-        raise ValueError('GUITAR_REALIZATION_DUPLICATE_ATTACK')
-    # The local integer grid is exact, not rounded metrical time. In particular
-    # tie/release comparisons retain the original half-open interval semantics.
-    # It never becomes a source duration or an input to the musical RNG.
-    from math import lcm
-    from functools import lru_cache
-    keys = {id(e): key(e) for e in rows}
-    intervals = {id(e): (starts[e['measure_index']] + keys[id(e)][2],
-        starts[e['measure_index']] + keys[id(e)][2] + q(e['duration'])) for e in rows}
-    grid = lcm(*(t.denominator for pair in intervals.values() for t in pair))
-    intervals = {i: tuple(t.numerator * (grid // t.denominator) for t in pair)
-        for i, pair in intervals.items()}
+    rows, keys, by_key, intervals, overlaps, predecessors = _clock or _feasibility_clock(source)
     # A joint solve shares only complete immutable address arguments. This
     # cache has its own small bound and does not alter logical graph accounting.
     if _memo is not None:
@@ -310,10 +411,13 @@ def structural_feasibility_plan(source, selection, structural, *, surface=None, 
             address = _memo['address_cache'] = lru_cache(maxsize=2048)(_address)
     else:
         address = lru_cache(maxsize=2048)(_address)
-    by_key = {key(e): e for e in rows}; domains = {}; info = {}; ordinals = {}
+    domains = {}; info = {}; ordinals = {}
     def harmony_for(event):
         return _memoized(_memo,('harmony',keys[id(event)]),lambda:_harmony(source,event))
+    # Binding-local only. A later structural candidate can change the
+    # lowest string even with the same harmony and exactly the same clock.
     bass_holds = []
+    shape_positions = {}
     for event in rows:
         if event['voice_id'] not in bass:
             continue
@@ -321,7 +425,10 @@ def structural_feasibility_plan(source, selection, structural, *, surface=None, 
         if shape is None:
             raise ValueError('GUITAR_REALIZATION_NC_SOUNDING')
         at, until = intervals[id(event)]
-        bass_holds.append((at, until, min(_positions(shape))))
+        hid = h['harmony_id']
+        if hid not in shape_positions:
+            shape_positions[hid] = _positions(shape)
+        bass_holds.append((at, until, min(shape_positions[hid])))
     cadence_keys = set()
     variation = source.get('score_variation') or {}
     if variation.get('theory') and source.get('structured_harmony'):
@@ -342,10 +449,17 @@ def structural_feasibility_plan(source, selection, structural, *, surface=None, 
             shape = reserved['shape']
         if shape is None:
             raise ValueError('GUITAR_REALIZATION_NC_SOUNDING')
-        positions = _positions(shape)
+        if reserved is not None:
+            positions = _positions(shape)
+        else:
+            hid = h['harmony_id']
+            if hid not in shape_positions:
+                shape_positions[hid] = _positions(shape)
+            positions = shape_positions[hid]
         if e['voice_id'] not in bass and bass_holds:
             at, until = intervals[id(e)]
-            reserved_strings = {p[1] for a, b, p in bass_holds if a < until and at < b}
+            reserved_strings = ({bass_holds[j][2][1] for j in overlaps[id(e)]}
+                if id(e) in overlaps else {p[1] for a, b, p in bass_holds if a < until and at < b})
             if reserved is not None and reserved['string_number'] in reserved_strings:
                 raise ValueError('GUITAR_REALIZATION_PREPARED_STRING_CONFLICT')
             positions = tuple(p for p in positions if p[1] not in reserved_strings)
@@ -377,8 +491,7 @@ def structural_feasibility_plan(source, selection, structural, *, surface=None, 
             # The existing prepared surface owner binds this exact held leaf.
             continue
         voice = declaration['voice_id']; bar = declaration['from_measure']
-        previous = [e for e in rows if e['voice_id'] == voice and e['measure_index'] == bar
-            and q(e['onset']) + q(e['duration']) == durations[bar]]
+        previous = predecessors[voice, bar]
         target = by_key.get((voice, bar + 1, Fraction(0)))
         if len(previous) != 1 or target is None:
             raise ValueError('GUITAR_REALIZATION_TIE_ADJACENT_ATTACK')
@@ -397,9 +510,8 @@ def structural_feasibility_plan(source, selection, structural, *, surface=None, 
         k = keys[id(e)]; now, end = intervals[id(e)]
         occupied = {s: row for s, row in occupied.items() if row[0] > now}
         domain = pending.get(k, domains[k])
-        legal = tuple(d for d in _counted(domain,_work) if not any(s in occupied for _, s, _ in d)
-            and _memoized(_memo,('finger',tuple(p for _,p in occupied.values())+d),
-                lambda d=d:_finger_compatible(tuple(p for _,p in occupied.values())+d)))
+        held = tuple(p for _, p in occupied.values())
+        legal = _sounding_subsets(domain, held, _work, _memo)
         if k in ties:
             target, leaf = ties[k]
             legal = tuple(d for d in legal if any(d[leaf] in other for other in domains[target]))
@@ -407,13 +519,7 @@ def structural_feasibility_plan(source, selection, structural, *, surface=None, 
             raise ValueError('GUITAR_REALIZATION_SUSTAIN_STRING_DOMAIN_EMPTY')
         h, a, b, pattern, index, positions = info[k]
         preferred = _preferred(pattern, positions, index)
-        def rank(candidate):
-            # Preference is applied only after hard string/sustain constraints.
-            distance = len(set(candidate) ^ set(preferred))
-            value = address(source['seed'], 'attack', e['voice_id'], e['measure_index'],
-                k[2].numerator, k[2].denominator, candidate)
-            return distance, value, candidate
-        chosen = min(legal, key=rank)
+        chosen = _choose_subset(legal, preferred, address, source['seed'], k)
         if k in ties:
             target, leaf = ties[k]
             pending[target] = tuple(d for d in domains[target] if chosen[leaf] in d)

@@ -15,6 +15,22 @@ STAGE = {'stage_id':'expressions','algorithm':ALGORITHM,'owner':'composition.com
     'requires':['events'],'produces':['notation_controls']}
 
 
+def source_notation_bars(source):
+    """Use one horizon for decoding and validating the same source."""
+    from .sectional_form import selected_v2
+    from .beat_repeats import selected_v2 as beat_chain
+    from .rhythm_section import timed_band
+    repeats = source.get('beat_repeats')
+    section = source.get('rhythm_section')
+    count = len(source.get('measures', ()))
+    policy = section.get('policy') if type(section) is dict else None
+    if ('composition_strategy' in source or selected_v2(source)
+            or type(repeats) is dict and beat_chain(repeats.get('policy'))
+            or timed_band(policy) and policy['form_measures'] == count):
+        return count
+    return 8
+
+
 def stage_for(notation):
     from .attachment_plan import selected, ALGORITHM
     if selected(notation):
@@ -47,6 +63,9 @@ def check_selection(value, *, phrase_piano=False, measure_count=8):
     from .expression_plan import CONTEXT_POLICIES, RESOURCE_CONTEXT, RESOURCE_POINTS
     contextual=type(value) is dict and value.get('expression_plan',{}).get('policy_id') in CONTEXT_POLICIES
     contextual_targets={'breath:comma','pedal:span','relation:slur'} if contextual else set()
+    if type(value) is dict and 'expression_plan' in value and not contextual:
+        from .phrase_expression import LEVEL_TARGETS
+        contextual_targets |= LEVEL_TARGETS
     if type(value) is dict and value.get('expression_plan',{}).get('policy_id') == RESOURCE_CONTEXT:
         contextual_targets |= RESOURCE_POINTS
     if type(value) is dict and 'symbol_plan' in value:

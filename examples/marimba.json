@@ -2,6 +2,5 @@
   "body_measures": 8,
   "difficulty": "D3",
   "family": "pitched_marimba",
-  "policy_id": "shared-music-request",
-  "root_seed": 2616332556089274305
+  "policy_id": "shared-music-request"
 }

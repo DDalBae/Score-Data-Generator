@@ -274,7 +274,24 @@ def movement(a,b):
         for x,y in zip(a.string_frets,b.string_frets))
 
 
-def choose_path(harmonies,setup,*,optional_fifth=False,sounding_range=None,sounding_ranges=None,algorithm=POLICY):
+def printed_chord_domain(domain):
+    """One printed leaf per fretted string needs unique sounding keys.
+
+    A shape may double a pitch on two courses for a diagram or a partly
+    arpeggiated attack. Only the complete simultaneous chart projects every
+    string to a separate head. Filter its transitions before path selection.
+    """
+    def distinct(v):
+        pitches = [n for n in v.sounding_midi if n is not None]
+        return len(pitches) == len(set(pitches))
+    rows = tuple(v for v in domain if v is None or distinct(v))
+    if not rows:
+        raise ValueError('GUITAR_CHART_NO_DISTINCT_FULL_ATTACK')
+    return rows
+
+
+def choose_path(harmonies,setup,*,optional_fifth=False,sounding_range=None,sounding_ranges=None,algorithm=POLICY,
+                full_attack=False):
     """Exact DP over finite declared shapes. This is not the MC1 music optimizer."""
     ranges=[sounding_range]*len(harmonies) if sounding_ranges is None else sounding_ranges
     if len(ranges)!=len(harmonies):raise ValueError('GUITAR_CHART_REGISTER_WINDOW_COUNT')
@@ -282,6 +299,8 @@ def choose_path(harmonies,setup,*,optional_fifth=False,sounding_range=None,sound
         domains=[];states=0;edges=0
         for h,limits in zip(harmonies,ranges,strict=True):
             domain=candidates(h,setup,optional_fifth=optional_fifth,sounding_range=limits,algorithm=algorithm)
+            if full_attack:
+                domain=printed_chord_domain(domain)
             states+=len(domain)
             edges+=len(domains[-1])*len(domain) if domains else 0
             if states>PROCEDURAL_GRAPH_STATES or edges>PROCEDURAL_GRAPH_EDGES:
@@ -291,6 +310,8 @@ def choose_path(harmonies,setup,*,optional_fifth=False,sounding_range=None,sound
             domains.append(domain)
     else:
         domains=[candidates(h,setup,optional_fifth=optional_fifth,sounding_range=limits,algorithm=algorithm) for h,limits in zip(harmonies,ranges,strict=True)]
+        if full_attack:
+            domains=[printed_chord_domain(domain) for domain in domains]
     if not domains:return (),0
     costs=[(sum(f or 0 for f in v.string_frets) if v else 0,(i,)) for i,v in enumerate(domains[0])]
     for previous,current in zip(domains,domains[1:]):

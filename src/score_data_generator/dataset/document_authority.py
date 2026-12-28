@@ -205,7 +205,10 @@ def _legacy(plan):
     seed = _seed(root, f'music/{family}/0')
     capture = request['capture']
     split = request['split']
-    if band and capture == {'mode': 'none', 'specs': [], 'children_per_clean': 0, 'matched_ladder_parents': 0}:
+    clean_first = band or (family == 'drumset' and groove)
+    if (clean_first and type(capture) is dict
+            and capture == {'mode': 'none', 'specs': [], 'children_per_clean': 0, 'matched_ladder_parents': 0}
+            and type(capture['children_per_clean']) is int and type(capture['matched_ladder_parents']) is int):
         capture_specs = []
     else:
         require(type(capture) is dict and set(capture) == {'mode', 'profile', 'specs', 'children_per_clean', 'matched_ladder_parents'} and (capture['mode'] == 'explicit_list') and (capture['profile'] == 'single-page-optics-v1') and (capture['children_per_clean'] == 1) and (capture['matched_ladder_parents'] == 0) and (len(capture['specs']) == 1) and (capture['specs'][0]['preset'] == 'flat_page'), 'DOCUMENT_SOURCE_NEUTRAL_CAPTURE')
@@ -224,15 +227,20 @@ def _legacy(plan):
         if family == 'lead_sheet':
             algorithms['musical_grammar'] = 'planned-tonal-rhythm-v1'
     if groove:
-        from score_data_generator.notation.percussion_groove import ALGORITHM as GROOVE_ALGORITHM
-        algorithms['percussion_groove'] = GROOVE_ALGORITHM
-    if band:
-        algorithms.update(composition='band-rhythm-section-v2', percussion='part-scoped-metered-kit-v1',
-            engraving='source-cost-packed-musical-combinations-v1', score_contract='sdg-semantic-score-1')
+        from score_data_generator.notation.percussion_groove import algorithm_for
+        algorithms['percussion_groove'] = algorithm_for((expected['intent'],))
+    if clean_first:
+        algorithms['score_contract'] = 'sdg-semantic-score-1'
         if not capture_specs:
             algorithms['degradation'] = 'version-dispatched-injective-capture-v5'
         if any(k in music['page_layout'] for k in ('part_label_display', 'tempo_presentation')):
             algorithms['document_presentation'] = 'document-presentation-v1'
+    if band:
+        algorithms.update(composition='band-rhythm-section-v2', percussion='part-scoped-metered-kit-v1',
+            engraving='source-cost-packed-musical-combinations-v1')
+        if 'notation' in music:
+            algorithms.update(mei='notation-occurrences-mei-v1',render='notation-occurrences-layout-v1',
+                visual_truth='notation-occurrences-truth-v1')
     elif family == 'ensemble_score_bounded':
         tab = music['tablature']
         algorithms.update(mei='source-string-fret-modern-tab-mei-v1', render='qualified-native-modern-tab-v1', visual_truth='source-string-fret-tab-truth-v1')

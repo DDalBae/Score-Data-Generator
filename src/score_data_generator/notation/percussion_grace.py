@@ -55,12 +55,18 @@ def anchors(plan, events):
 
 
 def preview_context(source):
-    """Either the explicit complexity selection or the declared plain kit groove owns the rudiments."""
+    """Only a declared two-voice groove can add sampled rudiments."""
     from .variation_context import part_complexity
     from .percussion_groove import selected as groove_selected
-    return part_complexity(source.get('score_variation')) or (
-        'score_variation' not in source and groove_selected(source.get('percussion_groove'))
-        and source.get('percussion_grace_plan', {}).get('policy_id') == POLICY)
+    from .rule_sampling import selected as sampled
+    variation = source.get('score_variation')
+    if part_complexity(variation):
+        return True
+    explicit_kit = (sampled(variation) and
+                    variation.get('policy', {}).get('sampling', {}).get('logical_family') == 'two_voice_drum_kit')
+    return (('score_variation' not in source or explicit_kit)
+            and groove_selected(source.get('percussion_groove'))
+            and source.get('percussion_grace_plan', {}).get('policy_id') == POLICY)
 
 
 def excluded_preview_inventory(source):

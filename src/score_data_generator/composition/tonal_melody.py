@@ -4,7 +4,7 @@ from score_data_generator.core.wire import json_value
 from score_data_generator.notation.tonal_grammar import harmonic_context, melody_domains, melody_edge, reserve_nonchords, melody_state
 
 
-def allocate(controlled, harmony_policy, voices, parts, measures, harmonies, schedule, register_plan, phrases):
+def allocate(controlled, harmony_policy, voices, parts, measures, harmonies, schedule, register_plan, phrases, *, voicing=None, texture=None):
     from .candidate_graph import solve
     from score_data_generator.notation.musical_variety import selected as varied_selected, prepare_rows, transition, GRAPH_LIMITS
     varied=varied_selected(controlled)
@@ -41,6 +41,38 @@ def allocate(controlled, harmony_policy, voices, parts, measures, harmonies, sch
                         if varied:rows[-1].update(variety_motive=motive,variety_tonic=tonic)
                     at+=d.effective
         if not rows:raise ValueError('TONAL_MELODY_NO_ATTACKS')
+        if varied and getattr(texture, 'planned_textures', False):
+            from score_data_generator.notation.accompaniment_patterns import BLOCK_CARRIERS, reserve_chord_room
+            blocks = []
+            for span in schedule:
+                if span.voice_id!=texture.accompaniment_voice:
+                    continue
+                pattern = texture.pattern_at(span.measure_index,span.start)
+                if pattern=='voiced_arpeggio':
+                    from .constrained_voicing import _arpeggio_cells
+                    carrier=next(v for v in voices if v.voice_id==span.voice_id)
+                    slots=voicing['slots'] if voicing else ()
+                    slot=next((r for r in slots if r['voice_id']==span.voice_id),None)
+                    if not slot:
+                        continue
+                    _,order,sounding=_arpeggio_cells(texture,span,carrier,len(slot['occurrences']))
+                    for lane,(t,length) in zip(order,sounding,strict=True):
+                        blocks.append((span.voice_id,span.measure_index,t,t+length,lane))
+                    continue
+                if pattern not in BLOCK_CARRIERS:
+                    continue
+                t=span.start
+                for cell in span.cells:
+                    for j,d in enumerate(cell.durations):
+                        if j not in cell.rest_indices:
+                            blocks.append((span.voice_id,span.measure_index,t,t+d.effective,None))
+                        t+=d.effective
+            reserve_chord_room(rows, controlled, register_plan, voicing, harmony_policy, blocks, context)
+        if (register_plan or {}).get('joint_context'):
+            from score_data_generator.notation.register_feasibility import reserve_bass_room
+            reserve_bass_room(rows, register_plan, controlled, harmony_policy, context,
+                              ((p.voice_id, p.end_measure) for p in phrases if p.cadence != 'continuation'),
+                              {m.number: m.duration for m in measures})
         if varied:prepare_rows(rows,controlled,voice.voice_id)
         reserve_nonchords(rows,controlled,controlled['meter'],voice.voice_id)
         domains=melody_domains(rows,controlled['theory'])
@@ -75,6 +107,8 @@ def allocate(controlled, harmony_policy, voices, parts, measures, harmonies, sch
                     if varied:
                         from score_data_generator.notation.long_motion import reserve_return
                         reserve_return(rows,domains,controlled,voice.voice_id)
+                        from score_data_generator.notation.surface_motion import plan_motion
+                        plan_motion(rows,domains,controlled,voice.voice_id)
                     return list(sample_paths(layers,(),advance,law=laws[0],layer_laws=laws,
                                              address=address,limits=GRAPH_LIMITS).path)
                 path,_=operation_computation_result('producer.tonal_melody.path',

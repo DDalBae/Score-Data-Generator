@@ -111,11 +111,18 @@ class FactoryProducer:
             output = root / "fonts" / font_id
             output.mkdir(parents=True)
             from score_data_generator.execution.layout_recovery import render_clean_font
+            # A projected view can have a narrower register intent than its
+            # parent. Preserve the independent worker check in that case.
+            registers = request.get("intent", {}).get("registers")
+            selected_pages = ({} if "_page_fit_plans" in payload and "intent" in request
+                and canonical_sha256(registers) == canonical_sha256(parent.get("intent", {}).get("registers"))
+                else None)
             try:
                 engraving, rendered, readability, text_readability, layout_timing, layout_evidence = render_clean_font(
                     self.renderer, score, engraving, output, parent, payload["plan"]["budgets"], capture=capture,
                     **({'retained_run':self._retained_print_run} if self._retained_print_run is not None else {}),
                     **({'fit_plan':payload['_page_fit_plans'][parent.get('score_view_id','full_score')],
+                        'selected_pages':selected_pages,
                         'fit_root':payload['_page_fit_root']/parent.get('score_view_id','full_score')/font_id}
                         if '_page_fit_plans' in payload else {}))
             except BaseException as exc:
@@ -129,15 +136,30 @@ class FactoryProducer:
                 timing[key] += value
             all_events, all_notes, visual_relations = [], [], Counter()
             page_rows = []
+            engraving_mapping = engraving.as_mapping()
+            if selected_pages is not None:
+                from score_data_generator.filesystem.safety import IntegrityError
+                if set(selected_pages) != set(range(1, parent["page_count"] + 1)):
+                    raise IntegrityError("PAGE_FIT_SELECTED_PAGE_MEMBERSHIP")
+                score_hash = canonical_sha256(semantic)
+                engraving_hash = canonical_sha256(engraving_mapping)
             for page in rendered.pages:
                 tick = time.perf_counter()
-                truth = extract_visual(page.index, score, engraving, page.page_no)
-                timing["visual_ms"] += (time.perf_counter() - tick) * 1000
-                tick = time.perf_counter()
-                staff = staff_truth(page.index, truth["visual_truth"]["page_id"], score, truth["noteheads"],
-                    engraving=engraving,
-                    **({"visual_truth": truth["visual_truth"], "register_intent": request["intent"].get("registers")}
-                       if "intent" in request else {}))
+                occupancy = None
+                if selected_pages is not None:
+                    truth, staff, occupancy = selected_pages.pop(page.page_no).materialize(
+                        page, score_hash, engraving_hash, registers, readability[page.page_no])
+                    timing["fit_pages_reused"] = timing.get("fit_pages_reused", 0) + 1
+                    timing["fit_transfer_ms"] = timing.get("fit_transfer_ms", 0.) + (time.perf_counter() - tick) * 1000
+                    tick = time.perf_counter()
+                else:
+                    truth = extract_visual(page.index, score, engraving, page.page_no)
+                    timing["visual_ms"] += (time.perf_counter() - tick) * 1000
+                    tick = time.perf_counter()
+                    staff = staff_truth(page.index, truth["visual_truth"]["page_id"], score, truth["noteheads"],
+                        engraving=engraving,
+                        **({"visual_truth": truth["visual_truth"], "register_intent": registers}
+                           if "intent" in request else {}))
                 contexts["pages"][(font_id, page.page_no)] = {"index": page.index,
                     "engraving": engraving.as_mapping(),
                     **truth, "staff_truth": staff, "raster_evidence": deepcopy(page.raster_evidence),
@@ -164,9 +186,10 @@ class FactoryProducer:
                 if engraving.layout is not None and engraving.layout.page_layout is not None:
                     from score_data_generator.geometry.page_occupancy import measure_page_occupancy
                     from score_data_generator.execution.outcomes import CandidateRejected
-                    occupancy = measure_page_occupancy(semantic, engraving.as_mapping(),
-                        truth["visual_truth"], staff,
-                        collision_status=readability.get(page.page_no, {}).get("status", "NOT_COMPUTED"))
+                    if occupancy is None:
+                        occupancy = measure_page_occupancy(semantic, engraving_mapping,
+                            truth["visual_truth"], staff,
+                            collision_status=readability.get(page.page_no, {}).get("status", "NOT_COMPUTED"))
                     page_rows[-1]["page_occupancy"] = occupancy
                     if occupancy["status"] != "PASSED":
                         raise CandidateRejected("PAGE_LAYOUT_DEBT", repr(occupancy["debt_reasons"]))

@@ -18,7 +18,7 @@ import xml.etree.ElementTree as ET
 from score_data_generator.core.notation import accidental_decisions, active_state, notation_context
 from score_data_generator.core.engraving import EngravingPlan
 from score_data_generator.core.score import Score
-from score_data_generator.notation.score_display import staff_numbers, voice_bindings, compact
+from score_data_generator.notation.score_display import staff_numbers, voice_bindings, compact, piano_rest_lines
 from score_data_generator.core.compact_satb import typed_display_staves
 from .controls import point_controls, measure_controls, grace_before, tremolo_display_base
 from .navigation import boundary_attributes, navigation_controls
@@ -95,7 +95,9 @@ def _score_definition(parent, score, engraving=None):
     state = active_state(score, score.staves[0].staff_id, 1)
     attrs = _meter(state)
     definition = _node(parent, "scoreDef", f"scoredef_{score.score_id}", attrs)
-    if score.profile.is_grouped:
+    page = engraving.layout.page_layout if engraving is not None and engraving.layout else None
+    if score.profile.is_grouped or (page is not None and page.part_label_display is not None
+                                    and score.percussion is not None and score.percussion.groove is not None):
         from .grouped import score_groups
         score_groups(definition, score, _node, _staff_definition, engraving)
         return
@@ -120,6 +122,7 @@ class _EventWriter:
         self.source = score.as_mapping()
         self.staff_numbers = staff_numbers(self.source)
         self.bindings = voice_bindings(self.source)
+        self.rest_lines = piano_rest_lines(self.source)
         self.voices = {voice.voice_id: voice for voice in score.voices}
         self.groups = {relation.relation_id: relation for relation in score.relations
                        if relation.kind in {"beam", "tuplet"}}
@@ -257,7 +260,7 @@ class _EventWriter:
         from score_data_generator.core.tablature import is_tab_view
         if is_tab_view(self.score):
             from .tablature import tab_event
-            tab_event(parent, self.score, event, _node)
+            tab_event(parent, self.score, event, _node, breaksec=self.breaks.get(event.event_id))
             return
         if event.kind == "mrest":
             if self.piano_clef_carriers is not None:
@@ -309,6 +312,9 @@ class _EventWriter:
                 # Native layer-number defaults put its rests among down-stem
                 # bass ink. A staff-relative rest locator keeps that voice above.
                 attrs["loc"] = 12
+            elif (event.kind == "rest" and event.voice_id in self.rest_lines
+                    and event.display_staff_id == event.semantic_staff_id):
+                attrs["loc"] = self.rest_lines[event.voice_id]
             _node(parent, event.kind, event.event_id, attrs)
         grace_before(parent, self.score, event, self.graces, self.staff_numbers, _node, after=True)
 

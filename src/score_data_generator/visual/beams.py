@@ -2,33 +2,9 @@
 
 from __future__ import annotations
 
+from score_data_generator.geometry.beam_sections import beam_levels_at
 from score_data_generator.rendering.svg_index import local_name
 from .beam_connectivity import validate_primary_beam_connectivity
-
-
-def _levels_at(polygons, x: float) -> int:
-    intervals = []
-    for points in polygons:
-        ys = []
-        for first, second in zip(points, points[1:] + points[:1]):
-            left, right = sorted((first[0], second[0]))
-            if not left - 1e-7 <= x <= right + 1e-7:
-                continue
-            if abs(second[0] - first[0]) <= 1e-9:
-                if abs(x - first[0]) <= 1e-7:
-                    ys.extend((first[1], second[1]))
-            else:
-                amount = (x - first[0]) / (second[0] - first[0])
-                ys.append(first[1] + amount * (second[1] - first[1]))
-        if ys:
-            intervals.append((min(ys), max(ys)))
-    merged = []
-    for low, high in sorted(intervals):
-        if merged and low <= merged[-1][1] + 1e-6:
-            merged[-1] = merged[-1][0], max(high, merged[-1][1])
-        else:
-            merged.append((low, high))
-    return len(merged)
 
 
 def validate_beam_geometry(index, node, relation, joined) -> dict:
@@ -61,7 +37,7 @@ def validate_beam_geometry(index, node, relation, joined) -> dict:
             raise ValueError("BEAM_MEMBER_STEM_CARDINALITY")
         member_stems.append(stems[0])
         x = sum(point[0] for point in stems[0].points) / len(stems[0].points)
-        count = _levels_at(polygons, x)
+        count = beam_levels_at(polygons, x)
         if count != expected:
             raise ValueError(f"RENDERED_BEAM_LEVEL_MISMATCH:{identity}:{count}:{expected}")
         centers.append(x)
@@ -70,7 +46,7 @@ def validate_beam_geometry(index, node, relation, joined) -> dict:
     breaks = []
     for split in relation["breaks"]:
         ordinal = relation["event_ids"].index(split["after_event_id"])
-        count = _levels_at(polygons, (centers[ordinal] + centers[ordinal + 1]) / 2)
+        count = beam_levels_at(polygons, (centers[ordinal] + centers[ordinal + 1]) / 2)
         if count != split["remaining_levels"]:
             raise ValueError("RENDERED_SECONDARY_BEAM_BREAK_MISMATCH")
         breaks.append({**split, "observed_remaining_levels": count})

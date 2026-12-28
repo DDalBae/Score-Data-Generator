@@ -19,14 +19,24 @@ def expected(row, voice, bar_duration):
     response = Fraction(*row['response_onset'])
     release = Fraction(*row['release'])
     call_span = sum(motif)
+    start = Fraction(*row.get('donor_onset', (0, 1)))
+    first = tuple(Fraction(*d) for d in row.get('opening_atoms', row['atom_lengths']))
     require(2 <= len(motif) <= 4 and all(v > 0 for v in motif)
         and call_span <= response and response + call_span <= bar_duration,
         'FUNCTIONAL_DIALOGUE_MATERIAL_FRAME')
+    if 'donor_onset' in row or 'opening_atoms' in row:
+        require(row['mode'] == 'ostinato' and response == call_span
+            and ((start == call_span and 'opening_atoms' not in row and 3 * call_span <= bar_duration)
+                 or (bar_duration == 2 * call_span == Fraction(3, 4)
+                     and start in (Fraction(1, 8), Fraction(1, 16))
+                     and len(first) == len(motif) and all(0 < a <= b for a,b in zip(first, motif))
+                     and start + sum(first) == call_span)), 'FUNCTIONAL_DIALOGUE_UPPER_PHASE')
     require(row['mode'] in ('handoff', 'held_answer', 'ostinato')
         and row['transformation'] in ('identity', 'retrograde')
+        and (row['mode'] != 'ostinato' or row['transformation'] == 'identity')
         and row['donor'] != row['responder'] and voice in (row['donor'], row['responder'])
         and (response + call_span <= release <= bar_duration if row['mode'] == 'held_answer'
-             else release == call_span), 'FUNCTIONAL_DIALOGUE_SELECTION')
+             else release == start + sum(first)), 'FUNCTIONAL_DIALOGUE_SELECTION')
     if 'answer_atoms' in row:
         answer = tuple(Fraction(*duration) for duration in row['answer_atoms'])
         require(2 <= len(answer) <= 4 and all(d > 0 for d in answer)
@@ -35,8 +45,8 @@ def expected(row, voice, bar_duration):
         answer = motif if row['transformation'] == 'identity' else motif[::-1]
     attacks = []
     if voice == row['donor']:
-        cursor = Fraction()
-        for d in motif:
+        cursor = start
+        for d in first:
             attacks.append((cursor, d))
             cursor += d
         attacks[-1] = (attacks[-1][0], release - attacks[-1][0])
@@ -193,6 +203,10 @@ def validate(source):
             events = sorted((e for e in source['events'] if e['voice_id'] == voice and e['measure_index'] == m),
                 key=lambda e: _ratio(e['onset']))
             slots = expected(row, voice, total)
+            if 'donor_onset' in row:
+                maximum = (8, 16, 16, 32, 32)[int(plan['policy']['difficulty'][1]) - 1]
+                require(plan['policy']['sampling']['variety'].get('form_scope') == 'outline'
+                    and all(base <= maximum for base, _, _ in slots), 'FUNCTIONAL_DIALOGUE_UPPER_AUTHORITY')
             require(len(events) == len(slots), 'FUNCTIONAL_DIALOGUE_ACTUAL_ATTACK_COUNT')
             cursor = Fraction()
             for event, (base, dots, rest) in zip(events, slots, strict=True):

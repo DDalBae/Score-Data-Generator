@@ -7,6 +7,78 @@ from score_data_generator.notation import music_development, rule_sampling, tona
 from score_data_generator.notation.development_arc import earlier_source
 
 
+@pytest.mark.parametrize('kind', ['recall','develop','relay'])
+def test_whole_subject_has_an_intervening_section_and_a_real_duration_domain(kind):
+    from score_data_generator.notation.strategy_materials import _sections, _fresh_material, _derived_material
+    from score_data_generator.notation.music_complexity import for_difficulty
+    target = for_difficulty('D3')
+    sections = _sections(42,24,'auto',target,mode='free',independent=True,arc=kind)
+    assert sections[-1].end_measure==24
+    arrivals = [s for j,s in enumerate(sections) if s.reference is not None and s.reference+1<j
+                and sections[s.reference].reference is None and s.transformation==(
+                    'inversion' if kind=='develop' else 'identity')]
+    assert arrivals
+    s=arrivals[0]
+    original=sections[s.reference]
+    assert s.start_measure-original.start_measure>=4
+    subject = _fresh_material(41, original, Fraction(1,4), 16, 'spare', mode='free',
+                              independent=True, subject=True, max_atoms=8)
+    ranks = [a.rank_offset for a in subject.atoms if a.rank_offset is not None]
+    assert len(ranks)>=3 and sum(a!=b for a,b in zip(ranks,ranks[1:]))>=2
+    copy = _derived_material(41, s, subject, Fraction(1,2), partial=False, minimum=Fraction(1,16))
+    assert len(copy.origins)==1 and copy.origins[0].start_atom==0
+    assert copy.origins[0].stop_atom==len(subject.atoms)
+    assert [a.duration for a in copy.atoms] == [a.duration for a in subject.atoms]
+    sign = -1 if kind=='develop' else 1
+    assert [a.rank_offset for a in copy.atoms if a.rank_offset is not None]==[sign*n for n in ranks]
+
+
+def test_ordinary_reference_only_needs_one_complete_distant_call():
+    from types import SimpleNamespace
+    from score_data_generator.notation.development_arc import first_distant_calls
+    def section(bar, ref=None, op='identity'):
+        return SimpleNamespace(start_measure=bar,reference=ref,transformation=op)
+    assert not first_distant_calls([section(1), section(7), section(13)])
+    assert not first_distant_calls([section(1), section(7,0), section(13,1)])
+    assert not first_distant_calls([section(1), section(2), section(4,0)])
+    parts = [section(1),section(4),section(9,0,'retrograde'),section(12,0,'inversion'),
+             section(18,2),section(21,1,'inversion')]
+    assert first_distant_calls(parts) == {0:2, 1:5}
+
+
+def test_subject_motion_counts_full_paths_without_removing_ordinary_reiteration():
+    from itertools import product
+    from score_data_generator.notation.phrase_tones import rank_path
+    domain = (-1, 0, 1)
+    for size in (3, 5):
+        slots = tuple(j + (j>=2) for j in range(size))
+        paths = [(0, *tail) for tail in product(domain, repeat=size-1)]
+        for subject in (False, True):
+            expected = [p for p in paths if sum(a!=b for a,b in zip(p,p[1:])) >= (2 if subject else 1)]
+            sample = rank_path(domain, slots, law='free', address=['subject',size], subject=subject)
+            assert sample.total_mass == len(expected)
+            assert (0, *(domain[j] for j in sample.path)) in expected
+    with pytest.raises(ValueError,match='STRATEGY_CONTOUR_FRAME'):
+        rank_path(domain, (0,1), law='free', address=['short'], subject=True)
+
+
+def test_free_pair_mass_and_relay_anchor_are_separate_from_other_section_draws():
+    from score_data_generator.notation.development_arc import reserve_links
+    from score_data_generator.notation.rule_sampling import integer
+    assert reserve_links('free',['test'],[24],None)=={}
+    with pytest.raises(ValueError,match='DEVELOPMENT_LINK_DISTANCE'):
+        reserve_links('free',['test'],[2,2],'recall')
+    lengths=[4,5,9,3,3]
+    pairs=[(a,b)for a in range(len(lengths)) for b in range(a+2,len(lengths))]
+    for seed in (0,7,13,21):
+        addr=['relay',seed]
+        links=reserve_links('free',addr,lengths,'relay')
+        i,j=pairs[integer([*addr,'span'],len(pairs))]
+        assert links[i]==(None,'identity') and links[j]==(i,'identity')
+        middle,=set(links)-{i,j}
+        assert i<middle<j and links[middle]==(i,'inversion')
+
+
 def request(seed, law):
     return dict(policy_id=rule_sampling.FUNCTIONAL_POLICY,root_seed=seed,difficulty='D3',
         sampling=dict(logical_family='string_quartet',harmony_mode='auto',body_measures=24,

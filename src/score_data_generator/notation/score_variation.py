@@ -375,9 +375,9 @@ def rhythm_descriptor(base, resolved, voice, number):
     from .rule_sampling import selected as rule_selected
     if rule_selected(resolved):
         from .tonal_grammar import selected as tonal_selected
-        from .music_development import evolving, cadence_approaches, is_arrival_bar
+        from .music_development import interlocking, cadence_approaches, is_arrival_bar
         cadence = tonal_selected(resolved) and is_arrival_bar(resolved,number)
-        approach = not cadence and evolving(resolved) and number in cadence_approaches(resolved['theory'])
+        approach = not cadence and interlocking(resolved) and number in cadence_approaches(resolved['theory'])
         suspension = tonal_selected(resolved) and any(d['voice_id']==voice and d['from_measure']+1==number
             for d in resolved['theory']['suspensions'])
         from .music_development import sentence_selected
@@ -389,10 +389,20 @@ def rhythm_descriptor(base, resolved, voice, number):
                 and not held and row['activity']!='silence'):
             from .music_development import single_group_duties
             duties = tuple(sorted(single_group_duties(resolved['theory']).get(number, ())))
-        elif evolving(resolved) and not held:
+        elif interlocking(resolved) and not held:
             duties = tuple(j for j,entry in enumerate(row['development'].get('entry_plan', ()))
                            if entry == 'cover')
-        return {**base, 'rule_sampling': resolved['policy'], 'rule_row': row,
+        pre_arrival = {}
+        if cadence and interlocking(resolved) and not held and not suspension:
+            from .phrase_flow import opening_before_goal, PAIR_ENTRIES
+            if (row['development'].get('entry_plan') or ['material'])[0] in PAIR_ENTRIES:
+                from .tonal_grammar import metric_groups
+                theory = resolved['theory']
+                span = metric_groups(resolved['meter'])[0]
+                hs = [h for h in theory['intervals'] if h['measure_index'] == number]
+                if opening_before_goal(theory, hs, span):
+                    pre_arrival['pre_arrival_span'] = span
+        return {**base, **pre_arrival, 'rule_sampling': resolved['policy'], 'rule_row': row,
             **({'suspension_departure':True} if departure else {}),
             **({'support_duties':duties} if duties else {}),
             **({'melodic_approach':True} if approach else {}),

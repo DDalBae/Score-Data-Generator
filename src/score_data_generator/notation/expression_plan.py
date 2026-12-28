@@ -8,6 +8,7 @@ from fractions import Fraction
 import re
 
 from .registry import control_spec
+from .phrase_expression import LEVEL_TARGETS
 
 POLICY = "anchored-expression-plan-v1"
 PART_POLICY = "anchored-expression-plan-v2"
@@ -19,7 +20,7 @@ CONTEXT_POLICIES = (CONTEXT_POLICY, CONTEXT_POLICY_V2, RESOURCE_CONTEXT)
 RESOURCE_POINTS = frozenset({*(f'dynamic:{v}' for v in ('pp','mp','ff')),
     'articulation:marcato','articulation:staccatissimo','articulation:upbow','articulation:downbow',
     'fermata:normal','ornament:trill','ornament:mordent','ornament:turn','tremolo_single:measured'})
-POINT_TARGETS = frozenset({"dynamic:p", "dynamic:mf", "dynamic:f",
+POINT_TARGETS = LEVEL_TARGETS | frozenset({
     "articulation:staccato", "articulation:tenuto", "articulation:accent"})
 HAIRPIN_TARGETS = frozenset({"hairpin:cres", "hairpin:dim"})
 ROLES = frozenset({"melody", "broken_chord", "bass"})
@@ -240,7 +241,11 @@ def resolve_plan(source, plan, *, systems=None, document_context=False, _attachm
                 intervals.append((owner["voice_id"], kind, _time(first), _time(last)))
                 members.append(last["event_id"])
             spec = control_spec(kind, value)
-            control = {"control_id": "expression_" + source.get("composition",{}).get("principal_source_id",source["score_id"]) + "_" + row["id"],
+            # A clef/ottava display derivative owns its printed staff, while
+            # the original attack still owns the expression identity.
+            origin = source.get("piano_display_plan", {}).get("origin_score_id", source["score_id"])
+            owner_id = source.get("composition", {}).get("principal_source_id", origin)
+            control = {"control_id": "expression_" + owner_id + "_" + row["id"],
                 "kind": kind, "value": value, "event_ids": members, "note_ids": [],
                 "staff_id": owner["display_staff_id"], "voice_id": owner["voice_id"],
                 "placement": "above" if kind in {"articulation","breath","fermata","ornament","tremolo_single"} else "below", "strokes": 2 if kind == 'tremolo_single' else None,
@@ -373,15 +378,24 @@ def context_slurs(source, plan):
     intentions = slur_intents(source, plan)
     resolved = resolve_plan(source, plan)
     controls=[(r['occurrence_id'],r['control']) for r in resolved
-        if r['target'] in targets and r['occurrence_id'] in intentions]
+        if (r['target'] in targets or plan['policy_id'] == RESOURCE_CONTEXT
+            and r['target'].startswith('dynamic:')) and r['occurrence_id'] in intentions]
     events={e['event_id']:e for e in source['events']}
     tied={r['note_ids'][1] for r in source['relations'] if r['kind']=='tie'}
     breaths={e for r in resolved if r['target'].startswith(('breath:', 'caesura:'))
         for e in r['control']['event_ids']}
     result=[]
     for occurrence_id, control in controls:
-        actual_runs = phrasing_runs(source, control['voice_id'], control['event_ids'], tied=tied, breaths=breaths)
         at = lambda e: (e['measure_index'], Fraction(**e['onset']))
+        endpoints = control['event_ids']
+        if plan['policy_id'] == RESOURCE_CONTEXT:
+            low, high = intentions[occurrence_id][0][0], intentions[occurrence_id][-1][-1]
+            endpoints = [e['event_id'] for e in events.values()
+                         if e['voice_id'] == control['voice_id'] and at(e) in (low, high)]
+            if len(endpoints) != 2:
+                raise ValueError('EXPRESSION_PHRASING_INTENT_UNREALIZED')
+            endpoints.sort(key=lambda i: at(events[i]))
+        actual_runs = phrasing_runs(source, control['voice_id'], endpoints, tied=tied, breaths=breaths)
         runs = [members for run in actual_runs for lower,upper in intentions[occurrence_id]
             if len(members := [e for e in run if lower <= at(e) <= upper]) >= 2]
         if not runs:

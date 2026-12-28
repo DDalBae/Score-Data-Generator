@@ -8,6 +8,7 @@ from dataclasses import dataclass, asdict
 from fractions import Fraction
 
 POLICY = 'sequential-sustain-notation-v1'
+MEASURE_RESTS = 'whole-measure-rests'
 
 
 @dataclass(frozen=True, slots=True)
@@ -15,7 +16,7 @@ class SustainNotation:
     policy_id: str = POLICY
 
     def validate(self):
-        if self.policy_id != POLICY:
+        if self.policy_id not in (POLICY, MEASURE_RESTS):
             raise ValueError('SUSTAIN_NOTATION_POLICY')
 
     def as_mapping(self):
@@ -52,12 +53,14 @@ def ratio(value):
     return dict(numerator=value.numerator, denominator=value.denominator)
 
 
-def selected(engraving):
+def policy_for(engraving):
     value = engraving.as_mapping() if hasattr(engraving, 'as_mapping') else engraving
     policy = (value or {}).get('page_layout', {}).get('sustain_notation')
-    if policy is not None:
-        SustainNotation.from_mapping(policy)
-    return policy is not None
+    return SustainNotation.from_mapping(policy).policy_id if policy is not None else None
+
+
+def selected(engraving):
+    return policy_for(engraving) is not None
 
 
 def _spelling(duration):
@@ -68,15 +71,83 @@ def _spelling(duration):
     return None
 
 
+def rest_carriers(graph, *, subdivided=False):
+    """Only an explicitly silent, complete instrumental voice can share one mRest.
+
+    Subdivisions are still meaningful in the source's latent rhythm. Do not
+    change phrases, score IDs, performance or the owners of any anchor.
+    """
+    from collections import defaultdict
+
+    variation = graph.get('score_variation') or {}
+    if (graph.get('family') != 'ensemble_score_bounded' or variation.get('kind') != 'wind'
+            or any(graph.get(k) for k in ('tablature', 'ensemble_context', 'measure_repeats',
+                                          'beat_repeats', 'rhythm_slash', 'cue_overlay', 'ossia'))):
+        return []
+    silences = {(b['voice_id'], b['measure_index']) for b in variation['bars']
+                if b['activity'] == 'silence'}
+    if not silences:
+        return []
+    voices = defaultdict(set)
+    for v in graph['voices']:
+        voices[v['semantic_staff_id']].add(v['voice_id'])
+    bars = {b['number']: b for b in graph['measures'] if b['kind'] == 'complete'}
+    by_staff = defaultdict(list)
+    for e in graph['events']:
+        by_staff[e['display_staff_id'], e['measure_index']].append(e)
+    blocked = {e for r in (*graph['relations'], *graph.get('notation_controls', ()))
+               for e in r['event_ids']}
+    blocked.update(g['anchor_event_id'] for g in graph.get('grace_groups', ()))
+    timed = {a['measure_index'] for c in graph.get('time_controls', ())
+             if (a := c['anchor']) and Fraction(**a['onset'])}
+    states = defaultdict(list)
+    for state in graph['state_timeline']:
+        states[state['staff_id']].append(state)
+    carriers = []
+    for (staff, n), events in sorted(by_staff.items()):
+        if n not in bars or n in timed or len(events) < 2 or len(voices[staff]) != 1:
+            continue
+        voice, = voices[staff]
+        if (voice, n) not in silences:
+            continue
+        active = [row for row in states[staff] if row['measure_index'] <= n]
+        if not active or any(row['measure_index'] == n and Fraction(**row['onset']) for row in active):
+            continue
+        state = max(active, key=lambda b: (b['measure_index'], Fraction(**b['onset'])))
+        if subdivided and len(events) <= len(state['beat_groups']):
+            continue
+        members = sorted(events, key=lambda e: Fraction(**e['onset']))
+        cursor = Fraction()
+        for event in members:
+            duration = Fraction(**event['duration'])
+            if (event['semantic_staff_id'] != staff or event['voice_id'] != voice
+                    or event['event_id'] in blocked or event['kind'] != 'rest'
+                    or event['sound_kind'] != 'pitched' or event['notes'] or event['articulations']
+                    or event['beam_group_id'] or event['tuplet_group_id']
+                    or duration <= 0 or Fraction(**event['onset']) != cursor):
+                break
+            cursor += duration
+        else:
+            if cursor == Fraction(**bars[n]['duration']) == Fraction(**bars[n]['nominal_duration']):
+                ids = [e['event_id'] for e in members]
+                carriers.append(dict(carrier_id=ids[0], mode='whole_measure_rest',
+                    measure_index=n, event_ids=ids, notes=[], duration=ratio(cursor),
+                    notated_duration=None))
+    return carriers
+
+
 def allocate(source, engraving):
     """Deterministic shortest legal cover of existing continuous held leaves.
 
     No source/renderer imports. Consumers reconstruct this from package bytes.
     Cost is printed carriers, then earliest longest span, not altered music.
     """
-    if not selected(engraving):
+    policy = policy_for(engraving)
+    if policy is None:
         return {'carriers': [], 'represented_relation_ids': []}
     graph = source.as_mapping() if hasattr(source, 'as_mapping') else source
+    if policy == MEASURE_RESTS:
+        return {'carriers': rest_carriers(graph), 'represented_relation_ids': []}
     events = graph['events']
     by_id = {e['event_id']: e for e in events}
     relations = graph['relations']
@@ -153,5 +224,8 @@ def carrier_maps(plan):
 def printed_event(event, carrier):
     if carrier is None:
         return event
+    if carrier['mode'] == 'whole_measure_rest':
+        return {**event, 'kind': 'mrest', 'event_id': carrier['carrier_id'], 'onset': ratio(Fraction()),
+                'duration': carrier['duration'], 'notated_duration': None}
     return {**event, 'event_id':carrier['carrier_id'], 'duration':carrier['duration'],
         'notated_duration':carrier['notated_duration'], 'beam_group_id':None, 'tuplet_group_id':None}

@@ -140,8 +140,10 @@ def notation_for_intent(intent):
     result = MusicalNotation(tuple(value["targets"]), tuple(value["joints"]), **options)
     from score_data_generator.notation.sectional_form import selected_v2
     from score_data_generator.notation.beat_repeats import selected_v2 as beat_v2
+    from score_data_generator.notation.rhythm_section import timed_band
     result.validate(measure_count=intent['measure_count'] if 'composition_strategy' in intent
-        or selected_v2(intent) or beat_v2(intent.get('beat_repeats')) else 8)
+        or selected_v2(intent) or beat_v2(intent.get('beat_repeats'))
+        or timed_band(intent.get('rhythm_section')) else 8)
     return result
 
 

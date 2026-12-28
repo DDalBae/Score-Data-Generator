@@ -229,7 +229,7 @@ def compute_page_key(reference, sample_id, jobs, *, _capture_calculations=None):
     session = source.validation_session
     before = dict(session.counters)
     if _capture_calculations is not None:
-        _capture_calculations.transfer_voicing_calculations(session)
+        _capture_calculations.transfer_music_calculations(session)
     with source_validation_scope(session):
         result = compute_page(source, rows[sample_id], selected, workspace, binding, None)
     result['source_validation_cache'] = {

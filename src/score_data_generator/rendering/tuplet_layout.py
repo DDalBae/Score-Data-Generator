@@ -4,7 +4,6 @@ Pinned 6.2.1 skips inner tuplets in AdjustTupletsYFunctor. Keep native leaf ink,
 local ratio glyphs and bracket x anchors; place the child inside its parent's
 lane and cut the bracket around its own number. Ordinary hard gates still apply.
 """
-from score_data_generator.notation.rule_sampling import POLICIES as RULE_SAMPLING_POLICIES
 from copy import deepcopy
 from xml.etree import ElementTree as ET
 
@@ -87,6 +86,79 @@ def _box(index, shapes):
         raise ValueError("NESTED_LAYOUT_EMPTY_INK")
     return [min(b[0] for b in boxes), min(b[1] for b in boxes),
             max(b[2] for b in boxes), max(b[3] for b in boxes)]
+
+
+def _beam_side_shift(digits, beam, space):
+    """Keep a flat tuplet ratio on its native side of its own beam."""
+    if digits[1] < beam[1] and digits[3] < beam[3]:
+        return min(0., beam[1] - .22 * space - digits[3])
+    if digits[3] > beam[3] and digits[1] > beam[1]:
+        return max(0., beam[3] + .22 * space - digits[1])
+    return None
+
+
+def clear_flat_tuplet_beams(payload, score):
+    """Translate a complete ordinary bracket with its digits, only on a
+    witnessed fill crossing. Time, ratio, x, slopes and beam stay unchanged.
+    """
+    if (not getattr(score, 'score_variation', None) or getattr(score, 'tablature', None)
+            or has_nested_tuplets(score) or b'tupletNum' not in payload):
+        return payload
+    from score_data_generator.visual.text_readability import audit_text_readability
+    from score_data_generator.visual.tuplets import tuplet_presentation
+    graph = score.as_mapping()
+    groups = {r['relation_id']: r for r in graph['relations'] if r['kind'] == 'tuplet'}
+    beams = {r['relation_id']: r for r in graph['relations'] if r['kind'] == 'beam'}
+    if not groups or not beams or any(s.get('line_count') != 5 for s in graph['staves']):
+        return payload
+    viewport = numbers(ET.fromstring(payload).get('viewBox', ''))
+    size = tuple(map(int, viewport[2:]))
+    index = SvgIndex(payload, size)
+    proposals = {}
+    for failure in audit_text_readability(index)['hard_failures']:
+        first, second = (index.shapes[i-1] for i in failure['shape_numbers'])
+        for glyph, strip in ((first, second), (second, first)):
+            digits = index.ancestor(glyph.element, 'tupletNum')
+            beam = index.ancestor(strip.element, 'beam')
+            if digits is None or beam is None or local_name(strip.element) != 'polygon':
+                continue
+            owner = index.ancestor(digits, 'tuplet')
+            if owner is None or index.ancestor(beam, 'tuplet') is not owner:
+                continue
+            identity, key = source_id(owner), source_id(beam)
+            group, run = groups.get(identity), beams.get(key)
+            if (not group or not run or group['event_ids'] != run['event_ids']
+                    or group['voice_id'] != run['voice_id'] or group['staff_id'] != run['staff_id']):
+                continue
+            if identity in proposals:
+                continue
+            annotations = [s for s in index.descendant_shapes(owner)
+                if index.ancestor(s.element, 'tupletNum') is digits
+                or index.ancestor(s.element, 'tupletBracket') is not None]
+            tuplet_presentation(index, owner, group, graph, annotations)
+            number_box = _box(index, index.descendant_shapes(digits))
+            polygons = [s for s in index.descendant_shapes(beam) if s.visible
+                and local_name(s.element) == 'polygon' and s.bbox is not None
+                and s.bbox[0] < number_box[2] and s.bbox[2] > number_box[0]]
+            _, _, space = _staff(index, owner)
+            dy = _beam_side_shift(number_box, _box(index, polygons), space)
+            if dy is None or not 0 < abs(dy) <= space:
+                continue  # Original collision remains for the mandatory gate.
+            nodes = [n for n in owner if n.get('class') in ('tupletNum', 'tupletBracket')]
+            if digits not in nodes or len(nodes) > 2:
+                raise ValueError('TUPLET_BEAM_ANNOTATION_OWNER')
+            for node in nodes:
+                matrix = index.matrices[node]
+                if matrix.b or matrix.c or matrix.d <= 0:
+                    raise ValueError('TUPLET_BEAM_ANNOTATION_AXIS')
+                node.set('transform', (node.get('transform', '') +
+                    f' translate(0,{dy / matrix.d:.12g})').strip())
+            proposals[identity] = dict(beam=key, dy_px=dy, staff_space_px=space,
+                glyph_id=source_id(digits), witness=failure)
+    if not proposals:
+        return payload
+    index.root.set('data-omr-tuplet-beam-layout', canonical_json_bytes(proposals).decode())
+    return ET.tostring(index.root, encoding='utf-8', xml_declaration=True)
 
 
 def _staff(index, node, *, line_count=5):
@@ -212,9 +284,8 @@ def finalize_tab_tuplets(payload, score):
     if tab is None or tab.view_kind != 'tablature':
         return payload
     graph = score.as_mapping()
-    from score_data_generator.notation.tab_presentation import shared_guitar_tuplet_lanes
-    if ((graph.get('score_variation') or {}).get('policy', {}).get('policy_id') not in RULE_SAMPLING_POLICIES
-            and not shared_guitar_tuplet_lanes(graph)):
+    from score_data_generator.notation.tab_presentation import uses_tab_tuplet_lanes
+    if not uses_tab_tuplet_lanes(graph):
         return payload
     groups = [r for r in graph['relations'] if r['kind'] == 'tuplet']
     if not groups:
@@ -242,17 +313,29 @@ def finalize_tab_tuplets(payload, score):
             outside = box[3] < top or box[1] > bottom
             obstacles = [s.bbox for s in index.shapes
                          if s.visible and s.bbox and s.element not in own]
-            if outside and not any(
-                    all(max(box[i], other[i]) < min(box[i+2], other[i+2]) for i in (0,1))
-                    for other in obstacles):
-                continue
+            if outside:
+                # A free number in the central gap does not imply that the
+                # horizontal arms or the two outer hooks clear the other layer.
+                # Keep clean native ink verbatim. Use literal stem extents
+                # here, not the envelope of the entire second voice.
+                stem_boxes = [s.bbox for s in index.shapes if s.visible and s.bbox
+                              and s.element not in own and index.ancestor(s.element, 'stem') is not None]
+                bracket_contact = any(
+                    all(min(a[i], b[i]) <= stem[i+2] + 1e-6 and
+                        max(a[i], b[i]) >= stem[i] - 1e-6 for i in (0, 1))
+                    for line in brackets for a, b in zip(line.points, line.points[1:])
+                    for stem in stem_boxes)
+                if not bracket_contact and not any(
+                        all(max(box[i], other[i]) < min(box[i+2], other[i+2]) for i in (0,1))
+                        for other in obstacles):
+                    continue
             gap0, gap1, dx = _horizontal_gap(box, spacing, x0, x1, recenter=True)
             body = _box(index, [s for s in index.descendant_shapes(node) if s.element not in own])
             height = box[3] - box[1]
             half = max(height / 2, hook)
             # Outside the staff, a parallel beam can cross either hook.
             # Reserve the whole bracket when escaping that occupied lane.
-            extent = (x0, x1, half) if outside else (box[0]+dx, box[2]+dx, height/2)
+            extent = (x0, x1, half)
             direction, bar, dy = _rational_lane(body, top, bottom, spacing, half,
                 (box[1] + box[3]) / 2, size[1], direction,
                 number_extent=extent, obstacles=obstacles)

@@ -102,7 +102,11 @@ def finalize_general_svg(raw: str, text_outliner=None, text_qualification=None, 
     if score is not None:
         from .beam_hooks import finalize_beam_hooks
         final = finalize_beam_hooks(final, score, raster_size)
+        from .ledger_edges import fit_terminal_ledgers
+        final = fit_terminal_ledgers(final, score, raster_size)
     if score is not None and engraving is not None:
+        from .occurrence_layout import finalize_beamed_marks
+        final = finalize_beamed_marks(final, score, engraving, raster_size)
         from .tab_presentation import center_frets
         final = center_frets(final, score, engraving, raster_size)
         from .tab_harmonic import finalize_placement
@@ -133,9 +137,10 @@ def finalize_general_svg(raw: str, text_outliner=None, text_qualification=None, 
         from .piano_hand import finalize_piano_hands
         final = finalize_piano_hands(final, score, engraving, raster_size)
     if score is not None:
-        from .tuplet_layout import finalize_nested_tuplets, finalize_tab_tuplets
+        from .tuplet_layout import clear_flat_tuplet_beams, finalize_nested_tuplets, finalize_tab_tuplets
         final = finalize_nested_tuplets(final, score)
         final = finalize_tab_tuplets(final, score)
+        final = clear_flat_tuplet_beams(final, score)
     if getattr(getattr(score,"musical",None),"pedal_timeline",None) is not None:
         from .pedal_notch import finalize_pedal_notches
         final = finalize_pedal_notches(final,score)

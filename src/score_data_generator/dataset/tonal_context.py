@@ -139,6 +139,8 @@ def validate_tonal_source(source):
         require(not any(r.get('kind') == 'tie' for r in source.get('relations', [])),
             'TONAL_CONTEXT_TIE_SELECTION_REQUIRED')
     durations = {m['number']: _ratio(m['duration']) for m in source['measures']}
+    from score_data_generator.notation.register_reading import check_readings
+    readings = check_readings(source)
     for staff, declaration in staves.items():
         actual = sorted((s for s in states if s['staff_id'] == staff),
             key=lambda s: (s['measure_index'], _ratio(s['onset'])))
@@ -153,6 +155,8 @@ def validate_tonal_source(source):
             from score_data_generator.notation.capability_routing import mixed_selected
             expected_clef = initial_clef(part['instrument_id'], one_line_unpitched=(
                 mixed_selected(source.get('score_variation')) and part['instrument_id'] == 'snare'))
+            if staff in readings:
+                expected_clef = (readings[staff][0], int(readings[staff][1]))
         shift = 7 * part['transposition_semitones'] - 12 * part['transposition_diatonic']
         unpitched = staff in neutral
         expected_fifths = 0 if unpitched else fifths

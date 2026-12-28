@@ -59,6 +59,7 @@ class RuleSamplingAddress:
     variety: 'MusicalVarietySelection | None' = field(default=None, metadata={'omit_none': True})
     voicing_search_profile: str | None = field(default=None, metadata={'omit_none': True})
     prepared_suspension_policy: str | None = field(default=None, metadata={'omit_none': True})
+    selection_mode: str | None = field(default=None, metadata={'omit_none': True})
 
 @dataclass(frozen=True, slots=True)
 class RepetitionWindow:
@@ -80,6 +81,7 @@ class MusicalVarietySelection:
     phrase_form: str | None = field(default=None, metadata={'omit_none': True})
     selection_mode: str | None = field(default=None, metadata={'omit_none': True})
     phrase_interaction: str | None = field(default=None, metadata={'omit_none': True})
+    form_scope: str | None = field(default=None, metadata={'omit_none': True})
 
 @dataclass(frozen=True, slots=True)
 class VariationPolicy:
@@ -101,6 +103,7 @@ class VariationSection:
     start_measure: int
     measure_count: int
     function: str
+    origin_index: int | None = field(default=None, metadata={'omit_none': True})
 
 @dataclass(frozen=True, slots=True)
 class VariationBar:
@@ -115,6 +118,7 @@ class VariationBar:
     bass_pattern: str | None = field(default=None, metadata={'omit_none': True})
     part_development: bool | None = field(default=None, metadata={'omit_none': True})
     motion_window: bool | None = field(default=None, metadata={'omit_none': True})
+    reserved_roll: bool | None = field(default=None, metadata={'omit_none': True})
     phrase_role: str | None = field(default=None, metadata={'omit_none': True})
     development: DevelopmentBar | None = field(default=None, metadata={'omit_none': True})
     tone_order: str | None = field(default=None, metadata={'omit_none': True})

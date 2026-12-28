@@ -35,6 +35,8 @@ class DevelopmentBar:
     rhythm_material_scope: str | None = field(default=None, metadata={'omit_none': True})
     duration_factor: tuple[int, int] | None = field(default=None, metadata={'omit_none': True})
     entry_plan: tuple[str, ...] | None = field(default=None, metadata={'omit_none': True})
+    pulse_contour: tuple[int, ...] | None = field(default=None, metadata={'omit_none': True})
+    pulse_join: tuple[tuple[int, int], ...] | None = field(default=None, metadata={'omit_none': True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +65,8 @@ class FunctionalDialogue:
     arrival_function: str | None = field(default=None, metadata={'omit_none': True})
     contour_operation: str | None = field(default=None, metadata={'omit_none': True})
     answer_atoms: tuple[tuple[int, int], ...] | None = field(default=None, metadata={'omit_none': True})
+    donor_onset: tuple[int, int] | None = field(default=None, metadata={'omit_none': True})
+    opening_atoms: tuple[tuple[int, int], ...] | None = field(default=None, metadata={'omit_none': True})
 
 
 @dataclass(frozen=True, slots=True)

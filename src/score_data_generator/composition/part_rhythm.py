@@ -1,16 +1,39 @@
 """Materialize selected complete group packets before creating any events."""
+from dataclasses import dataclass
 from fractions import Fraction
+
+from score_data_generator.core.music_types import NotatedDuration
+from score_data_generator.notation.part_rhythm import packet, require
+from .general_grammar import Cell
+
+
+@dataclass(frozen=True, slots=True)
+class MetricCell(Cell):
+    # A trailing rest still belongs to the ratio, never to the beam.
+    local_beam_size: int | None = None
+    outer_ratio: tuple[int, int] | None = None
+    inner_range: tuple[int, int] | None = None
+    inner_ratio: tuple[int, int] | None = None
+    rational_groups: tuple = ()
+    rational_owners: tuple = ()
+    global_window: int | None = None
+    global_fragments: tuple = ()
+    global_beam: bool = False
 
 
 def metric_cells(policy, voice, measure, start, duration, state, *, section_form=None,
                  source_seed=None, piano=False, force_attacks=False, controlled=None, metric_phase=Fraction(0), metrics=None):
     """Compile selected windows into the existing Cell/NestedCell vocabulary."""
-    from dataclasses import dataclass
-    from score_data_generator.core.music_types import NotatedDuration
     from score_data_generator.core.wire import json_value
     from score_data_generator.notation.metric_rhythm import leaves
-    from .general_grammar import Cell
     from score_data_generator.core.music_types import binary_durations as durations_for
+    slur_group = None
+    for slur in getattr(policy,'slurs',()) or ():
+        if slur.measure_index == measure and slur.voice_id == voice.voice_id:
+            if getattr(slur,'group',None) is None:
+                force_attacks = True
+            else:
+                slur_group = slur.group
 
     if (type(metric_phase) is not Fraction or metric_phase < 0
             or metric_phase and (getattr(policy, 'policy_id', None) not in {'composable-metric-rhythm-v2','bounded-rational-rhythm-v1'}
@@ -27,17 +50,6 @@ def metric_cells(policy, voice, measure, start, duration, state, *, section_form
         return tuple(Cell((NotatedDuration(*d),), rest_indices=(0,) if rest else ())
             for d, rest in voice_durations(owned, voice.voice_id, duration))
 
-    @dataclass(frozen=True, slots=True)
-    class MetricCell(Cell):
-        outer_ratio: tuple[int, int] | None = None
-        inner_range: tuple[int, int] | None = None
-        inner_ratio: tuple[int, int] | None = None
-        rational_groups: tuple = ()
-        rational_owners: tuple = ()
-        global_window: int | None = None
-        global_fragments: tuple = ()
-        global_beam: bool = False
-
     rational = policy.policy_id == 'bounded-rational-rhythm-v1'
     from score_data_generator.notation.music_development import selected as development_selected
     segmented_development=development_selected(controlled)
@@ -48,9 +60,10 @@ def metric_cells(policy, voice, measure, start, duration, state, *, section_form
         or w.measure_index == measure and getattr(w,'boundary',None) is None
             and (not (rational or segmented_development) or start <= Fraction(*w.onset) < start+duration))]
     cursor, result = start, []
+    description = None
 
     def gap(end):
-        nonlocal cursor
+        nonlocal cursor, description
         # Ordinary packets use the current metric groups. No implicit tuplets.
         boundaries, q = [], state.onset if rational and state.measure_index==measure else Fraction(0)
         for count in state.beat_groups:
@@ -65,6 +78,14 @@ def metric_cells(policy, voice, measure, start, duration, state, *, section_form
                 require(not rows and not force_attacks and not cursor and not metric_phase,
                         'PHRASE_SUPPORT_HOLD_WINDOW')
                 boundaries = []
+            from score_data_generator.notation.pulse_plan import span_tail
+            tail = span_tail(controlled, voice.voice_id, measure)
+            if tail is not None:
+                joint = Fraction(sum(state.beat_groups[:tail]), state.meter_unit)
+                if cursor < joint < end:
+                    require(not force_attacks and not metric_phase and not rows and joint in boundaries,
+                            'PULSE_CONNECTED_WINDOW')
+                    boundaries.remove(joint)
         for boundary in [*boundaries, end]:
             remaining = boundary - cursor
             if not remaining:
@@ -78,7 +99,12 @@ def metric_cells(policy, voice, measure, start, duration, state, *, section_form
                         break
                     group_index += 1
                 from score_data_generator.notation.score_variation import rhythm_descriptor
-                packet = ordinary_packet(rhythm_descriptor(descriptor(source_seed, json_value(section_form), voice.voice_id, measure),controlled,voice.voice_id,measure),
+                if description is None:
+                    description = rhythm_descriptor(descriptor(source_seed, json_value(section_form),
+                        voice.voice_id, measure), controlled, voice.voice_id, measure)
+                    if slur_group is not None:
+                        description['slur_group'] = slur_group
+                packet = ordinary_packet(description,
                     voice.role, remaining, group_index, piano=piano, force_attacks=force_attacks)
                 values, rests, beam = packet
                 result.append(Cell(tuple(NotatedDuration(*d) for d in values), beam=beam, rest_indices=rests))
@@ -123,15 +149,19 @@ def metric_cells(policy, voice, measure, start, duration, state, *, section_form
             cursor += span
             continue
         packet, inner, inner_ratio = leaves(data)
+        from score_data_generator.notation.pulse_plan import selected as phrase_pulses
+        beam_size = None
+        if inner is None and phrase_pulses(controlled):
+            n = len(packet) - int(packet[-1][2])
+            if n >= 2 and all(base >= 8 and not rest for base, _, rest in packet[:n]):
+                beam_size = n
         result.append(MetricCell(tuple(NotatedDuration(base, 0, ratio) for base, ratio, _ in packet),
+            beam=beam_size is not None, local_beam_size=beam_size,
             rest_indices=tuple(i for i, (_, _, rest) in enumerate(packet) if rest),
             outer_ratio=tuple(window.ratio), inner_range=inner, inner_ratio=inner_ratio))
         cursor += span
     gap(start + duration)
     return tuple(result)
-from score_data_generator.core.music_types import NotatedDuration
-from score_data_generator.notation.part_rhythm import packet, require
-from .general_grammar import Cell
 
 
 def silent_bars(policy, part_id):

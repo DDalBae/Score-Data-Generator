@@ -2,7 +2,7 @@
 from fractions import Fraction
 from xml.etree import ElementTree as ET
 from .contract import require
-from score_data_generator.notation.sustain_carriers import allocate, carrier_maps, selected, POLICY
+from score_data_generator.notation.sustain_carriers import allocate, carrier_maps, selected, policy_for, MEASURE_RESTS
 
 
 def expectation(graph, engraving):
@@ -23,6 +23,19 @@ def expectation(graph, engraving):
             for a,b in zip(members,members[1:])), 'SUSTAIN_SOURCE_CONTIGUITY')
         require(Fraction(**row['duration'])==sum((Fraction(**e['duration']) for e in members),Fraction()),
             'SUSTAIN_SOURCE_DURATION')
+        if row['mode'] == 'whole_measure_rest':
+            m = next(m for m in graph['measures'] if m['number'] == first['measure_index'])
+            actual = [e for e in graph['events'] if e['voice_id'] == first['voice_id']
+                      and e['measure_index'] == m['number']]
+            require(m['kind'] == 'complete' and members == sorted(actual, key=lambda e: Fraction(**e['onset']))
+                    and Fraction(**first['onset']) == 0
+                    and Fraction(**m['duration']) == Fraction(**row['duration']) == Fraction(**m['nominal_duration'])
+                    and all(e['kind'] == 'rest' and not e['notes'] and not e['articulations']
+                            and not e['beam_group_id'] and not e['tuplet_group_id'] for e in members)
+                    and not any(set(c['event_ids']).intersection(row['event_ids'])
+                                for c in (*graph['relations'], *graph.get('notation_controls', ()))),
+                    'MEASURE_REST_UNBROKEN_SILENCE')
+            continue
         for leaf in row['notes']:
             require(len(leaf['note_ids'])==len(members) and leaf['carrier_id']==leaf['note_ids'][0], 'SUSTAIN_SOURCE_LEAVES')
             originals=[notes[i] for i in leaf['note_ids']]
@@ -44,9 +57,14 @@ def validate_mei(graph, engraving, raw):
     for row in plan['carriers']:
         identity=row['carrier_id']+('_tab_group' if tab else '')
         node=ids.get(identity);d=row['notated_duration']
-        require(node is not None and node.get('dur')==str(d['base']) and
-            int(node.get('dots','0'))==d['dots'] and node.get('corresp')==' '.join('#'+i for i in row['event_ids']),
+        require(node is not None and node.get('corresp')==' '.join('#'+i for i in row['event_ids']),
             'SUSTAIN_MEI_CARRIER_DURATION_OWNERS')
+        if row['mode'] == 'whole_measure_rest':
+            require(node.tag.rsplit('}', 1)[-1] == 'mRest' and not len(node)
+                    and set(node.attrib) == {xmlid, 'corresp'}, 'MEASURE_REST_MEI_GLYPH')
+        else:
+            require(node.get('dur')==str(d['base']) and int(node.get('dots','0'))==d['dots'],
+                    'SUSTAIN_MEI_CARRIER_DURATION_OWNERS')
         require(all(i+('_tab_group' if tab else '') not in ids for i in row['event_ids'][1:]),'SUSTAIN_MEI_DUPLICATE_SOURCE_INK')
         for leaf in row['notes']:
             require(leaf['carrier_id'] in ids and ids[leaf['carrier_id']].get('corresp')==' '.join('#'+i for i in leaf['note_ids']),
@@ -58,6 +76,7 @@ def validate_mei(graph, engraving, raw):
         expected=[nmap[i]['carrier_id'] if i in nmap else i for i in relation['note_ids']]
         require(node is not None and node.get('startid')=='#'+expected[0] and node.get('endid')=='#'+expected[-1],
             'SUSTAIN_MEI_BOUNDARY_TIE')
+    return plan
 
 
 def validate_links(graph, engraving, visual, alignment):
@@ -69,13 +88,15 @@ def validate_links(graph, engraving, visual, alignment):
     numbers={n for s in engraving['systems'] if s['page_number']==visual['page_no'] for n in s['measure_numbers']}
     expected=[r for r in plan['carriers'] if r['measure_index'] in numbers]
     actual=visual.get('sustain_carriers');aligned=alignment.get('sustain_carriers')
-    require(type(actual) is dict and type(aligned) is dict and actual.get('policy_id')==POLICY and
+    policy = policy_for(engraving)
+    require(type(actual) is dict and type(aligned) is dict and actual.get('policy_id')==policy and
         _geometry_projection(actual,visual['coordinate_space'])==_geometry_projection(aligned,'CLEAN_PX'),
         'SUSTAIN_CARRIER_ALIGNMENT')
     if visual['coordinate_space']=='CLEAN_PX':require(actual==aligned,'SUSTAIN_CLEAN_CARRIER_GEOMETRY')
     require(set(actual)=={'policy_id','carriers','represented_relation_ids','source_relation_status','source_events','performed_attacks'}
         and actual['source_events']=='UNCHANGED' and actual['performed_attacks']=='TIE_MERGED_SOURCE_AUTHORITY'
-        and actual['source_relation_status']=='REPRESENTED_BY_CONTINUOUS_SUSTAIN_CARRIER'
+        and actual['source_relation_status']==('NO_RELATION_ABSORBED' if policy == MEASURE_RESTS
+            else 'REPRESENTED_BY_CONTINUOUS_SUSTAIN_CARRIER')
         and len(actual['carriers'])==len(expected),'SUSTAIN_CARRIER_CONTRACT')
     events={e['event_id']:e for e in graph['events']}
     represented=[r['relation_id'] for r in graph['relations'] if r['relation_id'] in plan['represented_relation_ids']
@@ -86,9 +107,21 @@ def validate_links(graph, engraving, visual, alignment):
     emap,nmap=carrier_maps(plan)
     for observed,want in zip(actual['carriers'],expected,strict=True):
         d=want['notated_duration']
-        require(all(observed.get(k)==v for k,v in want.items()) and
+        if want['mode'] == 'whole_measure_rest':
+            owners = want['event_ids']
+            rests = [o for o in visual['objects'] if set(owners).intersection(o['semantic_event_ids'])
+                     and o['class_key'].startswith('rest_')]
+            bindings = [{k:events[i][k] for k in ('event_id','voice_id','semantic_staff_id','display_staff_id')}
+                        for i in owners]
+            require(len(rests) == 1 and rests[0]['class_key'] == 'rest_1'
+                    and rests[0]['source_svg_id'] == want['carrier_id']
+                    and rests[0]['semantic_event_ids'] == owners and rests[0]['tone_ids'] == []
+                    and rests[0].get('source_owner_bindings') == bindings
+                    and observed.get('shape_numbers') == [rests[0]['source_shape_number']],
+                    'MEASURE_REST_ACTUAL_GLYPH_OWNERS')
+        require(all(k in observed and observed[k]==v for k,v in want.items()) and
             observed.get('source_svg_id')==want['carrier_id']+('_tab_group' if tab else '') and
-            observed.get('native_attributes')=={'dur':str(d['base']),'dots':str(d['dots']) if d['dots'] else None,
+            observed.get('native_attributes')=={'dur':str(d['base']) if d else None,'dots':str(d['dots']) if d and d['dots'] else None,
                 'corresp':' '.join('#'+i for i in want['event_ids'])} and observed.get('shape_numbers') and
             observed.get('geometry',{}).get('kind') not in {None,'NOT_COMPUTED'},'SUSTAIN_NATIVE_CARRIER_PROOF')
         for leaf in want['notes']:
@@ -100,6 +133,7 @@ def validate_links(graph, engraving, visual, alignment):
         if len(obj['tone_ids'])<=1:continue
         if obj['source_svg_id'] in nmap:
             require(obj['tone_ids']==nmap[obj['source_svg_id']]['note_ids'],'SUSTAIN_INVENTED_LEAF_OWNER')
+    return plan
 
 
 def validate_capture(child, alignment, clean_payload, transform):

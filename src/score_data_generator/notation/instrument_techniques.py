@@ -54,6 +54,62 @@ def shared_state_request(plan):
         plan['sections'], plan['topology']['parts']), bowings=[])
 
 
+def phrase_bowing(plan, parts):
+    """Choose a single player and an audible pizzicato episode before attack allocation.
+
+    Draw a player, then one eligible (entry, return) in that player. Only the returning attack receives
+    a bow direction. Do not split a prepared suspension, held pedal or a reserved
+    long tone, even when the pitch would be reachable on either side.
+    """
+    from .rule_sampling import address, choose
+    from .selection_law import draw, laws_for, mode_for
+
+    policy = plan['policy']
+    mode = mode_for(policy) or 'context_weighted'
+    law, = laws_for(mode, policy['root_seed'], 'bowing', ('episode',))
+    starts = {s['start_measure'] for s in plan['sections']}
+    lead = {s['section_id']: s['lead_voice'] for s in plan.get('development', {}).get('sections', ())}
+    theory = plan.get('theory') or {}
+    reserved = {(x['voice_id'], x['from_measure']+k) for x in theory.get('suspensions', ())
+                for k in (0, 1)}
+    reserved.update((x['voice_id'], x['start_measure']+k)
+                    for x in theory.get('pedals', ()) for k in range(3))
+    players = {}
+    for index, part in enumerate(parts, 1):
+        if part['instrument_id'] not in BOWED_STRINGS:
+            continue
+        voice = f'voice_{index}_1'
+        bars = {b['measure_index']:b for b in plan['bars'] if b['voice_id']==voice}
+        held = {m for m, b in bars.items() if (voice, m) in reserved
+                or 'sustain' in b.get('development', {}).get('entry_plan', ())}
+        active = {m for m, b in bars.items() if b['activity'] != 'silence'} - held
+        options, costs = [], []
+        for entry in sorted(active):
+            for end in range(entry+1, min(plan['measure_count'], entry+4)+1):
+                if end in held:
+                    break
+                if end not in active:
+                    continue
+                start, returned = bars[entry], bars[end]
+                options.append((entry, end))
+                costs.append(3*(entry not in starts) + 4*(end not in starts)
+                             + 3*(start['activity'] not in ('dense', 'response'))
+                             + 2*(lead.get(returned['section_id']) != voice))
+        if options:
+            players[part['part_id']] = options, costs
+    if not players:
+        raise ValueError('NO_FEASIBLE_DOMAIN:automatic_bowing_planned_attack')
+    owner = choose(address(policy, 'expression', 'technique', 'string_part'), tuple(players))
+    options, costs = players[owner]
+    begin, end = draw(law, address(policy, 'expression', 'technique', 'bow_episode', owner),
+                      options, costs=costs)
+    direction = choose(address(policy,'expression','technique','bow'), ('up', 'down'))
+    return dict(policy_id=POLICY_V2,
+                states=[dict(part_id=owner, measure_index=m, axis='bowing_mode', value=value)
+                        for m,value in ((begin,'pizzicato'), (end,'arco'))],
+                bowings=[dict(part_id=owner, measure_index=end, direction=direction)])
+
+
 def planned_state_at(rows, part, axis, measure):
     matches = [r for r in rows if r['part_id'] == part and r['axis'] == axis and r['measure_index'] <= measure]
     return max(matches, key=lambda r:r['measure_index'])['value'] if matches else DEFAULTS[axis]

@@ -340,10 +340,25 @@ def ordinary_packet(descriptor,voice_role,span,group_index,*,piano=False,force_a
         from .rule_sampling import packet
         cover = voice_role == 'support' and group_index in descriptor.get('support_duties', ())
         departure = group_index == 0 and descriptor.get('suspension_departure', False)
+        entries = (descriptor['rule_row'].get('development') or {}).get('entry_plan')
+        from .phrase_flow import PAIR_ENTRIES
+        if (voice_role == 'support' and entries and entries[0] != 'sustain'
+                and entries[group_index] in PAIR_ENTRIES):
+            before_goal = group_index == 0 and descriptor.get('pre_arrival_span') == span
+            if (departure or descriptor.get('tonal_suspension')
+                    or descriptor.get('tonal_cadence') and not before_goal):
+                raise ValueError('PHRASE_RESPONSE_PROTECTED_EDGE')
+            if not force_attacks:
+                from .phrase_flow import entry_packet
+                return entry_packet(entries, group_index, span)
+            # An explicitly reserved continuous slur still has priority.
+            # Keep both available chord degrees for its complete group.
+            cover = True
+        link = descriptor.get('slur_group') == group_index
         return packet(descriptor['rule_sampling'], descriptor['rule_row'], span, group_index,
-            role=voice_role, force_attacks=(force_attacks or cover or departure or descriptor.get('tonal_cadence', False)
+            role=voice_role, force_attacks=(force_attacks or link or cover or departure or descriptor.get('tonal_cadence', False)
                 or voice_role=='melody' and descriptor.get('melodic_approach', False)),
-            min_atoms=3 if departure else 2 if cover or group_index==0 and descriptor.get('tonal_suspension') else 1)
+            min_atoms=3 if departure else 2 if cover or link or group_index==0 and descriptor.get('tonal_suspension') else 1)
     if span<=0:raise ValueError('SECTION_FORM_PACKET_SPAN')
     if descriptor.get('policy_id') == V2_POLICY and descriptor['silent']:
         if force_attacks:

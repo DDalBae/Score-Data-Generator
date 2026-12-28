@@ -1,5 +1,6 @@
 """Finite actual native rendering attempts, distinct from worker retries."""
-from dataclasses import replace
+from dataclasses import dataclass, replace
+import json
 from score_data_generator.contracts import canonical_sha256
 from score_data_generator.core.layout_candidates import (
     LAYOUT_POLICY, apply_layout_candidate, musical_projection, validate_layout_candidates,
@@ -40,7 +41,51 @@ def select_layout(candidates, attempt, *, max_attempts):
     raise error
 
 
-def render_clean_font(renderer, score, original, output, parent, budgets, *, capture, fit_plan=None, fit_root=None, retained_run=None):
+@dataclass(frozen=True, slots=True)
+class FitPageTruth:
+    """One attempted page, transferred only after the entire fit succeeds.
+
+    Never serialized to an outcome. A retained render must still run all
+    extraction and quality checks in the new operation. The private JSON
+    snapshot separates mutable candidate objects from the producer's copy.
+    """
+    page_no: int
+    score_sha256: str
+    engraving_sha256: str
+    register_sha256: str
+    raster_sha256: str
+    readability_sha256: str
+    index_snapshot: tuple
+    payload: bytes
+
+    @classmethod
+    def capture(cls, page, score_sha256, engraving_sha256, registers, readability, truth, staff, occupancy):
+        from score_data_generator.rendering.validation_context import _index_snapshot
+        snapshot = (page.finalized_context.index_snapshot if page.finalized_context is not None
+                    else _index_snapshot(page.index))
+        return cls(page.page_no, score_sha256, engraving_sha256, canonical_sha256(registers),
+                   canonical_sha256(page.raster_evidence), canonical_sha256(readability), snapshot,
+                   json.dumps((truth, staff, occupancy), allow_nan=False, ensure_ascii=False,
+                              separators=(',', ':')).encode('utf-8'))
+
+    def materialize(self, page, score_sha256, engraving_sha256, registers, readability):
+        from hashlib import sha256
+        from score_data_generator.filesystem.safety import read_regular
+        from score_data_generator.rendering.validation_context import _index_snapshot
+        if (self.page_no != page.page_no or self.score_sha256 != score_sha256
+                or self.engraving_sha256 != engraving_sha256
+                or self.register_sha256 != canonical_sha256(registers)
+                or self.raster_sha256 != canonical_sha256(page.raster_evidence)
+                or self.readability_sha256 != canonical_sha256(readability)
+                or self.index_snapshot != _index_snapshot(page.index)
+                or sha256(read_regular(page.final_svg, 'selected fit SVG')[0]).hexdigest()
+                != page.index.payload_sha256):
+            raise IntegrityError('PAGE_FIT_SELECTED_TRUTH_BINDING')
+        return json.loads(self.payload)
+
+
+def render_clean_font(renderer, score, original, output, parent, budgets, *, capture, fit_plan=None, fit_root=None,
+                      retained_run=None, selected_pages=None):
     """Re-render only task staging before truth/children, preserving encoded breaks.
 
     Every attempt resets native options. R6 MEI remains byte-exact; the new R7
@@ -52,7 +97,8 @@ def render_clean_font(renderer, score, original, output, parent, budgets, *, cap
     if selected(original):
         if retained_run is not None:
             retained_run.prepare_fit_cache(score,original,fit_plan,fit_root,renderer=renderer)
-        return render_page_fit(renderer,score,original,output,parent,capture=capture,plan=fit_plan,evidence_root=fit_root)
+        return render_page_fit(renderer,score,original,output,parent,capture=capture,plan=fit_plan,
+                               evidence_root=fit_root,selected_pages=selected_pages)
     if fit_plan is not None or fit_root is not None:raise IntegrityError('PAGE_FIT_ORPHAN_EXECUTION')
     import time
     from score_data_generator.mei.general import write_general_mei
@@ -271,7 +317,7 @@ def _fit_recheck_failure(renderer, score, engraving, parent, capture, root, reas
     raise IntegrityError('PAGE_FIT_RETAINED_FAILURE_NOT_REPRODUCED')
 
 
-def render_page_fit(renderer,score,original,output,parent,*,capture,plan,evidence_root):
+def render_page_fit(renderer,score,original,output,parent,*,capture,plan,evidence_root,selected_pages=None):
     import time
     from score_data_generator.core.page_fit import derive_candidates,apply_candidate,verify_music_mei
     from score_data_generator.mei.general import write_general_mei
@@ -281,6 +327,8 @@ def render_page_fit(renderer,score,original,output,parent,*,capture,plan,evidenc
     from score_data_generator.visual.extraction import extract_visual
     from score_data_generator.geometry.pitch_alignment import staff_truth
     from score_data_generator.geometry.page_occupancy import measure_page_occupancy
+    if selected_pages:
+        raise IntegrityError('PAGE_FIT_NONEMPTY_PAGE_HANDOFF')
     expected=derive_candidates(score,original.layout.page_layout,original.page_count)
     if plan!=expected or evidence_root is None or original.font_id!='bravura':raise IntegrityError('PAGE_FIT_FROZEN_VIEW_BINDING')
     semantic=score.as_mapping();exact=canonical_sha256(semantic)
@@ -342,18 +390,31 @@ def render_page_fit(renderer,score,original,output,parent,*,capture,plan,evidenc
             if canonical_sha256(score.as_mapping())!=exact:raise IntegrityError('PAGE_FIT_SOURCE_CHANGED')
             if len(rendered.pages)!=original.page_count:raise CandidateRejected('ACTUAL_PAGE_BUDGET_MISMATCH')
             readability={};text={}
+            candidate_pages = {}
+            mapping = engraving.as_mapping()
+            engraving_hash = canonical_sha256(mapping)
+            registers = parent.get('intent', {}).get('registers')
             for page in rendered.pages:
                 readability[page.page_no]=validate_clean_readability(page.index,score)
                 if capture:text[page.page_no]=validate_clean_text_readability(page.index)
+                tick = time.perf_counter()
                 truth=extract_visual(page.index,score,engraving,page.page_no)
+                timing['visual_ms'] = timing.get('visual_ms', 0.0) + (time.perf_counter() - tick) * 1000
+                tick = time.perf_counter()
                 staff=staff_truth(page.index,truth['visual_truth']['page_id'],score,truth['noteheads'],
-                    visual_truth=truth['visual_truth'],register_intent=parent.get('intent',{}).get('registers'),engraving=engraving)
+                    visual_truth=truth['visual_truth'],register_intent=registers,engraving=engraving)
+                timing['staff_ms'] = timing.get('staff_ms', 0.0) + (time.perf_counter() - tick) * 1000
                 from .text_quality import validate_document_technique_geometry
-                if engraving.as_mapping()['page_layout'].get('document_context') is not None:
-                    validate_document_technique_geometry(semantic,engraving.as_mapping(),truth['visual_truth'],truth['alignment'],staff)
-                occupancy=measure_page_occupancy(semantic,engraving.as_mapping(),truth['visual_truth'],staff,
+                if mapping['page_layout'].get('document_context') is not None:
+                    validate_document_technique_geometry(semantic,mapping,truth['visual_truth'],truth['alignment'],staff)
+                occupancy=measure_page_occupancy(semantic,mapping,truth['visual_truth'],staff,
                     collision_status=readability[page.page_no]['status'])
                 if occupancy['status']!='PASSED':raise CandidateRejected('PAGE_LAYOUT_DEBT',repr(occupancy['debt_reasons']))
+                if selected_pages is not None:
+                    if page.page_no in candidate_pages:
+                        raise IntegrityError('PAGE_FIT_DUPLICATE_PAGE')
+                    candidate_pages[page.page_no] = FitPageTruth.capture(page, exact, engraving_hash,
+                        registers, readability[page.page_no], truth, staff, occupancy)
         except BaseException as original_error:
             # The normal pitch, semantic ownership, frame and register checks precede
             # this exact geometry witness. Other clipped notation remains fatal to fit.
@@ -382,10 +443,12 @@ def render_page_fit(renderer,score,original,output,parent,*,capture,plan,evidenc
                 if page.finalized_context is not None else None))
         rendered=replace(rendered,pages=tuple(pages))
         for target,key in [('render_ms','render_ms'),('raster_ms','raster_ms'),('index_ms','canonical_ms')]:timing[target]+=rendered.timing[key]
-        return engraving,rendered,readability,text,mei,digest
+        return engraving,rendered,readability,text,mei,digest,candidate_pages
     result,records=select_page_fit(plan,attempt)
-    engraving,rendered,readability,text,mei,digest=result
+    engraving,rendered,readability,text,mei,digest,candidate_pages=result
     evidence={'plan':plan,'selected_candidate_id':records[-1]['candidate_id'],'attempts':records,'mei_music_tokens_sha256':digest}
     write_json(output/'engraving.json',engraving.as_mapping())
     with (output/'score.mei').open('xb') as stream:stream.write(mei)
+    if selected_pages is not None:
+        selected_pages.update(candidate_pages)
     return engraving,rendered,readability,text,timing,evidence

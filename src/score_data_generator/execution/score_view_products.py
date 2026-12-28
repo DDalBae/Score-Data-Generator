@@ -77,11 +77,16 @@ def produce_score_views(producer, payload):
             for spec in payload['parent'].get('score_views',[])):
         raise ValueError('PAGE_FIT_VIEW_ONLY_SELECTION_UNSUPPORTED')
     projections = None
+    compose_before_prepare_ms = projection_ms = 0.0
     if fit:
         # Construct once and freeze every view before any native invocation.
+        started = time.perf_counter()
         source, original = compose_general(payload['request'])
+        compose_before_prepare_ms = (time.perf_counter() - started) * 1000
+        started = time.perf_counter()
         projections = [source_projection(source,original,payload['parent'],spec)
             for spec in payload['parent'].get('score_views',[])]
+        projection_ms = (time.perf_counter() - started) * 1000
         rows=[('full_score',(source,original,payload['parent'])),
             *((spec['view_id'],projection) for spec,projection in zip(payload['parent'].get('score_views',[]),projections,strict=True))]
         plans={}
@@ -108,7 +113,12 @@ def produce_score_views(producer, payload):
     require(retained_working_bytes(states) <= payload["plan"]["budgets"]["max_worker_buffer_bytes"],
             "REQUIRED_VIEW_WORKER_BUFFER_BUDGET")
     for ordinal,spec in enumerate(payload["parent"].get("score_views", [])):
-        projection = projections[ordinal] if projections is not None else source_projection(full["score"], full["original_engraving"], payload["parent"], spec)
+        if projections is None:
+            started = time.perf_counter()
+            projection = source_projection(full["score"], full["original_engraving"], payload["parent"], spec)
+            projection_ms += (time.perf_counter() - started) * 1000
+        else:
+            projection = projections[ordinal]
         directory = Path(payload["output_root"]) / "views" / spec["view_id"]
         directory.mkdir(parents=True)
         view_payload = {**payload, "output_root": str(directory)}
@@ -143,6 +153,11 @@ def produce_score_views(producer, payload):
         payload["parent"], payload["request"], FactoryPlan.from_mapping(payload["plan"]),
         producer.runtime_identity, contexts=full["contexts"])
     result["timing"]["quality_ms"] += (time.perf_counter() - quality_tick) * 1000
+    if fit:
+        # _prepare received the already composed full score and measured
+        # only its own validation and serialization, not the composition.
+        result["timing"]["composition_ms"] += compose_before_prepare_ms
+    result["timing"]["projection_ms"] = projection_ms
     result["timing"]["total_ms"] = (time.perf_counter() - tick) * 1000
     return result
 

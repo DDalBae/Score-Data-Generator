@@ -1,4 +1,4 @@
-"""Closed, opt-in display names for repeated string parts.
+"""Engraving labels for repeated strings and single-staff winds.
 
 The score and its StaffGroup labels remain the musical source.  This module
 resolves an engraving-only label against the original declarative part order;
@@ -15,14 +15,18 @@ _ROMAN = ("I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XI
 _STRINGS = frozenset(("violin", "viola", "cello", "double_bass"))
 
 
-def repeated_string_labels(parts):
+_NUMBERED = _STRINGS | frozenset(key for key, spec in INSTRUMENTS.items()
+                                 if spec[2] in {'woodwind', 'brass'})
+
+
+def repeated_instrument_labels(parts):
     """Name complete repeated groups in the original declared part order."""
     groups = {}
     for part in parts:
         groups.setdefault(part['instrument_id'], []).append(part)
     labels = {}
     for instrument, members in groups.items():
-        if instrument not in _STRINGS or len(members) < 2:
+        if instrument not in _NUMBERED or len(members) < 2:
             continue
         if len(members) > len(_ROMAN):
             raise ValueError('PART_LABELS_PART_BUDGET')
@@ -114,8 +118,12 @@ def _policy(value):
 
 
 def _source_parts(instrumentation, *, mixed=False):
-    if (_field(instrumentation, "policy_id") != "declarative-instruments-v1"
-            or _field(instrumentation, "preset") not in (("custom", "chamber_orchestra") if mixed else ("custom",))):
+    from .register_plan import INSTRUMENTATION as REGISTER_POLICY, INSTRUMENTS as REGISTER_INSTRUMENTS
+    policy = _field(instrumentation, "policy_id")
+    preset = _field(instrumentation, "preset")
+    registered = mixed and policy == REGISTER_POLICY and preset == "custom"
+    if not registered and (policy != "declarative-instruments-v1"
+            or preset not in (("custom", "chamber_orchestra") if mixed else ("custom",))):
         raise ValueError("PART_LABELS_INSTRUMENTATION_SCOPE")
     parts = _rows(instrumentation, "parts")
     if not 1 <= len(parts) <= MAX_ENSEMBLE_PARTS:
@@ -127,6 +135,7 @@ def _source_parts(instrumentation, *, mixed=False):
             spec = INSTRUMENTS.get(instrument)
             unpitched = spec is not None and spec[3] is None
             if (type(identity) is not str or not identity or spec is None
+                    or (registered and instrument not in REGISTER_INSTRUMENTS)
                     or _field(part, "section") != spec[2]
                     or _field(part, "staff_type") != ("unpitched" if unpitched else "standard")
                     or _field(part, "line_count") != (1 if unpitched else 5)
@@ -158,9 +167,9 @@ def normalize_for_instrumentation(policy, instrumentation):
     declared = {row.part_id: row for row in policy.parts}
     if not set(declared) <= set(by_id):
         raise ValueError("PART_LABELS_UNKNOWN_PART")
-    if policy.policy_id == MIXED_POLICY and any(_field(by_id[identity], "instrument_id") not in _STRINGS
+    if policy.policy_id == MIXED_POLICY and any(_field(by_id[identity], "instrument_id") not in _NUMBERED
             for identity in declared):
-        raise ValueError("PART_LABELS_MIXED_REPEATED_STRING_SCOPE")
+        raise ValueError("PART_LABELS_MIXED_INSTRUMENT_SCOPE")
     repeated = [members for members in groups.values() if len(members) >= 2]
     if not repeated or any(bool(set(members) & set(declared)) != (set(members) <= set(declared))
             for members in repeated):

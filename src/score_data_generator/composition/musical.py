@@ -130,10 +130,12 @@ def build_musical_intent(family, *, measure_count=4, page_count=1, meter=(4, 4),
     point_notation = composition is not None and notation is not None
     if composition is None and type(notation) is dict and ('expression_plan' in notation):
         raise ValueError('EXPRESSION_PLAN_REQUIRES_COMPOSABLE_MUSIC')
+    from score_data_generator.notation.sectional_form import selected_v2 as form_v2
+    from score_data_generator.notation.rhythm_section import timed_band
+    horizon = measure_count if form_v2(grammar) or beat_chain or timed_band(rhythm_section) else 8
     if point_notation:
         from score_data_generator.notation.composable_expressions import check_selection
-        from score_data_generator.notation.sectional_form import selected_v2 as form_v2
-        check_selection(notation, phrase_piano=phrase_piano, measure_count=measure_count if form_v2(grammar) or beat_chain else 8)
+        check_selection(notation, phrase_piano=phrase_piano, measure_count=horizon)
     if phrase_distribution is not _ABSENT_MOTION:
         from score_data_generator.notation.phrase_distribution import normalize_policy
         phrase_distribution = normalize_policy(phrase_distribution)
@@ -210,10 +212,11 @@ def build_musical_intent(family, *, measure_count=4, page_count=1, meter=(4, 4),
             raise ValueError('TAB_BEND_REGISTER_OR_REST_PLAN_SCOPE')
         simple_tied_tab = tablature['policy_id'] == 'modern-string-tab-v2' and notation is not None and (notation['policy'] == 'common-pitched-notation-v1') and (set(notation['targets']) <= {'relation:tie', 'relation:slur'})
         from score_data_generator.notation.rule_music import instrumental_route
+        from score_data_generator.notation.phrase_expression import LEVEL_TARGETS
         route = instrumental_route({'score_variation': score_variation, 'instrumentation': instrumentation}, family)
         rule_tab = (route is not None and route.logical_family == 'fretted_guitar'
             and notation is not None and notation['policy'] == 'common-pitched-notation-v1'
-            and set(notation['targets']) <= {'dynamic:p', 'dynamic:mf', 'dynamic:f',
+            and set(notation['targets']) <= {*LEVEL_TARGETS,
                 'articulation:tenuto', 'articulation:staccato', 'articulation:accent',
                 'hairpin:cres', 'hairpin:dim'})
         if notation is not None and (not (simple_tied_tab or rule_tab)) or navigation != 'none':
@@ -305,8 +308,7 @@ def build_musical_intent(family, *, measure_count=4, page_count=1, meter=(4, 4),
     navigation_for_profile(navigation, 'validation', measure_count)
     from score_data_generator.planning.notation_request import normalize_notation
     from score_data_generator.core.musical_notation import POLICY
-    from score_data_generator.notation.sectional_form import selected_v2 as form_v2
-    notation = normalize_notation(notation, family, measure_count=measure_count if form_v2(grammar) or beat_chain else 8) if notation is not None else None
+    notation = normalize_notation(notation, family, measure_count=horizon) if notation is not None else None
     from score_data_generator.notation.music_combinations import validate_repedal_notation_combination
     validate_repedal_notation_combination(repedal, notation)
     if grammar is not None and notation is not None:

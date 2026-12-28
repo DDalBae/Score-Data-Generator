@@ -91,8 +91,11 @@ def validate_source(source):
     from .percussion_registry import kit_mapping, METERED_KIT_MAP_ID
     plan = source.get('percussion_technique_plan')
     controls = source.get('notation_controls',[])
-    owned = {c['control_id']:c for c in controls if c['kind']=='percussion_legend'
-        or c['control_id'].startswith('hit_technique_')}
+    rows = [c for c in controls if c['kind']=='percussion_legend'
+            or c['control_id'].startswith('hit_technique_')]
+    owned = {c['control_id']: c for c in rows}
+    if len(owned) != len(rows):
+        raise ValueError('PERCUSSION_TECHNIQUE_CONTROL_MEMBERSHIP')
     if plan is None:
         if owned:
             raise ValueError('PERCUSSION_TECHNIQUE_UNDECLARED_CONTROL')

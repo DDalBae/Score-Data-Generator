@@ -121,6 +121,8 @@ class EngravingPlan:
             from score_data_generator.notation.tab_rest_placement import native_hints
             native_hints(score, self)
         presentation = getattr(getattr(score.musical, 'composition', None), 'resolved_presentation', None)
+        if getattr(page, 'staff_clefs', None) != getattr(presentation, 'staff_clefs', None):
+            raise ValueError('STAFF_CLEFS_ENGRAVING_BINDING')
         if (getattr(page, 'adaptive_staff_gap', None) is not None
                 or getattr(presentation, 'adaptive_staff_gap', None) is not None):
             from score_data_generator.notation.adaptive_staff_gap import validate_binding

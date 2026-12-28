@@ -12,7 +12,9 @@ def validate_grouped_page(index, score, engraving, page_no, visual, alignment):
     actual_groups, actual_times = grouped_fragments(index, score, owner, actual_text,
         engraving=engraving, objects=visual["objects"])
     rows = [("time_controls", actual_times)]
-    if score.profile.is_grouped:
+    if score.profile.is_grouped or (
+            score.profile.is_percussion and score.percussion.groove is not None
+            and 'part_label_display' in engraving.as_mapping().get('page_layout', {})):
         rows.insert(0, ("staff_groups", actual_groups))
     else:
         require(score.profile.is_percussion and not actual_groups,

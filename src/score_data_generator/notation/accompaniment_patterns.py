@@ -28,15 +28,200 @@ class GroupedCell:
     rest_indices: tuple[int, ...] = ()
 
 
+def syncopated_tails(selection, grammar):
+    """Only developed metric phrases may anticipate the next pulse."""
+    from .pulse_plan import selected
+    from .metric_rhythm import POLICY
+    return bool(selection and ((grammar or {}).get('metric_rhythm') or {}).get('policy_id') == POLICY
+                and metric_beaming_selected(selection) and selected(selection))
+
+
+def beam_intervals(selection, grammar, meter, groups, count):
+    """Bar-indexed groups for fixed sustained phrases and timeline scores."""
+    from .metric_rhythm import metric_context_from_grammar
+    from .meter_timeline import group_intervals
+    selection = selection or {}
+    sampling = selection.get('policy', selection).get('sampling', {})
+    if sampling.get('logical_family') == 'sustained_piano':
+        def declared(key):
+            return grammar.get(key) if isinstance(grammar, dict) else getattr(grammar, key, None)
+        if count != 8 or declared('pickup_duration') is not None or declared('meter_timeline') is not None:
+            raise ValueError('SUSTAINED_BEAM_METRIC_FRAME')
+        intervals = group_intervals(meter, groups)
+        return dict.fromkeys(range(1, count + 1), intervals)
+    return {bar.measure_index: bar.group_intervals for bar in
+            metric_context_from_grammar(grammar, meter, groups, count)}
+
+
 def metric_beaming_selected(selection):
-    """Group the finished ordinary events of a functional piano phrase."""
+    """Complete unclaimed runs of the metrical phrase after Cell planning."""
     if not selection:
         return False
     sampling = selection.get('policy', selection).get('sampling', {})
+    if sampling.get('logical_family') == 'sustained_piano':
+        # An ordinary pulse can contain a note run followed by a rest.
+        # Its cell is indivisible for allocation, not for writing the beam.
+        from .rule_sampling import selected
+        return selected(selection)
     from .phrase_texture import mobile_register
+    from .music_development import sentence_selected
+    if sampling.get('logical_family') in ('wind_string_trio', 'string_quartet',
+            'solo_pitched_wind_brass', 'fretted_guitar', 'pitched_marimba'):
+        return sentence_selected(selection)
     return (sampling.get('logical_family') == 'grouped_piano' and
         (bool(sampling.get('variety', {}).get('phrase_interaction'))
          or bool(sampling.get('variety', {}).get('development')) and mobile_register(selection)))
+
+
+# A motivic answer is a chord re-attack too, even after its own opening
+# rest. Skipping it would connect two unrelated harmonies in the lane graph.
+BLOCK_CARRIERS = ('offbeat_chords','sustained_chords','motivic_chords')
+
+
+def _top(notes, lane):
+    return max(p[0] for p in notes) if lane is None else notes[lane][0]
+
+
+def _ordered_inversions(layers, valid):
+    """Project viable accompaniment domains through every directed edge.
+
+    A layer is (harmony, ordered lane identifiers, candidate pitch tuples).
+    Each rolled figure is one decision even if its leaves have different
+    attack times. Distinct re-attacks of a block chord are distinct layers.
+    Only states with a reachable prefix and a complete suffix can reserve
+    register. The final joint graph still owns all costs and selection.
+    """
+    if not layers:
+        return ()
+    domains = []
+    edges = []
+    for i, (h, lanes, options) in enumerate(layers):
+        if not options:
+            raise ValueError('PIANO_BLOCK_REGISTER_DOMAIN')
+        if i:
+            before, names, _ = layers[i-1]
+            if before['harmony_id'] == h['harmony_id']:
+                edges.append(None)
+            else:
+                # Keep the alignment by logical lane even for a new doubling.
+                shared = [(a,lanes.index(k)) for a,k in enumerate(names) if k in lanes]
+                arcs = [tuple(b for b, target in enumerate(options)
+                              if all(valid(prior[u],target[v],before,h) for u,v in shared))
+                        for prior in domains[-1]]
+                viable = sorted({b for choices in arcs for b in choices})
+                if not viable:
+                    raise ValueError('PIANO_BLOCK_REGISTER_DOMAIN')
+                remap = {old:new for new,old in enumerate(viable)}
+                edges.append(tuple(tuple(remap[b] for b in choices) for choices in arcs))
+                options = tuple(options[k] for k in viable)
+        domains.append(options)
+    live = set(range(len(domains[-1])))
+    for i in range(len(edges)-1,-1,-1):
+        arcs = edges[i]
+        if arcs is None:
+            live = set(range(len(domains[i])))
+        else:
+            live = {j for j, targets in enumerate(arcs) if live.intersection(targets)}
+            domains[i] = tuple(p for j,p in enumerate(domains[i]) if j in live)
+    return tuple(domains)
+
+
+def _sounding_envelopes(intervals, registers, voicing, harmony_policy, contexts):
+    """Resolve harmonic authority at the sounding carrier, not a nearby melody."""
+    from collections import defaultdict
+    from .constrained_voicing import candidates, slot_for
+    from .register_plan import window_for
+    from .register_feasibility import ratio
+    from .tonal_grammar import resolution_valid
+    by_bar = defaultdict(list)
+    for h in contexts.values():
+        onset = ratio(h['anchor']['onset'])
+        by_bar[h['measure_index']].append((onset, onset+ratio(h['duration']), h))
+    records = defaultdict(list)
+    options = {}
+    for v, m, start, end, lane in sorted(intervals):
+        matches = [r for a,b,r in by_bar[m] if a <= start < end <= b]
+        if len(matches)!=1:
+            raise ValueError('PIANO_CARRIER_HARMONIC_BOUNDARY')
+        h, = matches
+        ref = h['harmony_ref']
+        if (v,ref) not in options:
+            slot = slot_for(voicing, v, ref)
+            window = window_for(registers, v, m)
+            values = candidates(h['root_step'], h['root_alter'], h['recipe'],
+                                harmony_policy['policy_id'], slot)
+            domain = tuple(c.pitches for c in values if all(
+                window['sounding_min']<=p[0]<=window['sounding_max'] for p in c.pitches))
+            options[v,ref] = h,tuple(slot['lane_order']),domain
+        grouped = records[v]
+        if (lane is None or not grouped or grouped[-1][0][0]['harmony_ref'] != ref
+                or grouped[-1][1][-1][2] is None):
+            grouped.append((options[v,ref], []))
+        grouped[-1][1].append((start,end,lane))
+    active = defaultdict(list)
+    for layers in records.values():
+        survivors = _ordered_inversions([r[0] for r in layers],resolution_valid)
+        for ((h,_,_), spans), choices in zip(layers,survivors,strict=True):
+            for start,end,lane in spans:
+                tops = tuple(sorted({_top(p,lane) for p in choices}))
+                active[h['measure_index']].append((start,end,tops))
+    return active
+
+
+def reserve_chord_room(rows, plan, registers, voicing, harmony_policy, intervals, contexts):
+    """Reserve the actual sounding footprint of reachable inversions.
+
+    At each overlap, every surviving accompaniment attack requires at
+    least this height below the lead. Only the sounding member of a
+    rolled figure counts. This is a necessary bound, not a choice of path.
+    """
+    if not voicing or plan.get('kind')!='grouped' or not local_texture_selected(plan):
+        return
+    from .phrase_texture import mobile_register
+    if not mobile_register(plan) or plan['theory']['style']=='strict-four-part-v1':
+        return
+    active = _sounding_envelopes(intervals, registers, voicing, harmony_policy, contexts)
+    for row in rows:
+        spans = []
+        for left, right, tops in active[row['harmony']['measure_index']]:
+            if right <= row['onset'] or left >= row['onset'] + row['duration']:
+                continue
+            row['low'] = max(row['low'], tops[0] + 1)
+            overlap = min(right, row['onset']+row['duration']) - max(left, row['onset'])
+            spans.append((tops, overlap))
+        if spans and plan['policy'].get('register_style') == 'balanced':
+            # A downstream voicing draw cannot bring a high melody back
+            # within an octave if *every* legal sounding lane is too low.
+            # Feed this optimistic lower bound into the melody preference
+            # before that draw. It never eliminates an octave or substitutes
+            # for the complete voicing graph's duration and order checks.
+            costs = _exposure_costs(row['low'], row['high'], spans)
+            row['exposed_register_cost'] = [costs.get(n, 0) for n in range(row['low'], row['high']+1)]
+            # A figure has a sounding lane, not a constant upper chord.
+            # Use the lower median of that lane's distinct legal heights.
+            # Weight by overlap so a brief low passing member cannot pull
+            # every long melodic note towards the bottom register.
+            ranks = sorted((tops[(len(tops)-1)//2], dt) for tops, dt in spans)
+            halfway = sum(dt for _, dt in ranks) / 2
+            for representative, dt in ranks:
+                halfway -= dt
+                if halfway <= 0:
+                    row['inner_reference'] = representative
+                    break
+
+
+def _exposure_costs(low, high, spans):
+    """Charge only the unavoidable part of an exposed melodic interval."""
+    result = {}
+    for pitch in range(low, high+1):
+        pressure = Fraction()
+        for tops, duration in spans:
+            closest = next((top for top in reversed(tops) if top < pitch), None)
+            if closest is not None:
+                pressure += duration * max(0, pitch - closest - 11)
+        if pressure:
+            result[pitch] = int(pressure * 24)
+    return result
 
 
 def piano_spacing(candidates, start, end, melody, attacks=()):
@@ -74,9 +259,16 @@ def piano_spacing(candidates, start, end, melody, attacks=()):
                 break
             # Prefer an inner line within an octave. A wider voicing is
             # still legal, and silence contributes no vertical pressure.
-            pressure += overlap * (3*max(0, distance-11) + 2*max(0, 3-distance))
+            # Charge the exposed part of a moving chord, with a
+            # steeper shoulder above a twelfth. Keep exact overlap before
+            # integer quantization. This cost is not a hard pitch bound.
+            pressure += overlap * (6*max(0, distance-11)
+                                    + 6*max(0, distance-18) + 2*max(0, 3-distance))
         allowed.append(valid)
-        costs.append(int(pressure/length))
+        # Do not give a full-bar exposed gap the same weight as a
+        # fleeting subdivision. Keep the single attack cost for short
+        # slots, then integrate each additional quarter of exposure.
+        costs.append(int(pressure/min(length, Fraction(1, 4))))
     return tuple(allowed), tuple(costs)
 
 
@@ -116,16 +308,23 @@ def interval_texture_choice(selection, meter, groups, measure, start, duration, 
         return dict(measure_index=measure, onset=start, duration=duration,
             intent_pattern=intent_pattern, pattern='motivic_chords',
             candidate_patterns=('motivic_chords',), selection_law=law)
+    from .rule_sampling import RHYTHM_LIMITS
+    policy = selection.get('policy', selection)
+    shortest = RHYTHM_LIMITS[int(policy['difficulty'][1])-1]
     candidates = []
     for pattern in options(selection)['texture_palette']:
         specs = grouped_cells(meter, groups, role='accompaniment', measure=measure,
             start=start, duration=duration, pattern=pattern, texture_selected=True)
+        # A single beat can carry three attacks only by going beyond
+        # eighths. Check rests and attacks against the same grade ceiling
+        # before drawing from this interval's palette.
+        if any(base > shortest for c in specs for base, _ in c.durations):
+            continue
         attacks = sum(len(c.durations)-len(c.rest_indices) for c in specs)
         if attacks >= (3 if pattern == 'voiced_arpeggio' else 1):
             candidates.append(pattern)
     if not candidates:
         raise ValueError('LOCAL_TEXTURE_NO_FEASIBLE_PATTERN')
-    policy = selection.get('policy', selection)
     episode = (measure, str(start), str(duration))
     law = laws_for(mode_for(selection), policy['root_seed'], 'accompaniment_interval', (episode,))[0]
     from .music_development import evolving
@@ -162,6 +361,32 @@ def group_intervals(meter, groups):
         end = cursor + Fraction(group, meter[1])
         result.append((cursor, end))
         cursor = end
+    return tuple(result)
+
+
+def carried_figure(selection, voice, measure, start, duration, pattern):
+    """One weak eighth crosses the declared interior beat in a whole-bar figure."""
+    if not selection or pattern!='voiced_arpeggio':
+        return None
+    entries = next(((b.get('development') or {}).get('entry_plan')
+                    for b in selection.get('bars', ())
+                    if b['voice_id']==voice and b['measure_index']==measure), None)
+    if not entries or 'carry_eighth' not in entries:
+        return None
+    if (tuple(selection['meter']) not in ((3,4),(4,4)) or start
+            or duration != Fraction(*selection['meter']) or len(entries)!=selection['meter'][0]
+            or entries.count('carry_eighth')!=1 or entries[0]!='material'
+            or set(entries)-{'material','carry_eighth'}):
+        raise ValueError('PHRASE_CARRY_GRID')
+    beat = entries.index('carry_eighth')
+    result = []
+    for i in range(len(entries)):
+        if i == beat-1:
+            result.extend((GroupedCell(((8,0),)), GroupedCell(((4,0),))))
+        elif i == beat:
+            result.append(GroupedCell(((8,0),)))
+        else:
+            result.append(GroupedCell(((8,0),(8,0)), True))
     return tuple(result)
 
 

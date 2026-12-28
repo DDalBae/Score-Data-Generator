@@ -47,3 +47,31 @@ def test_named_band_form_does_not_resample_an_explicit_groove():
     for role in ('guitar', 'bass', 'kit_lower', 'kit_upper'):
         for bar in range(1, 9):
             assert beat_cells(fixed, 'medium', role, bar) == beat_cells(with_line, 'medium', role, bar)
+
+
+@pytest.mark.parametrize('meter', [[4,4],[6,8]])
+@pytest.mark.parametrize('grades,limit', [(('D2','D3'),4),(('D4','D5'),6)])
+def test_shared_grid_changes_line_domain_without_reseeding_the_section(meter, grades, limit):
+    from score_data_generator.planning.automatic_music import resolve_request
+    from score_data_generator.notation.rhythm_section import normalize_rhythm_section
+    def resolve(g):
+        resolved = resolve_request(dict(family='mixed_ensemble', preset='rock_pop_fullkit',
+            composition_strategy='line_first', meter=meter, body_measures=8, expression=True,
+            difficulty=g, root_seed=17, all_parts=False))
+        music = resolved.request['families'][0]['music']
+        return music['densities'][0], normalize_rhythm_section(music['rhythm_section'])
+    density, quiet = resolve(grades[0])
+    other, active = resolve(grades[1])
+    assert density == other
+    assert quiet['form_seed'] == active['form_seed'] == 17
+    assert quiet['phrase_activity'] == 'reduced' and 'phrase_activity' not in active
+    assert active['bass_connecting_notes'] and not quiet['bass_connecting_notes']
+    reduced = RhythmSectionPolicy(**quiet)
+    base = RhythmSectionPolicy(**active)
+    lines = band_line_materials(reduced,density)
+    assert all(sum(a.rank_offset is not None for a in atoms) <= limit for _,atoms in lines)
+    assert set(who for who,_ in lines)=={'piano','voice_soprano'}
+    assert any(beat_cells(reduced,density,role,m)!=beat_cells(base,density,role,m)
+               for role in ('guitar','kit_lower') for m in range(1,9))
+    with pytest.raises(ValueError, match='BAND_PHRASE_ACTIVITY'):
+        normalize_rhythm_section(dict(quiet,phrase_activity='unknown'))

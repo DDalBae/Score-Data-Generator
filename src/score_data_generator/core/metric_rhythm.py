@@ -33,6 +33,7 @@ class MetricRhythmWindow:
 class MetricSlur:
     voice_id: str
     measure_index: int
+    group: int | None = field(default=None, metadata={'omit_none': True})
 
 
 @dataclass(frozen=True, slots=True)

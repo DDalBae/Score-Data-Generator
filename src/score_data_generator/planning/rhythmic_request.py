@@ -16,7 +16,11 @@ def resolve_rhythmic_request(value, seed, receipts, pick):
     supported = {'policy_id', 'family', 'instrument', 'parts', 'all_parts', 'root_seed',
         'difficulty', 'body_measures', 'primary_pages', 'meter', 'beat_groups',
         'presentation', 'presentation_seed', 'capture', 'budgets',
-        'quarter_bpm', 'tempo_word', 'tempo_change', 'navigation'}
+        'quarter_bpm', 'tempo_word', 'tempo_change', 'navigation', 'selection_mode'}
+    if value['family'] == 'sustained_piano':
+        supported.add('expression')
+        if 'expression' in value and value['expression'] != 'auto' and type(value['expression']) is not bool:
+            raise ValueError('RHYTHMIC_EXPRESSION_BOOL')
     extra = set(value) - supported
     if extra:
         raise ValueError('RHYTHMIC_UNSUPPORTED_LOCK:' + ','.join(sorted(extra)))
@@ -53,7 +57,15 @@ def resolve_rhythmic_request(value, seed, receipts, pick):
     for key in ('capture','budgets'):
         if key in value and type(value[key]) is not dict:
             raise ValueError('PROCEDURAL_OPERATIONAL_OBJECT:' + key)
-    request = build_request(family,grade,root_seed=seed,meter=meter)
+    expression = value.get('expression','auto')
+    from score_data_generator.notation.selection_law import MODES
+    law = pick('selection_mode', MODES, 'selection_law')
+    request = build_request(family,grade,root_seed=seed,meter=meter,selection_mode=law,
+                            expression=None if expression=='auto' else expression)
+    if family == 'sustained_piano':
+        receipts.append(dict(field='expression',origin='auto' if expression=='auto' else 'explicit',
+            selected='notation' in request['families'][0]['music'],
+            authority='sustained melodic gesture around the reserved rapid window'))
     for key in ('capture','budgets'):
         if key in value:
             request[key] = deepcopy(value[key])

@@ -79,8 +79,7 @@
           "measured_roll": false,
           "phrase_distribution": {
             "level": "detailed",
-            "policy_id": "role-aware-phrase-distribution-v1",
-            "variation_seed": 0
+            "policy_id": "role-aware-phrase-distribution-v1"
           },
           "phrase_response": "kit-rhythm-handoff-v1",
           "policy_id": "phrase-aware-drum-grooves-v1",
@@ -106,6 +105,5 @@
     ],
     "mode": "one"
   },
-  "root_seed": 261010301,
   "schema_version": "sdg_generation_request"
 }

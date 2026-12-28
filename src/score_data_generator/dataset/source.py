@@ -118,7 +118,7 @@ class RunSource:
                 self._parent(parent, base, metadata, inventory, record,
                     lambda path: session.json(payload(path), portable=False), payload)
             if _capture_calculations is not None:
-                session.transfer_voicing_calculations(_capture_calculations)
+                session.transfer_music_calculations(_capture_calculations)
         self.files = dict(sorted(self.files.items()))
         return self
 

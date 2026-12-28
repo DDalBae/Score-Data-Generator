@@ -1,7 +1,7 @@
-"""Explicit replay of a complete selected print view from a rejected RUN.
+"""Exact retained native returns and selected page-fit prefixes.
 
-This preserves printed bytes, not a lost producer success or MIDI observation.
-The renderer still performs fresh native performance and all quality checks.
+A rejected run and an unchanged primary view of a published parent use
+different admission proofs. Neither substitutes for fresh downstream checks.
 """
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -139,7 +139,12 @@ def _failed_fit_fonts(run, owner, diagnostic, parent):
     from .rejection_diagnostics import _validate_record
     from score_data_generator.planning.factory import FactoryPlan
     masked = diagnostic.get('status') == 'FATAL' and diagnostic.get('reason_code') == 'REJECTION_DIAGNOSTIC_FONT_BOUND'
-    _require((masked or diagnostic.get('status') == 'RETRYABLE_FAILURE'
+    # A downstream lookup can fail after *all* views returned. It is
+    # eligible for a separate, no-render qualification only when the
+    # complete frozen fit independently proves every diagnostic selection.
+    postfit_lookup = (diagnostic.get('status') == 'RETRYABLE_FAILURE'
+                      and diagnostic.get('reason_code') == 'KEYERROR')
+    _require((masked or postfit_lookup or diagnostic.get('status') == 'RETRYABLE_FAILURE'
         and diagnostic.get('reason_code') in _FAILED_FIT_REASONS)
         and diagnostic.get('worker_attempt') == 1, 'FAILED_FIT_REASON_REQUIRED')
     plan = FactoryPlan.from_mapping({k:v for k,v in owner['plan'].items() if k != 'execution_binding'})
@@ -161,6 +166,18 @@ def _failed_fit_fonts(run, owner, diagnostic, parent):
         and all(r['status'] in TERMINAL for rows in journal['attempts'].values() for r in rows),
         'FAILED_FIT_TERMINAL_BINDING')
     proof = {'result_sha256':canonical_sha256(result), 'journal_sha256':canonical_sha256(raw_journal)}
+    if postfit_lookup:
+        fonts, frozen_hash, failure = _retained_fit_prefix(run, owner, parent)
+        # The completed diagnostic also spells the reason for SELECTED.
+        # Derive it solely from the verified outcome, not from its claim.
+        for font in fonts:
+            if font['attempts'] and font['attempts'][-1]['status'] == 'SELECTED':
+                font['attempts'][-1]['reason_code'] = 'PASSED'
+        _require(failure is None and fonts and fonts == diagnostic['diagnostic']['fonts']
+                 and all(f['attempts'] and f['attempts'][-1]['status'] == 'SELECTED' for f in fonts),
+                 'FAILED_FIT_COMPLETE_LOOKUP_BINDING')
+        proof['frozen_sha256'] = frozen_hash
+        return fonts, proof
     if masked:
         from .rejection_diagnostics import UNKNOWN
         _require(diagnostic['diagnostic'] == UNKNOWN, 'MASKED_FIT_DIAGNOSTIC_CHANGED')
@@ -430,6 +447,61 @@ def _tab_only_reflow(original, current, parent_id, old, new):
                  'tab_presentation': new['page_layout'].get('tab_presentation')}} == right)
 
 
+_PUBLISHED_FIT = 'published-primary-fit-requalification'
+
+
+def _published_fit(store, parent, success_sha256):
+    """Reconstruct only the primary print from a complete, sealed multi-view run."""
+    from .store import content_inventory
+
+    store.require_unsealed(parent)  # No pending publication under .staging.
+    sample = store.sample_path(parent)
+    seal = read_regular(sample / 'SUCCESS.json', 'sealed primary output')
+    _require(sha256(seal[0]).hexdigest() == success_sha256, 'PUBLISHED_RECEIPT_CHANGED')
+    record = store.verify(parent)
+    _require(record == json.loads(seal[0]) and record['metadata'].get('score_views'),
+             'PUBLISHED_MULTIVIEW_REQUIRED')
+    owner = read_json(store.root / 'RUN.json')
+    terminal = read_json(store.root / 'run_result.json')
+    parent_result = terminal['outcomes'].get(parent, {})
+    _require(terminal['status'] == 'COMPLETE' and terminal['plan_id'] == record['plan_id']
+             and terminal['execution_binding'] == owner['plan']['execution_binding']
+             and parent_result.get('status') == 'PASSED' and parent_result['sample_id'] == parent
+             and parent_result['record_sha256'] == record['record_sha256']
+             and parent_result['metadata'] == record['metadata'], 'PUBLISHED_PARENT_TERMINAL')
+    snapshots = []
+    views = []
+    for render in record['metadata']['renders']:
+        key = dict(view_id='full_score', font_id=render['font_id'])
+        fit = render.get('page_fit') or {}
+        attempts = fit.get('attempts')
+        _require(attempts and attempts[-1]['status'] == 'SELECTED'
+                 and attempts[-1]['candidate_id'] == fit['selected_candidate_id']
+                 and all(a['status'] == 'REJECTED' for a in attempts[:-1]),
+                 'PUBLISHED_FIT_REQUIRED')
+        relative = f".staging/{parent}.page-fit/full_score/{render['font_id']}"
+        root = store.root.joinpath(*safe_parts(relative, 'published fit'))
+        _require(read_json(root / 'plan.json') == fit['plan'], 'PUBLISHED_FIT_PLAN_CHANGED')
+        views.append(key)
+        snapshots.append(dict(**key, root=relative, attempts=attempts, files=content_inventory(root)))
+    spec = dict(policy_id=_PUBLISHED_FIT, parent_id=parent, run_root=str(store.root),
+                owner_sha256=canonical_sha256(owner), plan_id=record['plan_id'],
+                success_sha256=success_sha256, selected_views=_selected_view_subset(views, None),
+                fit_snapshots=snapshots)
+    return spec, record
+
+
+def snapshot_published_primary_fit(run_root, parent_id, *, success_sha256):
+    """Pin an unchanged full score while regenerating every secondary view."""
+    from .store import SampleStore
+
+    root = Path(run_root)
+    with operation_lock(root, 'run'):
+        owner = read_json(root / 'RUN.json')
+        store = SampleStore.open_existing(root, owner['plan'])
+        return _published_fit(store, parent_id, success_sha256)[0]
+
+
 class RetainedPrintRun:
     def __init__(self, spec, payload, runtime):
         from .store import SampleStore
@@ -460,6 +532,19 @@ class RetainedPrintRun:
         self.store = SampleStore.open_existing(self.root, owner)
         self.resource_binding=plan.content['resource_binding']
         parent = payload['parent']['score_id']
+        if spec.get('policy_id') == _PUBLISHED_FIT:
+            root = self.root.resolve()
+            target = Path(payload['output_root']).resolve()
+            _require(not target.is_relative_to(root) and not root.is_relative_to(target),
+                     'NEW_STAGING_REQUIRED')
+            pinned, record = _published_fit(self.store, parent, spec['success_sha256'])
+            _require(pinned == spec, 'PUBLISHED_FIT_BINDING')
+            base = f'samples/{parent}/'
+            self.files = {base + row['path']: dict(bytes=row['size_bytes'], sha256=row['sha256'])
+                          for row in record['files'] if not row['path'].startswith('views/')}
+            self.observed = {name: read_regular(self.root / name, 'published primary binding')
+                             for name in ('RUN.json', 'run_result.json', base + 'SUCCESS.json')}
+            return
         _require(spec.get('policy_id') in {'retained-print-new-performance-v1','retained-render-children-requalification-v1',
             'retained-fit-timeout-requalification-v1','retained-view-layout-requalification-v1',
             'retained-fit-failed-requalification-v1'}
@@ -507,12 +592,13 @@ class RetainedPrintRun:
 
     @property
     def reuse_return(self):
-        return self.spec['policy_id'] in {'retained-render-children-requalification-v1',
+        return self.spec['policy_id'] in {_PUBLISHED_FIT, 'retained-render-children-requalification-v1',
             'retained-fit-timeout-requalification-v1','retained-view-layout-requalification-v1',
             'retained-fit-failed-requalification-v1'}
 
     def _base(self, view):
-        base='.staging/'+self.spec['parent_id']
+        folder = 'samples/' if self.spec['policy_id'] == _PUBLISHED_FIT else '.staging/'
+        base = folder + self.spec['parent_id']
         return base if view=='full_score' else base+'/views/'+view
 
     def _read(self, relative):
@@ -530,8 +616,7 @@ class RetainedPrintRun:
         view = (source.get('view_projection') or {}).get('view_id','full_score')
         if {'view_id':view,'font_id':font_id} not in self.spec['selected_views']:
             return None
-        base = '.staging/'+self.spec['parent_id']
-        if view!='full_score':base += '/views/'+view
+        base = self._base(view)
         saved_source = json.loads(self._read(base+'/semantic.json'))
         rebind = self.spec['policy_id'] == 'retained-view-layout-requalification-v1' and saved_source != source
         if rebind:
@@ -564,7 +649,7 @@ class RetainedPrintRun:
         from .layout_recovery import _restore_render_record
         from score_data_generator.rendering.text_outline import TextOutliner
         _require(self.reuse_return, 'RETURN_REUSE_NOT_SELECTED')
-        _require(self.spec['policy_id'] != 'retained-fit-failed-requalification-v1',
+        _require(self.spec['policy_id'] not in (_PUBLISHED_FIT, 'retained-fit-failed-requalification-v1'),
             'FAILED_FIT_REQUIRES_FIT_REQUALIFICATION')
         _require(self.spec['policy_id'] != 'retained-view-layout-requalification-v1',
             'VIEW_LAYOUT_REQUIRES_FIT_REQUALIFICATION')
@@ -726,6 +811,9 @@ class RetainedPrintRun:
 
     def recheck(self):
         self.store._check_owner()
+        if self.spec['policy_id'] == _PUBLISHED_FIT:
+            _require(_published_fit(self.store, self.spec['parent_id'], self.spec['success_sha256'])[0] == self.spec,
+                     'PUBLISHED_FIT_CHANGED_DURING_REPLAY')
         for relative, before in self.observed.items():
             path = self.root.joinpath(*safe_parts(relative,'retained print file'))
             checked_regular(path)

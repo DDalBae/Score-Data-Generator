@@ -76,9 +76,150 @@ def _ratio(value):
     return Fraction(value["numerator"], value["denominator"])
 
 
+def _bar_domain(semantic, number, voice):
+    from score_data_generator.notation.register_plan import window_for
+
+    active = [h for h in semantic['harmonies'] if h['anchor']['measure_index'] == number]
+    require(len(active) == 1 and not _ratio(active[0]['anchor']['onset'])
+            and _ratio(active[0]['duration']) == _ratio(semantic['measures'][number-1]['duration']),
+            'SUSTAINED_HARMONIC_CLOCK')
+    window = window_for(semantic.get('register_plan'), voice, number)
+    require(window is not None, 'SUSTAINED_MISSING_REGISTER')
+    return active[0], window
+
+
+def _check_held_chords(semantic, selection, rows, number, voice):
+    """Rebuild the diatonic candidate set, tie owner and fresh chord at each attack."""
+    from .grammar_plan import _active, _pitch_class, _signature
+    from score_data_generator.notation.phrase_variation import held_chord
+    from score_data_generator.notation.structured_harmony import BASE_DEGREES
+
+    phrase = next(p for p in semantic['grammar_plan']['phrases']
+                  if p['voice_id'] == voice and p['start_measure'] <= number <= p['end_measure'])
+    harmony, window = _bar_domain(semantic, number, voice)
+    root = _pitch_class(harmony['root_step'], harmony['root_alter'])
+    lo, hi = window['written_min'], window['written_max']
+    staff = rows[0]['semantic_staff_id']
+    fifths = _active(semantic['state_timeline'], staff, number, Fraction(0))['key_fifths']
+    letters = 'cdefgab'
+    domain = set()
+    for degree, interval in BASE_DEGREES[harmony['quality']]:
+        step = letters[(letters.index(harmony['root_step']) + degree - 1) % 7]
+        pitch_class = _pitch_class(step, _signature(step, fifths))
+        for midi in range(lo + (root + interval - lo) % 12, hi+1, 12):
+            spelled = midi + (pitch_class - midi + 6) % 12 - 6
+            if lo <= spelled <= hi:
+                domain.add(spelled)
+    ties = {tuple(r['event_ids']): r['note_ids'] for r in semantic['relations']
+            if r['kind'] == 'tie' and r['voice_id'] == voice}
+    prior = held = None
+    history = ()
+    for event in rows:
+        if not event['notes']:
+            prior = None
+            continue
+        onset = _ratio(event['onset'])
+        leaves = {n['sounding_midi']: n['note_id'] for n in event['notes']}
+        actual = tuple(sorted(leaves))
+        if held is None:
+            held = actual[0]
+            domain.add(held)
+        require(held in leaves and len(leaves) == len(event['notes']), 'SUSTAINED_HELD_CHORD_LEAF')
+        if prior is not None:
+            require(ties.get((prior_id, event['event_id'])) == [previous_leaf, leaves[held]],
+                    'SUSTAINED_HELD_CHORD_TIE')
+            cadence = (phrase['cadence'] != 'continuation' and number == phrase['end_measure']
+                       and onset + _ratio(event['duration']) == _ratio(harmony['duration']))
+            if not cadence:
+                direction = phrase['motive_degrees'][int(onset * 4) % 4]
+                require(held_chord(selection, number, onset, domain, held, prior, direction,
+                                   preceding=history[:-1]) == actual,
+                        'SUSTAINED_HELD_CHORD_PATH')
+        history = (*history[-2:], actual)
+        prior, prior_id, previous_leaf = actual, event['event_id'], leaves[held]
+
+
+def sustained_bass_notes(source):
+    """Reconstruct a precise exception to root-only accompaniment per event.
+
+    Use the actual scale, phrase boundaries and instrument windows on the
+    wire. Ordinary basses, written inversions and the first structural
+    member in each harmony keep their existing pitch and time rules.
+    """
+    from .grammar_plan import _pitch_class
+    from score_data_generator.notation.phrase_variation import low_figure, moving_pedal
+    from score_data_generator.notation.structured_harmony import BASE_DEGREES
+    selection = source.get('score_variation')
+    if not moving_pedal(selection):
+        return {}
+    require('polyphony' in source and source['family']=='piano_grand_staff'
+            and 'pitch_motion' not in source, 'SUSTAINED_BASS_AUTHORITY')
+    tracks = [v['voice_id'] for v in source['voices'] if v['role']=='bass']
+    require(len(tracks)==1,'SUSTAINED_BASS_COUNT')
+    voice, = tracks
+    cadences = {p['end_measure'] for p in source['grammar_plan']['phrases']
+                if p['voice_id']==voice and p['cadence']!='continuation'}
+    roots = {h['anchor']['measure_index']: _pitch_class(h['bass_step'] or h['root_step'],
+        h['bass_alter'] if h['bass_step'] else h['root_alter']) for h in source['harmonies']}
+    expected = {}
+    for number, root in roots.items():
+        harmony, window = _bar_domain(source, number, voice)
+        if harmony['bass_step'] is not None:
+            continue
+        members = {(root + value) % 12 for _,value in BASE_DEGREES[harmony['quality']]}
+        pitches = [p for p in range(window['written_min'],window['written_max']+1) if p%12 in members]
+        local = sorted((e for e in source['events'] if e['voice_id']==voice
+                       and e['measure_index']==number and e['notes']),key=lambda e:_ratio(e['onset']))
+        times = tuple(_ratio(e['onset']) for e in local)
+        require(times and len(set(times))==len(times), 'SUSTAINED_BASS_CLOCK')
+        path = low_figure(selection,number,times,pitches,window['center_midi'],root,
+                          None if number in cadences else roots.get(number+1))
+        for e, at in zip(local,times,strict=True):
+            pitch = path[at]
+            require([n['sounding_midi'] for n in e['notes']]==[pitch] and pitch%12 in members
+                    and (at!=times[0] and (at!=times[-1] or number not in cadences)
+                         or pitch%12==root), 'SUSTAINED_BASS_PATH')
+            expected[e['event_id']] = pitch
+    return expected
+
+
+def _check_broken_line(semantic, selection, phrase, cells, rows, number, voice, melody_voice):
+    """Derive every legal pitch from the wire, never from a chosen path."""
+    from .grammar_plan import _pitch_class
+    from score_data_generator.notation.phrase_variation import arpeggio_motion
+    from score_data_generator.notation.structured_harmony import BASE_DEGREES
+    harmony, window = _bar_domain(semantic, number, voice)
+    root = _pitch_class(harmony['root_step'], harmony['root_alter'])
+    allowed = {(root + interval) % 12 for _, interval in BASE_DEGREES[harmony['quality']]}
+    domain = [midi for midi in range(window['written_min'], window['written_max']+1)
+              if midi % 12 in allowed]
+    from score_data_generator.notation.phrase_texture import automatic_sustained_register
+    melody = []
+    if automatic_sustained_register(selection):
+        for upper in semantic['events']:
+            if upper['voice_id'] != melody_voice or upper['measure_index'] != number or not upper['notes']:
+                continue
+            at = _ratio(upper['onset'])
+            melody.append((at, at + _ratio(upper['duration']),
+                           min(n['sounding_midi'] for n in upper['notes'])))
+        # Read actual events for an independent temporal order check before
+        # reconstructing the chosen path. A tie does not free a pitch.
+        for row in rows:
+            start = _ratio(row['onset'])
+            end = start + _ratio(row['duration'])
+            require(all(upper - note['sounding_midi'] >= 3
+                        for a,b,upper in melody if not (b <= start or end <= a)
+                        for note in row['notes']), 'SUSTAINED_TIMED_ORDER')
+    path = arpeggio_motion(selection, phrase, number, cells, domain, window['center_midi'],
+                           melody=melody)
+    actual = [(_ratio(e['onset']), tuple(n['sounding_midi'] for n in e['notes']))
+              for e in rows if e['notes']]
+    require(actual == [(t, (midi,)) for t, midi in path.items()], 'SUSTAINED_ARPEGGIO_PATH')
+
+
 def _validate_phrase_realization(semantic, plan, events, voices):
     """Reconstruct selected cells and check actual source independently of events' producer."""
-    from score_data_generator.notation.phrase_variation import resolve, planned_cells, cell_duration, rapid
+    from score_data_generator.notation.phrase_variation import resolve, planned_cells, cell_duration, rapid, pulse_rows
     from score_data_generator.contracts.json_codec import canonical_json_bytes
     grammar = semantic["grammar_plan"]["policy"]
     realized = resolve(semantic["seed"], grammar.get("phrase_variation"), controlled=semantic.get('score_variation',{}).get('policy'))
@@ -107,11 +248,15 @@ def _validate_phrase_realization(semantic, plan, events, voices):
     require(plan["windows"] == expected_windows, "POLYPHONY_V3_WINDOW_PLACEMENT")
     relations = semantic["relations"]
     expected_beams, expected_tuplets = [], []
+    controlled = semantic.get('score_variation', {}).get('policy')
+    from score_data_generator.notation.phrase_variation import sustained_clock
+    follow_line = sustained_clock(controlled)
+    pulses = pulse_rows(controlled, meter, roles)
     for role, voice in roles.items():
         for number in measures:
             target = "rhythm:tuplet_3_2" if role == "melody" and number == 1 and "rhythm:tuplet_3_2" in grammar["rhythm_targets"] else None
             cells = planned_cells(role, number, meter, plan["policy"], realized, target=target,
-                controlled=semantic.get('score_variation', {}).get('policy'))
+                controlled=controlled, rows=pulses)
             local = sorted((e for e in events if e["voice_id"] == voice and e["measure_index"] == number),
                 key=lambda e: _ratio(e["onset"]))
             expected_count = sum(len(cell[0]) for cell in cells)
@@ -134,7 +279,17 @@ def _validate_phrase_realization(semantic, plan, events, voices):
                 if durations[0][2] is not None:
                     expected_tuplets.append((members, list(durations[0][2])))
             require(cursor == Fraction(*meter), "POLYPHONY_V3_VOICE_CLOSURE")
-    actual_beams = [r["event_ids"] for r in relations if r["kind"] == "beam" and r["voice_id"] in voices]
+            if follow_line and role == 'arpeggio':
+                _check_broken_line(semantic, controlled, realized, cells, local, number, voice, roles['melody'])
+            if (follow_line and role == 'melody' and plan['policy']['partial_ties']
+                    and 'state_context' not in grammar):
+                _check_held_chords(semantic, controlled, local, number, voice)
+    # Reconstruct supplementary runs from the actual time line first. Only
+    # those proven IDs are outside the exact cell-allocated beam contract.
+    from .accompaniment_patterns import ordinary_beam_ids
+    supplemental = ordinary_beam_ids(semantic)
+    actual_beams = [r["event_ids"] for r in relations if r["kind"] == "beam"
+                    and r["voice_id"] in voices and r["relation_id"] not in supplemental]
     actual_tuplets = [(r["event_ids"], r["ratio"]) for r in relations if r["kind"] == "tuplet" and r["voice_id"] in voices]
     require(sorted(actual_beams) == sorted(expected_beams) and sorted(actual_tuplets) == sorted(expected_tuplets),
         "POLYPHONY_V3_PLANNED_RELATION_MEMBERSHIP")

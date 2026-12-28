@@ -112,10 +112,23 @@ def _chain_join(record):
         if k in _OWNER_ATTRIBUTES}, 'ADAPTIVE_GAP_OWNER_TERMINAL')
 
 
-def _motion(row, system, source, piano):
+class _MotionIndex:
+    """Indexes local to the validation of a bundle during independent replay."""
+
+    def __init__(self, source, piano):
+        self.source = source
+        self.printed = printed_tables(source)
+        self.heads = {row['id']: row for row in piano['heads']}
+        self.stems = {row['id']: row for row in piano['stems']}
+        self.beams = {row['id']: row for row in piano['beams']}
+        self.obstacles = {row['id']: row for row in piano['obstacles']}
+
+
+def _motion(row, system, index):
     """Derive staff motion from musical owners, never a semantic-staff guess."""
     owner, record, role = row['source_owner'], row['evidence'], row['role']
-    events, notes, relations, printed_staves, auxiliary = printed_tables(source)
+    source = index.source
+    events, notes, relations, printed_staves, auxiliary = index.printed
     refs = {_identity(r) for r in record['ownership_chain']}
     require(owner.get('system_id') == row['system_id'] and record['source_owner'] == owner,
         'ADAPTIVE_GAP_SOURCE_SYSTEM')
@@ -126,8 +139,7 @@ def _motion(row, system, source, piano):
         return int(host == system['lower_staff_id'])
     def ordinary(staff):
         return {'kind': 'translate', 'weight': weight(staff)}
-    beams = {r['id']: r for r in piano['beams']}; stems = {r['id']: r for r in piano['stems']}
-    heads = {r['id']: r for r in piano['heads']}
+    beams, stems, heads = index.beams, index.stems, index.heads
     if row['id'] in beams:
         group = beams[row['id']]['group_id']
         require(role == 'beam' and owner == {'group_id': group, 'system_id': row['system_id']}
@@ -217,6 +229,23 @@ def _motion(row, system, source, piano):
         return ordinary(events[group['event_id']]['display_staff_id'])
     if 'event_id' in owner:
         event = events.get(owner['event_id'])
+        if _carrier(record, 'ledgerLines') is not None:
+            chain = record['ownership_chain']
+            # A line for a displaced rest has a rest ancestor instead of
+            # note references. Replay both the literal nesting and glyph join.
+            obstacle = index.obstacles.get(row['id'])
+            glyph = index.obstacles.get(obstacle.get('rest_glyph_id')) if obstacle else None
+            require(role == 'rest' and event is not None and event['kind'] in {'rest', 'mrest'}
+                and not event['notes'] and 'note_id' not in owner and len(chain) >= 3
+                and 'ledgerLines' in _classes(chain[-2]) and _carrier(record, 'lineDash') is None
+                and _classes(chain[-3]) & {'rest', 'mRest'} and _identity(chain[-3]) == event['event_id']
+                and obstacle and glyph and obstacle['id'] != glyph['id']
+                and glyph['kind'] == obstacle['kind'] == 'rest'
+                and glyph['system_id'] == obstacle['system_id'] == row['system_id']
+                and len(record['vector_components']) == 1
+                and record['vector_components'][0]['kind'] == 'bounded_path_stroke',
+                'ADAPTIVE_GAP_REST_LEDGER')
+
         require(event is not None and role in {'note', 'chord', 'rest', 'mRest', 'accid', 'dots', 'flag', 'stem', 'artic'}
             and owner.get('voice_id') == event['voice_id'], 'ADAPTIVE_GAP_EVENT_OWNER')
         identity = owner.get('note_id', event['event_id'])
@@ -389,6 +418,7 @@ def _bundle(bundle, source, engraving, visual, objects, text, *, final):
     rows = _index(bundle['primitives'], 'id', 'PRIMITIVES')
     require(rows.keys() == objects.keys() | text.keys(), 'ADAPTIVE_GAP_COMPLETE_PRIMITIVES')
     systems = _index(bundle['systems'], 'system_id', 'SYSTEMS')
+    motion_index = _MotionIndex(source, hard)
     for identity, row in rows.items():
         require(row['system_id'] in systems, 'ADAPTIVE_GAP_PRIMITIVE_SYSTEM')
         record = row['evidence']; system = systems[row['system_id']]
@@ -397,7 +427,7 @@ def _bundle(bundle, source, engraving, visual, objects, text, *, final):
         require(native is not None and _identity(native) == system['native_system_id'], 'ADAPTIVE_GAP_NATIVE_SYSTEM')
         piano_clearance._record_join(identity, record, visual,
             obj=objects.get(identity) if final else None, region=text.get(identity) if final else None)
-        require(record['role'] == row['role'] and _same(row['motion'], _motion(row, system, source, bundle['piano_inventory'])),
+        require(record['role'] == row['role'] and _same(row['motion'], _motion(row, system, motion_index)),
             'ADAPTIVE_GAP_SOURCE_MOTION')
         pieces = pieces_from_evidence(record, strip_width_px=system['s'] / 4)
         require(_same(pieces, row['pieces']), 'ADAPTIVE_GAP_LITERAL_PIECES')

@@ -83,40 +83,46 @@ def metric_groups(meter):
     raise ValueError('TONAL_GRAMMAR_METRIC_SCOPE')
 
 
-def _harmonic_clock(selection, count, groups):
-    """Sample dwell and motion episodes on absolute bars, before phrase locks.
+def harmonic_pace(count, grade, *, pick):
+    """One harmonic rate over a run of real bars, regardless of form cuts.
 
-    A slot is one bar or two positive intervals separated by a real beat
-    group. The next episode starts when this one ends, never at a section
-    marker. Dialogue and two-interval cadences impose local reservations on
-    the resulting stream without resetting its phase.
+    Its unit of choice is a length, then a rate. A voice with a separate
+    authority (roll, held root or boundary) reserves its attacks afterwards.
+    Callers supply their existing, addressed selection laws and metric cuts.
     """
-    from .rule_sampling import address
-    from .selection_law import draw, laws_for, mode_for
-    cuts = tuple(sum(groups[:i], Fraction()) for i in range(1, len(groups)))
-    rows = []
-    grade = int(selection['difficulty'][1])
+    result = []
     previous = None
-    while len(rows) < count:
-        start = len(rows) + 1
-        law, = laws_for(mode_for(selection), selection['root_seed'], 'harmonic_clock', (start,))
+    while len(result) < count:
+        start = len(result) + 1
         durations = tuple(range(1, min(5, count-start+1) + 1))
-        span = draw(law, address(selection, 'harmony', 'dwell', start), durations,
-                    costs=[abs(n-3) for n in durations])
-        # Free selection treats one distinct rate per episode as a unit.
-        # A moving span uses its own metric cut in each affected bar.
+        span = pick(start, 'dwell', durations, [abs(n-3) for n in durations])
         rates = ('broad', 'accelerate', 'relax', 'moving') if span > 1 else ('broad','moving')
-        rate = draw(law, address(selection, 'harmony', 'pace', start), rates,
-                    costs=[3*int(r==previous) + abs(grade - {'broad':1,'moving':5}.get(r,3))
-                           for r in rates])
+        rate = pick(start, 'pace', rates, [
+            3*int(r==previous) + abs(grade - {'broad':1,'moving':5}.get(r,3))
+            for r in rates])
         previous = rate
         for local in range(span):
             active = (rate == 'moving' or rate == 'accelerate' and 2*local >= span
                       or rate == 'relax' and 2*local < span)
-            cut = draw(law, address(selection, 'harmony', 'metric_cut', start+local), cuts,
-                       costs=[abs(2*i-len(groups)) for i in range(1, len(groups))])
-            rows.append((active, cut))
-    return rows
+            result.append((start, active))
+    return tuple(result)
+
+
+def _harmonic_clock(selection, count, groups):
+    """Keep the exact split and cut addresses of the tonal score."""
+    from .rule_sampling import address
+    from .selection_law import draw, laws_for, mode_for
+    cuts = tuple(sum(groups[:i], Fraction()) for i in range(1, len(groups)))
+    laws = {}
+    def pick(start, stage, choices, costs):
+        if start not in laws:
+            laws[start], = laws_for(mode_for(selection), selection['root_seed'],
+                                     'harmonic_clock', (start,))
+        return draw(laws[start], address(selection,'harmony',stage,start), choices,costs=costs)
+    pace = harmonic_pace(count, int(selection['difficulty'][1]), pick=pick)
+    costs = [abs(2*i-len(groups)) for i in range(1, len(groups))]
+    return [(active, draw(laws[start], address(selection, 'harmony', 'metric_cut', m),
+                          cuts, costs=costs)) for m,(start,active) in enumerate(pace,1)]
 
 
 def _reachable_goals(purpose, final, count, previous, transitions):
@@ -227,13 +233,19 @@ def functional_plan(selection, sections, count, meter, voices=(), *, development
     intervals, cadences = [], []
     from .music_development import evolving, flexible_boundaries
     adaptive = flexible_boundaries(selection)
+    outline = (selection['sampling'].get('variety') or {}).get('form_scope') == 'outline'
     clock = _harmonic_clock(selection, count, groups) if evolving(selection) else None
     previous_motions = []
     overlap = False
     for index, section in enumerate(sections):
         purpose=development['sections'][index] if development else None
         first, length = section['start_measure'], section['measure_count']
-        if adaptive:
+        # A drawn formal outline requires a tonic close, but need not end
+        # on V-I with a tonic soprano. First allocate the real time grid.
+        open_close = (outline and index == len(sections)-1 and purpose is not None
+                      and purpose['purpose'] == 'closure')
+        kind = None
+        if adaptive or open_close:
             law, = laws_for(mode_for(selection), selection['root_seed'], 'tonal_span', (section['section_id'],))
         join = 'cadence'
         if clock and index + 1 < len(sections):
@@ -246,7 +258,7 @@ def functional_plan(selection, sections, count, meter, voices=(), *, development
             moving = purpose['purpose'] in ('development','transition','introduction','climax')
             join = draw(law, address(selection,'harmony','join',section['section_id']), joins,
                         costs=[5*int((j=='cadence') == moving) + 2*int(j=='overlap') for j in joins])
-        if adaptive and not clock:
+        if adaptive and not clock and not open_close:
             # Decide the goal before allocating its approach. A reply leaves
             # the dominant open, a return can turn back or delay resolution.
             name = purpose['purpose']
@@ -300,7 +312,7 @@ def functional_plan(selection, sections, count, meter, voices=(), *, development
             starts = (Fraction(0), cut) if split else (Fraction(0),)
             for a, b in zip(starts, (*starts[1:], Fraction(*meter))):
                 grid.append((bar, a, b-a))
-        if not adaptive:
+        if not adaptive and not open_close:
             kind = choose(address(selection, 'harmony', 'cadence', section['section_id']),
                 ('PAC', 'IAC') if index == len(sections)-1 else CADENCES,
                 weights=(4, 1) if index == len(sections)-1 else (2, 2, 4, 2, 1))
@@ -308,7 +320,7 @@ def functional_plan(selection, sections, count, meter, voices=(), *, development
         if clock and join != 'cadence':
             kind = None
             terminal = ()
-        elif clock:
+        elif clock or open_close:
             final = index == len(sections)-1
             def reachable():
                 return _reachable_goals(purpose['purpose'], final, len(grid)-int(overlap),
@@ -338,7 +350,7 @@ def functional_plan(selection, sections, count, meter, voices=(), *, development
         # phrase's already selected goal; no last-minute progression overwrite.
         def next_degree_for_span(position, legal, prior):
             key = address(selection,'harmony','functional_degree',section['section_id'],position)
-            if not adaptive:
+            if not adaptive and not open_close:
                 return choose(key, legal, costs=[3*(d==prior) for d in legal])
             # Prefer a retained chord member across a quick change. In free
             # episodes every suffix-feasible next function is equally likely.
@@ -412,9 +424,10 @@ def functional_plan(selection, sections, count, meter, voices=(), *, development
             # Keep an already compatible preference and the harmonic plan;
             # resolve only this competing automatic intent before any events.
             feasible = [pair for pair in possible if pair[1]['measure_index'] != roll]
-            if not feasible:
-                raise ValueError('NO_FEASIBLE_DOMAIN:prepared_suspension_roll_attack')
-            a,b=choose(address(selection,'harmony','prepared_suspension'),feasible)
+            if feasible:
+                a,b=choose(address(selection,'harmony','prepared_suspension'),feasible)
+            # A unique preparation owns its tied arrival. In this case the
+            # movable roll is placed on a fresh beat by rule_music.plan.
         suspensions.append(dict(voice_id=primary,from_measure=a['measure_index'],
             from_harmony=a['harmony_ref'],to_harmony=b['harmony_ref']))
     result=dict(policy_id=POLICY, style=style, intervals=intervals, cadences=cadences,suspensions=suspensions)
@@ -582,7 +595,76 @@ def harmony_policy(theory, music, *, display, development=False):
         display=display, suffix_convention='letters', slash_bass=False))
 
 
-def voicing_policy(harmony, voices, ranges, *, algorithm=None, voice_ranges=None, development=None, form=None, theory=None, role_plan=None, joint=False):
+def mobile_support(row):
+    """Can an inner lane choose chord degrees without a reserved attack?"""
+    return row['phrase_role'] in ('lead', 'counterline', 'moving_inner')
+
+
+def _support_lines(role_plan, voices, events):
+    """Resolve movement on the actual chord clock, including quiet responses.
+
+    A delayed pair or a coverage entry needs a choice of *degrees* too.
+    Pinning both inner voices to motivic background notes can make the
+    third of a triad impossible even with several registered attacks.
+    Preserve the other lane's stable tone when a player already moves.
+    """
+    from .music_development import interlocking
+    from .phrase_flow import PAIR_ENTRIES
+    parts = [v for v, role in voices if role == 'support']
+    if not role_plan or len(parts) < 2:
+        return set()
+    bars = {(b['voice_id'], b['measure_index']):b for b in role_plan['bars']}
+    flexible = interlocking(role_plan)
+    groups = metric_groups(role_plan['meter']) if flexible else ()
+    active = set()
+    for h in events:
+        m, ref = h['measure_index'], h['event_id']
+        available = []
+        for v in parts:
+            row = bars[v, m]
+            if mobile_support(row):
+                active.add((v, ref))
+            if not flexible or row['activity'] == 'silence':
+                continue
+            entries = row['development'].get('entry_plan', ())
+            if entries and entries[0] == 'sustain':
+                continue
+            t = Fraction(*h['onset'])
+            end = t + Fraction(*h['duration'])
+            if any(mode in (*PAIR_ENTRIES, 'cover') and t <= sum(groups[:j], Fraction()) < end
+                   for j, mode in enumerate(entries)):
+                active.add((v, ref))
+            available.append(v)
+        if available and not any((v, ref) in active for v in available):
+            # Choose a non-held background part only when no other inner
+            # attack has a degree choice at this harmonic interval.
+            v = min(available, key=lambda v: (
+                bars[v, m]['phrase_role'] == 'held_inner',
+                -sum(bars[v, m]['development'].get('pulse_contour', ()))))
+            active.add((v, ref))
+    return active
+
+
+def _background_domain(allowed, tones, h, theory, music, span, bass_spans):
+    """Check the automatic singleton before reserving a background degree.
+
+    A role need not belong to the lowest or highest instrument. An octave
+    offered in the automatic bass's full concert domain is a lower bound.
+    The timed register and voice graph must still satisfy all actual notes.
+    """
+    if not bass_spans or not h.get('bass') or h['bass']['degree'] != 1:
+        return allowed
+    from .advanced_tonality import key_context, active_key
+    fifths, mode, minor = active_key(*key_context(theory or {}, music), h['measure_index'])
+    tonic = (4*fifths + (5 if mode=='minor' else 0)) % 7
+    root = scale_spell(tonic + h['root_degree'] - 1, fifths, mode, minor)[0] + h['root_alter']
+    floor = max(low + (root-low) % 12 for low,_ in bass_spans)
+    lo,hi = span
+    lo = max(lo, floor+1)
+    return [d for d in allowed if lo + (root+tones[d]-lo) % 12 <= hi]
+
+
+def voicing_policy(harmony, voices, ranges, *, algorithm=None, voice_ranges=None, development=None, form=None, theory=None, role_plan=None, joint=False, auto_context=None):
     """Plan independent ordered accompaniment lanes before pitch selection.
 
     Three upper tones plus the separate structural bass. In a seventh chord
@@ -595,6 +677,11 @@ def voicing_policy(harmony, voices, ranges, *, algorithm=None, voice_ranges=None
     if theory is not None:
         from .constrained_voicing import ADVANCED_ALGORITHM,STRICT_ALGORITHM
         algorithm=STRICT_ALGORITHM if theory['style']=='strict-four-part-v1' else ADVANCED_ALGORITHM
+    applied_targets = {r['advanced']['target_harmony']: r['harmony_ref']
+                       for r in (theory or {}).get('intervals', ())
+                       if r.get('advanced', {}).get('kind') in ('applied_V', 'applied_V7')}
+    moving_lines = _support_lines(role_plan, voices, harmony['events']) if development else set()
+    bass_spans = [voice_ranges[v] for v,role in voices if role=='bass' and v in (voice_ranges or {})]
     slots=[]
     for voice_index,(voice,role) in enumerate(voices):
         if role in (('bass','rhythm') if strict else ('melody','bass','rhythm')):
@@ -618,17 +705,31 @@ def voicing_policy(harmony, voices, ranges, *, algorithm=None, voice_ranges=None
             if development and role=='support' and sum(r=='support' for _,r in voices)>1:
                 section=next(s for s in form['sections'] if s['start_measure']<=h['measure_index']<s['start_measure']+s['measure_count'])
                 purpose=next(p for p in development['sections'] if p['section_id']==section['section_id'])
-                moving_role = (role_plan is not None and next(b['phrase_role'] for b in role_plan['bars']
-                    if b['voice_id']==voice and b['measure_index']==h['measure_index']) in ('lead','counterline','moving_inner'))
+                moving_role = (voice, h['event_id']) in moving_lines
                 if purpose['lead_voice']!=voice and not moving_role:
                     # Background lanes realize a declared consonant degree,
                     # while the responding lead owns the full chord domain.
                     # Do this before the finite pitch graph, never prune states.
                     allowed=[d for d in options if d!=7 and not (
                         h['root_degree']==5 and d==3 or h['root_degree']==7 and d==1)]
+                    if (joint and not strict and auto_context is not None
+                            and voice in (voice_ranges or {})):
+                        allowed = _background_domain(allowed, tones, h, theory, auto_context,
+                                                     voice_ranges[voice], bass_spans)
+                        if not allowed:
+                            raise ValueError('NO_FEASIBLE_DOMAIN:background_above_bass')
                     material=form['motives']['develop_'+section['section_id']]
                     ordinal=h['measure_index']-section['start_measure']
                     options=[allowed[(material[ordinal%len(material)]+voice_index)%len(allowed)]]
+                    # The third of an applied dominant is the leading
+                    # tone of its declared destination. Do not reserve
+                    # another unrelated singleton for the same support.
+                    # The graph still requires a spelled rising step at
+                    # the actual attack, within the selected register.
+                    if (joint and not strict and slots and slots[-1]['voice_id']==voice
+                            and slots[-1]['harmony_ref']==applied_targets.get(h['event_id'])
+                            and slots[-1]['degree_options']==[3] and 1 in tones):
+                        options=[1]
             lanes=['lane_'+str(i+1) for i in range(len(degrees))]
             if len(degrees)==2:lanes=['lane_1','lane_3']
             if strict:lanes=['T','A'] if role=='broken_chord' else ['S']
@@ -785,9 +886,20 @@ def melody_domains(rows, theory):
     return tuple(domains)
 
 
+def interior_step(previous, current):
+    return previous is not None and 1 <= abs(current[0] - previous[0]) <= 7
+
+
 def melody_edge(previous, current, before, row, ancestor=None):
     """No widening, clipping or fallback: invalid edges are absent."""
+    if 'register_contact' in row and current[0] > row['register_contact']:
+        return None
     if previous is not None:
+        if ('surface_direction' in row
+                and not 1 <= row['surface_direction'] * (current[0] - previous[0]) <= 7):
+            return None
+        if row.get('move_inside_chord') and not interior_step(previous, current):
+            return None
         if 'material_step' in row and current[0]-previous[0]!=row['material_step']:
             return None
         if 'connected_span' in row and abs(current[0]-previous[0]) > row['connected_span']:
@@ -830,6 +942,8 @@ def melody_edge(previous, current, before, row, ancestor=None):
         motion=2*abs(current[0]-previous[0])+3*abs(current[1]-previous[1])+6*(current==previous)
     else:
         motion=0
+    if 'exposed_register_cost' in row:
+        motion += row['exposed_register_cost'][current[0] - row['low']]
     # The motif is a contour/degree preference in this explicit new owner;
     # historical sectional-form exact motif realization is unchanged.
     target=row['target']
@@ -909,6 +1023,9 @@ def _connect_motion(rows, selection, voice):
     from .selection_law import draw, laws_for, mode_for
     if not mobile_register(selection):
         return
+    from .surface_motion import reserve_reply_motion
+    domains = melody_domains(rows, selection['theory'])
+    reserve_reply_motion(rows, domains, selection, voice)
     phrases = {}
     for i in range(1, len(rows)):
         a, b = rows[i-1:i+1]
@@ -926,11 +1043,63 @@ def _connect_motion(rows, selection, voice):
                         (4, 5, 7, None), costs=(0, 0, 2, 3))
         if distance is None:
             continue
-        proposed = rows.copy()
-        for j in indices:
-            proposed[j] = dict(rows[j], connected_span=distance)
-        if melody_reachable(proposed, selection['theory']):
-            rows[:] = proposed
+        # A proposed span is a style choice. Keep it if possible. If a
+        # developing reply would be trapped, try the next connected span
+        # before leaving the section open. No stated pitch limit changes.
+        for span in (4, 5, 7):
+            if span < distance:
+                continue
+            proposed = rows.copy()
+            for j in indices:
+                proposed[j] = dict(rows[j], connected_span=span)
+            if reachable_lanes(proposed, domains):
+                rows[:] = proposed
+                break
+            if not any(rows[j].get('reply_departure') for j in indices):
+                break
+
+
+def _surface_jobs(selection, voice, sid):
+    """Draw an approach intent independently of the order of melody events.
+
+    An optional dissonance still needs both adjacent attacks, the correct
+    metric phase, room in the harmony, and a path through later obligations.
+    Explicit compulsory types are allocated separately and always first.
+    """
+    from .music_development import evolving, movable_phrases, section_arrival
+    from .rule_sampling import address
+    from .selection_law import draw, laws_for, mode_for
+    policy = selection['policy']
+    common = ('passing', 'neighbor', 'anticipation')
+    family = policy['sampling']['logical_family']
+    mobile = evolving(selection) and family != 'fretted_guitar'
+    if not (mobile or movable_phrases(selection)):
+        return common
+    law, = laws_for(mode_for(selection), policy['root_seed'], 'tonal_span', (sid,))
+    goal = section_arrival(selection['theory'], sid)
+    types = common
+    costs = [1, int(goal != 'PAC'), 2 * int(goal != 'HC')]
+    if mobile and policy['difficulty'] in ('D3', 'D4', 'D5'):
+        types += ('appoggiatura', 'escape')
+        costs.extend([1 + int(goal == 'HC'), 1 + int(goal == 'PAC')])
+    preferred = draw(law, address(policy,'pitch','surface_intent',voice,sid),
+                     (*types, None), costs=(*costs, 2))
+    if preferred is None:
+        return ()
+    if not mobile:
+        return (preferred, *(k for k in common if k != preferred))
+    # A turn does not prescribe every other decoration. Draw the amount of
+    # optional surface separately from its identity. Fixed theory jobs remain
+    # exact and occupy the interval before any of these soft intentions.
+    grade = int(policy['difficulty'][1])
+    sizes = tuple(range(1, min(3, (grade+1)//2)+1))
+    n = draw(law, address(policy, 'pitch', 'surface_budget', voice, sid), sizes,
+             costs=[2*abs(grade-2*k) for k in sizes])
+    jobs = [preferred]
+    for j in range(1,n):
+        available = tuple(k for k in common if k not in jobs)
+        jobs.append(draw(law, address(policy, 'pitch', 'continuation', voice, sid, j), available))
+    return tuple(jobs)
 
 
 def reserve_nonchords(rows, selection, meter, voice):
@@ -948,23 +1117,10 @@ def reserve_nonchords(rows, selection, meter, voice):
     from .musical_variety import selected as varied_selected
     jobs=[(kind,None) for kind in (*required,'passing','neighbor','anticipation')]
     if varied_selected(selection):
-        from .music_development import movable_phrases
         jobs=[(kind,None) for kind in required]
         for s in selection['sections']:
-            optional = ('passing','neighbor','anticipation')
             sid = s['section_id']
-            if movable_phrases(selection):
-                from .selection_law import draw, laws_for, mode_for
-                policy = selection['policy']
-                law, = laws_for(mode_for(selection), policy['root_seed'], 'tonal_span', (sid,))
-                from .music_development import section_arrival
-                goal = section_arrival(selection['theory'], sid)
-                # Do not give the first weak beat to a passing tone on every
-                # phrase. Reserve an approach only after exact reachability.
-                preferred = draw(law, address(policy,'pitch','surface_intent',voice,sid),
-                    (*optional, None), costs=(1, int(goal != 'PAC'), 2 * int(goal != 'HC'), 2))
-                optional = () if preferred is None else (preferred, *(k for k in optional if k != preferred))
-            jobs.extend((kind,sid) for kind in optional)
+            jobs.extend((kind,sid) for kind in _surface_jobs(selection, voice, sid))
         if any(row.get('phrase_surface') for row in rows):
             jobs.insert(len(required), ('phrase_surface', None))
     for kind,section in jobs:
@@ -1052,8 +1208,17 @@ def melody_reachable(rows,theory):
     obligatory resolution is impossible. Keep the complete future obligation.
     These are the existing graph's bounds, never a beam or a relaxed fallback.
     """
+    return reachable_lanes(rows, melody_domains(rows,theory))
+
+
+def reachable_lanes(rows, domains, *, edges=None, heights=None):
+    """Decide existence, optionally retaining the exact signed adjacency.
+
+    Each tone/approach has two bit positions for pending theme directions.
+    These bitsets describe connectivity only. Probabilities and distinct
+    musical histories belong to the subsequent complete-path draw.
+    """
     from .functional_dialogue import contour_memory
-    domains=melody_domains(rows,theory)
     if len(rows)>1024:raise ValueError('TONAL_MELODY_LAYER_BOUND')
     # This pass answers existence only. Identical harmonic states have the
     # same legal outgoing edges. Two reachable theme directions can therefore
@@ -1062,7 +1227,11 @@ def melody_reachable(rows,theory):
     states={():3};checks=total=0
     for index,(row,domain) in enumerate(zip(rows,domains,strict=True)):
         following={}
-        for state,directions in states.items():
+        if edges is not None:
+            ordinary = [0] * (2 * len(states))
+            moving = [0] * len(ordinary)
+            positions = {}
+        for source,(state,directions) in enumerate(states.items()):
             for current in domain:
                 checks+=1
                 if checks>8388608:raise ValueError('TONAL_TRANSITION_BOUND')
@@ -1072,11 +1241,13 @@ def melody_reachable(rows,theory):
                     reachable=directions
                     if 'contour_operation' in row:
                         reachable=0
+                        routes = [0,0]
                         for sign,bit in ((-1,1),(1,2)):
                             if directions & bit:
                                 memory=contour_memory((sign,),previous,current,row)
                                 if memory is not None:
-                                    reachable |= 3 if not memory else 1 if memory[0]<0 else 2
+                                    routes[bit-1] = 3 if not memory else 1 if memory[0]<0 else 2
+                                    reachable |= routes[bit-1]
                     if reachable:
                         # Only these four pending resolutions ever consult the
                         # approach pitch in melody_edge on the following row.
@@ -1084,9 +1255,22 @@ def melody_reachable(rows,theory):
                             'passing','neighbor','appoggiatura','escape') else None
                         key=current,approach
                         following[key]=following.get(key,0) | reachable
+                        if edges is not None:
+                            offset = positions.setdefault(key, 2 * len(positions))
+                            step = interior_step(previous, current)
+                            for slot,bit in enumerate((1,2)):
+                                if directions & bit:
+                                    result = routes[slot] if 'contour_operation' in row else bit
+                                    ordinary[2*source+slot] |= result << offset
+                                    if step:
+                                        moving[2*source+slot] |= result << offset
         if not following:return False
         total+=len(following)
         if len(following)>64 or total>65536:raise ValueError('TONAL_MELODY_FINITE_GRAPH_BOUND')
+        if edges is not None:
+            edges.append((ordinary, moving))
+        if heights is not None:
+            heights.append(tuple(note[0] for note, _ in following))
         states=following
     return True
 

@@ -81,8 +81,13 @@ class PageLayout:
     tab_rest_placement: TabRestPlacement | None = None
     sustain_notation: SustainNotation | None = None
     staffed_chord_symbols: bool | None = None
+    staff_clefs: str | None = None
 
     def validate(self):
+        if self.staff_clefs is not None:
+            from score_data_generator.notation.register_reading import STAFF_CLEFS
+            if self.staff_clefs != STAFF_CLEFS:
+                raise ValueError('STAFF_CLEF_POLICY')
         if self.staffed_chord_symbols is not None and self.staffed_chord_symbols is not True:
             raise ValueError("STAFFED_CHORD_SYMBOLS_SELECTION")
         if self.sustain_notation is not None:
@@ -247,6 +252,8 @@ class PageLayout:
     def as_mapping(self):
         self.validate()
         value = asdict(self)
+        if self.staff_clefs is None:
+            value.pop('staff_clefs')
         if self.staffed_chord_symbols is None:
             value.pop('staffed_chord_symbols')
         if self.sustain_notation is None:value.pop('sustain_notation')

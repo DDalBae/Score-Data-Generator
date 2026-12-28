@@ -155,9 +155,9 @@ def _validate_point_objects(semantic, visual, alignment, controls, owners, rows)
                 and all(type(v) in (int, float) and isfinite(v) for v in actual)
                 and all(abs(a - b) <= 1e-6 for a, b in zip(actual, envelope)),
                 "EXPRESSION_POINT_FRAGMENT_ENVELOPE")
-    point_classes = {_point_class(kind, value, placement) for kind, value in (("dynamic", "p"), ("dynamic", "mf"), ("dynamic", "f"),
-        ("articulation", "staccato"), ("articulation", "tenuto"), ("articulation", "accent"))
-        for placement in ("above", "below")}
+    from score_data_generator.notation.expression_plan import POINT_TARGETS
+    point_classes = {_point_class(*target.split(':'), placement) for target in POINT_TARGETS
+                     for placement in ("above", "below")}
     if (semantic.get("tempo_timeline") or {}).get("policy_id") == "anchored-tempo-curve-v2":
         # check_source already binds the exact hold controls. Include their
         # actual primitive classes so extra, unowned fermatas also fail closed.
@@ -169,8 +169,18 @@ def _validate_point_objects(semantic, visual, alignment, controls, owners, rows)
         point_classes.add(_point_class('breath', 'comma', 'above'))
     from score_data_generator.notation.expression_plan import RESOURCE_CONTEXT, RESOURCE_POINTS
     if (semantic.get('musical_notation') or {}).get('expression_plan', {}).get('policy_id') == RESOURCE_CONTEXT:
+        # Family-specific marks are not aliases of ordinary articulations.
+        # Only registered point forms can enter the common inventory.
+        from score_data_generator.contracts.visual_ontology import GLYPHS
+        from .instrument_techniques import validate_expression_bows
+        known = frozenset(GLYPHS.values())
+        require(all(key in known for obj in objects.values()
+                    if (key := obj.get('class_key', '')).startswith('articulation_')),
+                'EXPRESSION_UNREQUESTED_POINT_OBJECT')
+        validate_expression_bows(semantic, visual, alignment, by_shape, links)
         point_classes.update(_point_class(*target.split(':'), place)
-            for target in RESOURCE_POINTS for place in ('above','below'))
+            for target in RESOURCE_POINTS if control_spec(*target.split(':')).common_request
+            for place in ('above','below'))
     span_shapes=set()
     if 'occurrence_plan' in (semantic.get('musical_notation') or {}):
         # Explicit occurrences retain their separate actual glyph/form owner.
@@ -194,9 +204,16 @@ def _validate_point_objects(semantic, visual, alignment, controls, owners, rows)
 
 
 def _point_class(kind, value, placement):
-    if kind == "fermata" and value == "normal":
-        return "fermata_" + placement
-    return kind + "_" + value + ("_" + placement if kind == "articulation" else "")
+    # MEI tokens are not visual classes. In particular, stacciss is the
+    # wedge pair E4A8/9. Derive the expected key from the source selection
+    # and common contracts without consulting the producer's object label.
+    from score_data_generator.contracts.visual_ontology import GLYPHS
+    spec = control_spec(kind, value)
+    require(spec.common_request and spec.min_events == spec.max_events == 1
+            and placement in ("above", "below"), "EXPRESSION_POINT_CLASS_SCOPE")
+    glyphs = spec.glyphs(placement)
+    require(len(glyphs) == 1 and glyphs[0] in GLYPHS, "EXPRESSION_POINT_CLASS_GLYPH")
+    return GLYPHS[glyphs[0]]
 
 
 def _without_geometry(value):

@@ -5,6 +5,8 @@ It is deliberately not an optimality claim. Hard feasibility is a caller input;
 zero-weight or impossible options never enter the draw. All music addresses
 exclude layout, font, capture, iteration order and process-local state.
 """
+from contextlib import contextmanager
+from contextvars import ContextVar
 from fractions import Fraction
 from hashlib import sha256
 import json
@@ -68,6 +70,44 @@ def address(selection, axis, *parts):
         [a.get('advanced_harmony')] if s['policy_id'] in (VARIED_POLICY, PHRASE_POLICY, ROLE_POLICY, FUNCTIONAL_POLICY) and axis == 'harmony' else [])
 
 
+_DECISION = ContextVar('musical_decision_observer', default=None)
+
+
+@contextmanager
+def observe_choices(callback):
+    """Optional inspection of local draws, separate from graph path counts.
+
+    A validator can ask for the very same decision more than once. The token
+    identifies its ordered domain, address and masses (including duplicates).
+    It never participates in the draw or in an ID. No mutable values escape.
+    """
+    if not callable(callback):
+        raise TypeError('RULE_SAMPLING_OBSERVER')
+    token = _DECISION.set(callback)
+    try:
+        yield
+    finally:
+        _DECISION.reset(token)
+
+
+def _publish_draw(address_, candidates, masses, index, law):
+    # Purely observational. Use the actual integer masses after quantization.
+    # Repeated aliases are distinct tickets but a single musical outcome.
+    combined = {}
+    for item, mass in zip(candidates, masses, strict=True):
+        key = repr(item)
+        combined[key] = combined.get(key, 0) + mass
+    positive = [m for m in combined.values() if m]
+    token = sha256(repr((address_, candidates, tuple(masses), law)).encode()).hexdigest()
+    parts = address_ if isinstance(address_, (list, tuple)) else (address_,)
+    axis = next((part for part in parts if isinstance(part, str) and part in AXES), None)
+    if axis is None:
+        axis = next((part for part in parts[1:] if isinstance(part, str)), 'other')
+    _DECISION.get()(dict(token=token, axis=axis, law=law, candidates=len(candidates),
+        distinct=len(combined), supported=len(positive), picked=index,
+        effective_milli=1000 * sum(positive)**2 // sum(v*v for v in positive)))
+
+
 def integer(address_, upper):
     """Unbiased bounded integer from a fresh, stable address (not an RNG stream)."""
     if type(upper) is not int or not 1 <= upper <= 2**4096:
@@ -85,7 +125,7 @@ def integer(address_, upper):
     raise ValueError('SEARCH_BUDGET_EXHAUSTED:addressed_integer')
 
 
-def choose(address_, candidates, *, weights=None, costs=None):
+def choose(address_, candidates, *, weights=None, costs=None, law=None):
     """The caller's finite legal domain must have a canonical, stable order."""
     candidates = tuple(candidates)
     if not candidates:
@@ -95,7 +135,10 @@ def choose(address_, candidates, *, weights=None, costs=None):
     # Unit masses have denominator one. Keep the identical draw address,
     # upper bound and cumulative order, including repeated candidates.
     if weights is None and costs is None:
-        return candidates[integer(address_, len(candidates))]
+        picked = integer(address_, len(candidates))
+        if _DECISION.get() is not None:
+            _publish_draw(address_, candidates, (1,) * len(candidates), picked, law or 'unit')
+        return candidates[picked]
     weights = tuple(weights) if weights is not None else (1,) * len(candidates)
     costs = tuple(costs) if costs is not None else (0,) * len(candidates)
     if len(weights) != len(candidates) or len(costs) != len(candidates):
@@ -112,9 +155,11 @@ def choose(address_, candidates, *, weights=None, costs=None):
     if not total:
         raise ValueError('NO_FEASIBLE_DOMAIN:zero_weight')
     draw = integer(address_, total)
-    for item, mass in zip(candidates, masses, strict=True):
+    for picked, mass in enumerate(masses):
         if draw < mass:
-            return item
+            if _DECISION.get() is not None:
+                _publish_draw(address_, candidates, masses, picked, law or 'weighted')
+            return candidates[picked]
         draw -= mass
     raise AssertionError('RULE_SAMPLING_CDF')
 
@@ -128,8 +173,8 @@ def packet(selection, row, span, group, *, role, force_attacks=False, min_atoms=
 
 
 def _ordinary_packet(selection, row, span, group, *, role, force_attacks=False, min_atoms=1,max_base_override=None,reserve_carrier=True,material_scale=Fraction(1)):
-    from .rule_music import roll_measure
-    if reserve_carrier and group == 0 and row['measure_index'] == roll_measure(selection):
+    from .rule_music import roll_attack
+    if reserve_carrier and group == 0 and roll_attack(selection, row):
         # A stem-owned roll needs one ungrouped carrier. Reserve it before
         # rhythmic event allocation; its notated time still fills this group.
         if span == Fraction(1, 4):
@@ -144,6 +189,24 @@ def _ordinary_packet(selection, row, span, group, *, role, force_attacks=False, 
     No completed measure/packet bank or rounded tail is used here.
     """
     from .music_development import sentence_selected
+    if (selection.get('sampling', {}).get('selection_mode') is not None
+            and selection['sampling']['logical_family'] == 'sustained_piano'):
+        # Choose the amount of movement first. Free durations are uniform
+        # over complete legal rest/note spellings at that count, rather than
+        # repeated locally uniform choices that prefer short paths.
+        from .selection_law import draw, episode
+        from .pulse_plan import legal_counts
+        grade = int(selection['difficulty'][1])
+        limit = RHYTHM_LIMITS[grade-1]
+        counts = tuple(n for n in legal_counts(span, limit) if min_atoms <= n <= grade)
+        focus = {'sparse': 1, 'release': 1, 'response': 2, 'dense': grade-1}[row['activity']]
+        law = episode(selection, 'rhythm_material',
+                      (row['voice_id'], row['reference_section']))
+        count = draw(law, address(selection, 'rhythm', 'support_count',
+            row['voice_id'], row['measure_index'], group), counts,
+            costs=[6*abs(n-focus) for n in counts])
+        return _sampled_packet(selection, dict(row, pulse_count=count), span, group, role=role,
+            force_attacks=force_attacks, min_atoms=min_atoms, max_base_override=limit)
     if sentence_selected(selection):
         return _sampled_packet(selection,row,span,group,role=role,force_attacks=force_attacks,
             min_atoms=min_atoms,max_base_override=max_base_override,material_scale=material_scale)
@@ -199,8 +262,9 @@ def _sampled_packet(selection,row,span,group,*,role,force_attacks,min_atoms,
     The returned source durations are scaled by the development owner. The
     finite latent palette is the inverse image of the admitted emitted grid;
     latent material is not printed at a finer difficulty. Free is uniform over
-    complete legal duration/rest packets, conditional on this source span and
-    attack obligations. Weighted is the existing path edge-product law.
+    complete legal duration/rest packets, conditional on this source span,
+    the phrase's atom count (when supplied) and attack obligations. Weighted
+    uses the same edge-product law within each count.
     """
     from .selection_law import mode_for,laws_for
     from .path_sampling import sample_paths
@@ -225,6 +289,23 @@ def _sampled_packet(selection,row,span,group,*,role,force_attacks,min_atoms,
     if not atoms:raise ValueError('NO_FEASIBLE_DOMAIN:exact_rhythm_remainder')
     maximum=int(span/min(duration.values()))
     if maximum>64:raise ValueError('SEARCH_BUDGET_EXHAUSTED:rhythm_atoms')
+    contour = row.get('pulse_count')
+    if contour is not None:
+        from .pulse_plan import legal_counts
+        counts = [n for n in legal_counts(span*material_scale,limit) if n >= min_atoms]
+        if not counts:
+            raise ValueError('NO_FEASIBLE_DOMAIN:obligatory_metric_pulse')
+        if type(contour) is not int or not 1 <= contour <= 32:
+            raise ValueError('PULSE_COUNT')
+        # A clipped group or a coverage obligation may exclude the latent
+        # count. Resolve only within the actual domain, before any event.
+        from .selection_law import draw
+        maximum = contour if contour in counts else draw(
+            laws_for(mode_for(selection),selection['root_seed'],'pulse_reservation',
+                     ((row['voice_id'],row['measure_index']),))[0],
+            address(selection,'rhythm','pulse_reservation',row['voice_id'],row['measure_index'],
+                    group,contour,min_atoms,limit,str(span),str(material_scale)),counts,
+            costs=[8*abs(n-contour) for n in counts])
     candidates=(None,)+tuple((atom,rest) for atom in atoms for rest in (False,True))
     target=8 if row['activity']=='dense' else 2 if row['activity'] in ('sparse','release') else 4
     # A metric release can leave one long breath after the attack. Previously
@@ -234,13 +315,18 @@ def _sampled_packet(selection,row,span,group,*,role,force_attacks,min_atoms,
     release=row['activity']=='release' and not force_attacks
     def advance(left,candidate,index):
         if candidate is None:
-            return (left,0) if left==0 and index>=min_atoms else None
+            return (left,0) if contour is None and left==0 and index>=min_atoms else None
         atom,rest=candidate
         if not left or duration[atom]>left:return None
         if force_attacks and rest:return None
         if not force_attacks and row['activity']=='silence' and not rest:return None
         if row['activity']!='silence' and not index and rest:return None
         remaining=left-duration[atom]
+        if contour is not None:
+            count = maximum-index-1
+            if (not remaining and count or remaining and (not count or count not in
+                    legal_counts(remaining*material_scale,limit))):
+                return None
         if not remaining and index+1<min_atoms:return None
         # This preference concerns latent material duration. Scaling is still
         # literal arithmetic, not a relabelled preference for longer notes.
@@ -263,6 +349,8 @@ def _sampled_packet(selection,row,span,group,*,role,force_attacks,min_atoms,
     # lattice and its exact address, never the transformed score or evidence.
     from score_data_generator.dataset.validation_session import operation_computation_result
     packet_address=['rhythm-material-packet-v1',address(selection,'rhythm',*key)]
+    if contour is not None:
+        packet_address.extend(['phrase-count',maximum])
     binding=dict(address=packet_address,law=law,limit=limit,grade=grade,
         activity=row['activity'],force_attacks=force_attacks,min_atoms=min_atoms,
         span=[span.numerator,span.denominator],scale=[material_scale.numerator,material_scale.denominator])

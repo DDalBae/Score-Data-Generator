@@ -19,7 +19,7 @@ def validate_source(source):
     events = {e['event_id']: e for e in source['events']}
     piano = source['family'] == 'piano_grand_staff'
     from .accompaniment_patterns import ordinary_beam_ids
-    display_beams = ordinary_beam_ids(source) if piano else frozenset()
+    display_beams = ordinary_beam_ids(source)
     motives = _v2_motives(form) if v2 else None
     passing_rhythm = {}
     if v2 and not piano:
@@ -109,7 +109,8 @@ def validate_source(source):
                     event = events[cell['event_ids'][0]]
                     require(event['kind'] == 'note' and len(event['notes']) == 1
                         and _ratio(event['onset']) == start and _ratio(event['duration']) == duration
-                        and not event['beam_group_id'] and not event['tuplet_group_id'],
+                        and (event['beam_group_id'] is None or event['beam_group_id'] in display_beams)
+                        and not event['tuplet_group_id'],
                         'SECTION_FORM_PASSING_EVENT_REPLAY')
                 continue
             windows = [w for w in policy['metric_rhythm']['windows']
@@ -134,6 +135,16 @@ def validate_source(source):
                         require(not windows and cursor==0,'TONAL_PEDAL_METRIC_OWNERSHIP')
                         end=metric.duration
                     from score_data_generator.notation.phrase_flow import sustained
+                    from score_data_generator.notation.pulse_plan import span_tail
+                    tail = span_tail(source.get('score_variation'), identity, metric.measure_index)
+                    if tail is not None and group+1 == tail:
+                        development = next(r['development'] for r in source['score_variation']['bars']
+                            if r['voice_id']==identity and r['measure_index']==metric.measure_index)
+                        expected = len(development['pulse_join']) if 'pulse_join' in development else 1
+                        require(not windows and not metric.metric_phase and len(rows)==expected
+                                and rows and all(e['notes'] for e in rows),
+                                'SECTION_FORM_CONNECTED_HOLD')
+                        end = boundaries[tail]
                     if sustained(source.get('score_variation'), identity, metric.measure_index):
                         require(not windows and not cursor and not metric.metric_phase and voice['role']=='support'
                                 and len(rows)==1 and len(rows[0]['notes'])==1,
@@ -143,11 +154,15 @@ def validate_source(source):
                     tied = any(t['voice_id'] == identity and metric.measure_index in {t['from_measure'],t['from_measure']+1}
                         for t in policy['state_context']['ties'])
                     from score_data_generator.notation.score_variation import rhythm_descriptor
-                    values, rests, beam = ordinary_packet(rhythm_descriptor(descriptor(source['seed'], form, identity, metric.measure_index),source.get('score_variation'),identity,metric.measure_index),
-                        voice['role'], span, group, piano=piano,
-                        force_attacks=tied or piano and metric.measure_index == len(metrics) or any(
-                            s['voice_id'] == identity and s['measure_index'] == metric.measure_index
-                            for s in policy['metric_rhythm'].get('slurs', [])))
+                    slur=next((s for s in policy['metric_rhythm'].get('slurs',[])
+                               if s['voice_id']==identity and s['measure_index']==metric.measure_index),None)
+                    description = rhythm_descriptor(descriptor(source['seed'],form,identity,metric.measure_index),
+                        source.get('score_variation'), identity, metric.measure_index)
+                    if slur and 'group' in slur:
+                        description['slur_group']=slur['group']
+                    values, rests, beam = ordinary_packet(description,voice['role'], span, group, piano=piano,
+                        force_attacks=tied or piano and metric.measure_index == len(metrics)
+                            or slur is not None and 'group' not in slur)
                     expected_durations = [{'base':b,'dots':d,'tuplet_ratio':r} for b,d,r in values]
                     require(cell['durations'] == expected_durations, 'SECTION_FORM_RHYTHM_REPLAY')
                     chart=source.get('tablature',{}).get('harmony_chart')

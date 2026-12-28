@@ -141,7 +141,7 @@ def validate_origin_text_lanes(identity, parents):
             receipt = parent.get("source_composition")
             require(type(receipt) is dict, "TEXT_LANES_SOURCE_COMPOSITION_REQUIRED")
             try:
-                presentation = presentation_for({"score_id": parent["parent_id"],
+                presentation = presentation_for({"score_id": parent["parent_id"], "family": parent.get("family"),
                     "seed": receipt["source_seed"], "composition": receipt,
                     **({'tempo_timeline':parent['source_tempo_timeline']}
                        if 'source_tempo_timeline' in parent else {}),
@@ -161,6 +161,8 @@ def validate_origin_text_lanes(identity, parents):
             require(type(page) is dict, "PAGE_POLICY_FIELDS")
             require(presentation.get('piano_engraving') == page.get('piano_engraving'),
                 'PIANO_ENGRAVING_SOURCE_PRESENTATION_BINDING')
+            require(presentation.get('staff_clefs') == page.get('staff_clefs'),
+                'STAFF_CLEFS_SOURCE_PRESENTATION_BINDING')
             require(presentation.get('piano_display') == page.get('piano_display'),
                 'PIANO_DISPLAY_SOURCE_PRESENTATION_BINDING')
             require(presentation.get('adaptive_staff_gap') == page.get('adaptive_staff_gap'),

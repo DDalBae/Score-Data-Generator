@@ -102,10 +102,11 @@ def finalize_span_fragments(payload, score):
         for node in index.source_instances(identity):
             if "gliss" not in node.get("class", "").split():
                 continue
-            if node.get("data-omr-span-layout") is not None:
+            if node.get("data-omr-span-layout") is not None or node.get("data-omr-voice-clearance") is not None:
                 raise ValueError("SPAN_FINALIZATION_REQUIRES_NATIVE_INPUT")
             if control.value == "straight":
                 changed = _trim_before_grace(index, node, graph, control) or changed
+                changed = _clear_inner_attacks(index, node, graph, control) or changed
             reference = middle_reference(index, node, score, control)
             if reference is None:
                 continue
@@ -126,6 +127,55 @@ def finalize_span_fragments(payload, score):
             node.set("data-omr-span-layout", json.dumps(receipt, sort_keys=True, separators=(",", ":")))
             changed = True
     return ET.tostring(index.root, encoding="utf-8", xml_declaration=True) if changed else payload
+
+
+def _clear_inner_attacks(index, node, graph, control):
+    """Move just the original stroke within both endpoint head bands."""
+    from score_data_generator.contracts.visual_ontology import GLYPHS
+    from score_data_generator.geometry.frames import PageFrames
+    from score_data_generator.geometry.span_clearance import shared_staff_crossing, segment_shift
+    from score_data_generator.visual.geometry import geometry_for_shape
+    from score_data_generator.visual.semantic_join import codepoint, source_id
+
+    if not shared_staff_crossing(graph, control.event_ids):
+        return False
+    lines = index.descendant_shapes(node)
+    if (len(lines) != 1 or not lines[0].element.tag.endswith('path')
+            or lines[0].element.get('stroke-linecap') not in (None, 'round', 'butt')):
+        raise ValueError("STRAIGHT_SPAN_NATIVE_SEGMENT")
+    system = index.ancestor(node, "system")
+    if system is None:
+        raise ValueError("STRAIGHT_SPAN_NATIVE_SYSTEM")
+    endpoints, obstacles = {}, []
+    for shape in index.descendant_shapes(system):
+        glyph = GLYPHS.get(codepoint(shape.element), "")
+        if not glyph.startswith(("notehead_", "rhythm_slash_", "rest_")):
+            continue
+        note_id = source_id(index.ancestor(shape.element, "note"))
+        box = geometry_for_shape(index, shape)["bbox_xyxy"]
+        if glyph.startswith("notehead_") and note_id in control.note_ids:
+            if note_id in endpoints:
+                raise ValueError("STRAIGHT_SPAN_DUPLICATE_HEAD")
+            endpoints[note_id] = box
+        else:
+            obstacles.append(box)
+    if set(endpoints) != set(control.note_ids):
+        raise ValueError("STRAIGHT_SPAN_TARGET_HEADS")
+    line = geometry_for_shape(index, lines[0])
+    dy = segment_shift(line, [endpoints[i] for i in control.note_ids], obstacles)
+    if not dy:
+        return False
+    parent = index.parents[node]
+    frame = PageFrames(index.root_viewbox, index.raster_size)
+    back = (frame.svg_to_raster @ index.matrices[parent]).inverse()
+    start, end = back.apply(0, 0), back.apply(0, dy)
+    dx, offset = end[0]-start[0], end[1]-start[1]
+    original = node.get("transform", "")
+    node.set("transform", f"translate({dx:.12g} {offset:.12g})" + (" " + original if original else ""))
+    node.set("data-omr-voice-clearance", json.dumps(dict(
+        note_ids=list(control.note_ids), native_transform=original, translation=[dx, offset],
+        source_control_id=control.control_id), sort_keys=True, separators=(",", ":")))
+    return True
 
 
 def _trim_before_grace(index, node, graph, control):

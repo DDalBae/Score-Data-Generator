@@ -5,8 +5,20 @@ from fractions import Fraction
 from .phrase_distribution import normalize_policy as phrase_policy, stream
 
 POLICY = 'phrase-aware-drum-grooves-v1'
-ALGORITHM = 'two-voice-phrase-groove-cells-v1'
+ALGORITHM = 'two-voice-phrase-pulses-and-entries'
+FINE_ALGORITHM = 'two-voice-conditional-density-and-silence'
 EXCHANGE = 'kit-rhythm-handoff-v1'
+
+
+def algorithm_for(intents):
+    from .rule_sampling import selected as sampled
+    from .selection_law import mode_for
+    for intent in intents:
+        selection = intent.get('score_variation')
+        if (selected(intent.get('pattern_policy')) and sampled(selection)
+                and mode_for(selection) and selection['difficulty'] in ('D4', 'D5')):
+            return FINE_ALGORITHM
+    return ALGORITHM
 
 
 def require(ok, reason):
@@ -107,9 +119,6 @@ def _cells(seed, selection, meter, voice, number, toms):
 
 
 def _controlled_cells(selection,meter,voice,number,toms):
-    from .rule_sampling import selected as rule_selected
-    if rule_selected(selection):
-        return _sampled_cells(selection, meter, voice, number, toms)
     from .score_variation import stream,sections
     section=next(s for s in sections(selection,'kit',8) if s['start_measure']<=number<s['start_measure']+s['measure_count'])
     root='s1' if section['function']=='return' else section['section_id']
@@ -158,31 +167,146 @@ def _controlled_cells(selection,meter,voice,number,toms):
     return tuple(result)
 
 
-def _sampled_cells(selection, meter, voice, number, toms):
-    """Independent exact binary remainder walks; hits are typed instruments."""
+def sample_gestures(selection):
+    """Reserve real snare strokes on different beats of the phrase graph."""
+    from .rule_music import sections
     from .rule_sampling import address, choose
-    from .rule_music import plan as rule_plan
-    roles = [('voice_1_1', 'cymbal_snare'), ('voice_1_2', 'kick_rhythm')]
-    resolved = rule_plan(selection, 'kit', 8, meter, roles)
-    row = next(b for b in resolved['bars'] if b['voice_id'] == voice and b['measure_index'] == number)
+
+    spans = sections(selection, 'kit', 8)
+    starts = {s['start_measure'] for s in spans}
+    ends = {s['start_measure'] + s['measure_count'] - 1 for s in spans}
+    available = list(range(2, 8))
+    def reserve(kind, landmarks):
+        bar = choose(address(selection, 'expression', 'kit_placement', kind),
+            available, weights=[4 if number in landmarks else 1 for number in available])
+        available.remove(bar)
+        return bar
+
+    color = reserve('color', starts)
+    technique = choose(address(selection, 'expression', 'technique', 'snare_color'),
+        ('ghost', 'rimshot', 'cross_stick'))
+    grace = [dict(measure_index=reserve(kind, boundaries), snare_attack_index=0, kind=kind)
+             for kind, boundaries in [('flam', starts), ('drag', ends)]]
+    return dict(technique_plan=dict(policy_id='unpitched-technique-plan-v1', occurrences=[
+            dict(id='snare_color', measure_index=color, voice_id='voice_1_1',
+                 instrument_id='snare', attack_index=0, technique=technique)]),
+        grace_plan=dict(policy_id='unpitched-grace-plan-v1',
+                        occurrences=sorted(grace, key=lambda row:row['measure_index'])))
+
+
+def _groove_pulse(bases, unit, rapid, upper, law, key):
+    """On fine grids choose density first, then an exact path of that length.
+
+    For a quarter at 32nd resolution there is one one-slot path but 30
+    five/six-slot paths. A count draws one ticket regardless of the number
+    of permutations. The free unit within that count is one complete path.
+    Shorter grids and weighted paths retain the complete partition law.
+    The latter already charge each departure from the pulse and role.
+    """
+    from .path_sampling import sample_paths
+    grid = max(bases)
+    total = unit * grid
+    require(total.denominator == 1, 'DRUM_PULSE_GRID')
+    fine = total >= 8 and law == 'free'
+    if fine:
+        from .pulse_plan import legal_counts
+        from .selection_law import draw
+        counts = legal_counts(unit, grid, plain_bases=bases)
+        length = draw(law, [*key,'density'], counts)
+    else:
+        length = int(total)
+
+    def transition(left, base, position):
+        if not left:
+            return (0, 0) if base is None else None
+        if base is None or grid // base > left:
+            return None
+        goal = 16 if rapid and not position else 8 if upper or rapid else 4
+        return left - grid // base, abs(base - goal)
+    choices = bases if fine else (*bases, None)
+    answer = sample_paths((choices,) * length, int(total), transition, law=law,
+                          address=[*key,'of',length] if fine else key, terminal=lambda left: left == 0)
+    return tuple(choices[k] for k in answer.path if choices[k] is not None)
+
+
+def _silence_spelling(cells):
+    """Fold aligned adjacent rests inside one beat, before event allocation.
+
+    Sounding cells, explicit exchanges, and beat and bar edges remain exact.
+    The cursor is nominal time, never a count of the newly spelled rests.
+    """
+    cursor = Fraction()
+    result = []
+    for cell in cells:
+        cursor += Fraction(1, cell.base)
+        while (result and not cell.instruments and result[-1] == cell
+               and cell.base > 4 and (cursor * (cell.base // 2)).denominator == 1):
+            result.pop()
+            cell = GrooveCell(cell.base // 2, ())
+        result.append(cell)
+    return result
+
+
+def _sampled_cells(selection, meter, voice, number, toms, row, reserved):
+    """Partition each pulse exactly. Opening hits coordinate, later hits have their own clocks."""
+    from .rule_sampling import address, choose
     grade = int(selection['difficulty'][1])
     bases = (4, 8) if grade == 1 else (4, 8, 16) if grade <= 3 else (4, 8, 16, 32)
-    left, result = Fraction(*meter), []
     upper = voice == 'voice_1_1'
-    while left:
-        legal = [b for b in bases if Fraction(1, b) <= left
-            and (left-Fraction(1,b))*max(bases) == int((left-Fraction(1,b))*max(bases))]
-        index = len(result)
-        base = choose(address(selection, 'rhythm', voice, row['reference_section'], number, index), legal,
-            costs=[abs(b-(16 if row['activity']=='dense' else 8)) for b in legal])
-        if not index:
-            names = ('snare',) if upper else ('kick',)
+    light = row['activity'] in ('sparse', 'release')
+    rapid = row['activity'] == 'dense'
+    quarter = tuple(meter) == (4, 4)
+    n, unit = (4, Fraction(1, 4)) if quarter else (2, Fraction(3, 8))
+    key = ((row['rhythm_variant'], 'figure') if selection.get('form', {}).get('kind')=='pulse_phrases'
+           else (row['reference_section'], number))
+    from .selection_law import draw, episode, mode_for
+    law = episode(selection, 'groove', row['reference_section'])
+    downbeat = draw(law, address(selection, 'activity', 'entry', number),
+                      ('kick', 'both', 'top'), weights=(4, 5 if number == 1 else 2, 3))
+    result, played = [], False
+    for group in range(n):
+        if upper:
+            pattern = ((), ('closed_hi_hat',), ('snare',), ('closed_hi_hat','snare'),
+                       ('open_hi_hat',), ('cymbal',)) + ((('tom',),) if toms else ())
         else:
-            options = ((), ('kick',)) if not upper else ((), ('closed_hi_hat',), ('snare',),
-                ('closed_hi_hat','snare'), ('open_hi_hat',), ('cymbal',), *((('tom',),) if toms else ()))
-            weights = [4 if row['activity'] in ('sparse','release') else 1] + [4] * (len(options)-1)
-            names = choose(address(selection, 'activity', voice, row['reference_section'], number, index), options, weights=weights)
-        result.append(GrooveCell(base, names)); left -= Fraction(1, base)
+            pattern = ((), ('kick',))
+        left = unit
+        position = 0
+        pulse = _groove_pulse(bases, unit, rapid, upper, law,
+            address(selection, 'rhythm', 'groove_pulse', voice, *key, group)) if mode_for(selection) else None
+        start_index = len(result)
+        while left:
+            legal = [b for b in bases if Fraction(1, b) <= left]
+            # Each possible remainder lies on the finest legal power-of-two grid.
+            rhythmic_goal = (16 if rapid and not position else 8 if upper or rapid else 4)
+            location = (voice, *key, group, position)
+            base = pulse[position] if pulse else choose(address(selection, 'rhythm', *location), legal,
+                          costs=[abs(b-rhythmic_goal) for b in legal])
+            final = group == n - 1 and left == Fraction(1, base)
+            if not result and upper and reserved:
+                names = ('snare',)
+            elif not result and downbeat == ('kick' if upper else 'top'):
+                names = ()
+            else:
+                must_play = not result or (not played and final)
+                silence = 0 if must_play else 8 if light else 1 if rapid else 3
+                if upper:
+                    backbeat = group % 2 and not position
+                    weights = [silence, 6, 8 if backbeat else 2, 5 if backbeat else 1,
+                               2, 2 if not position else 1] + ([3 if rapid else 1] if toms else [])
+                else:
+                    weights = [silence, 5 if not position or rapid else 3]
+                # A required sounding event is a hard constraint. Free
+                # selection cannot turn a weight-zero rest back on.
+                start = int(must_play)
+                names = draw(law, address(selection, 'activity', *location),
+                             pattern[start:], weights=weights[start:])
+            result.append(GrooveCell(base, names))
+            played |= bool(names)
+            left -= Fraction(1, base)
+            position += 1
+        if pulse and unit * max(bases) >= 8:
+            result[start_index:] = _silence_spelling(result[start_index:])
     return tuple(result)
 
 
@@ -245,20 +369,35 @@ def plan(seed, spec, meter, repeats=None, *, controlled=None):
     exchange, responding = (_exchange(seed, spec, meter, repeats, controlled)
         if 'phrase_response' in spec else (None, {}))
     from .rule_sampling import selected as rule_selected
-    from .rule_music import sections
-    sampled_sections = sections(controlled, 'kit', 8) if rule_selected(controlled) else None
+    rows = {}
+    functions = {}
+    reserved = {row['measure_index'] for key in ('grace_plan','technique_plan')
+                for row in spec.get(key, {}).get('occurrences', ())}
+    if rule_selected(controlled):
+        from .rule_music import plan as rule_plan
+        roles = [('voice_1_1','cymbal_snare'), ('voice_1_2','kick_rhythm')]
+        resolved = rule_plan(controlled, 'kit', 8, meter, roles)
+        rows = {(b['voice_id'], b['measure_index']): b for b in resolved['bars']}
+        functions = {s['section_id']:s['function'] for s in resolved['sections']}
     for number in range(1, 9):
         for voice in ('voice_1_1', 'voice_1_2'):
             origin = copied.get(number)
-            cells = packets[origin, voice] if origin else _controlled_cells(controlled,meter,voice,number,spec['toms']) if controlled is not None else _cells(seed,
-                spec['phrase_distribution'], meter, voice, number, spec['toms'])
-            if exchange and number == exchange['measure_index']:
+            if origin:
+                cells = packets[origin, voice]
+            elif exchange and number == exchange['measure_index']:
                 cells = responding[voice]
+            elif rows:
+                cells = _sampled_cells(controlled, meter, voice, number, spec['toms'],
+                    rows[voice, number], number in reserved)
+            elif controlled is not None:
+                cells = _controlled_cells(controlled, meter, voice, number, spec['toms'])
+            else:
+                cells = _cells(seed, spec['phrase_distribution'], meter, voice, number, spec['toms'])
             require(sum((Fraction(1, c.base) for c in cells), Fraction()) == Fraction(*meter), 'EXACT_PARTITION')
             packets[number, voice] = cells
             result.append(GrooveBar(number, voice,
-                'intentional_repeat' if origin else next(s['function'] for s in sampled_sections
-                    if s['start_measure']<=number<s['start_measure']+s['measure_count']) if sampled_sections else 'fill' if number == 7 else 'release' if number == 8
+                'intentional_repeat' if origin else functions[rows[voice,number]['section_id']]
+                if rows else 'fill' if number == 7 else 'release' if number == 8
                 else ('statement', 'response', 'development')[(number - 1) // 2], origin, cells))
     return {'policy_id':POLICY,'phrase_distribution':spec['phrase_distribution'],'toms':spec['toms'],
         **({'exchange':exchange} if exchange else {}),

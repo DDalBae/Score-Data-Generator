@@ -1,7 +1,8 @@
 """Exact piecewise cubic displacement of a native filled slur ribbon.
 
-Both opposite edges receive the same parametric translation. Endpoints,
-endpoint derivatives and the paired-edge thickness vector are preserved.
+Both opposite edges receive the same parametric translation. Local bumps
+preserve endpoints and derivatives. A TAB tip can instead attach outside
+its own beam at the same x. All variants preserve the paired-edge vector.
 The operation is bounded engraving, never a change to a source relation.
 """
 from math import hypot, isfinite, sqrt
@@ -120,6 +121,38 @@ def ribbon_path(curves, bumps, inverse, *, max_shift_px):
         "C" + " ".join(point(p) for p in segment[1:]) for segment in segments)
 
 
+def tie_crest(curves, bumps):
+    """Count changes of travel normal to the endpoint chord of a TAB tie.
+
+    Each displaced edge is exactly piecewise cubic. The normal velocity of
+    its midline is quadratic per piece. Its signs in time order are fixed
+    by the two endpoints and any interior vertex, even for a sloping tie.
+    Initial and final stationary points do not introduce extra turns.
+    """
+    front, back = [displaced_segments(curve, bumps) for curve in curves]
+    start, end = front[0][0], front[-1][-1]
+    dx, dy = end[0]-start[0], end[1]-start[1]
+    epsilon = max(1., dx*dx + dy*dy)*1e-10
+    signs = []
+    for outer, inner in zip(front, back, strict=True):
+        points = [((p[0]+q[0])*.5, (p[1]+q[1])*.5) for p, q in zip(outer, inner, strict=True)]
+        a, b, c = (dx*(q[1]-p[1])-dy*(q[0]-p[0]) for p, q in zip(points, points[1:]))
+        values = [a]
+        quadratic = a - 2*b + c
+        if quadratic:
+            t = (a-b)/quadratic
+            if 0 < t < 1:
+                values.append((1-t)**2*a + 2*t*(1-t)*b + t*t*c)
+        values.append(c)
+        for v in values:
+            if abs(v) > epsilon and (not signs or signs[-1] != (v > 0)):
+                signs.append(v > 0)
+    if len(signs) != 2:
+        raise ValueError('TAB_TIE_SINGLE_CREST_REQUIRED')
+    return dict(chord_normal_turns=1, paired_segments=len(front),
+                model='piecewise_cubic_midline')
+
+
 def ribbon_shape_checks(curves, bumps, *, modified_curves=None):
     """Bounded interior samples supplement exact paired-vector preservation."""
     ratios = []
@@ -165,6 +198,48 @@ def smooth_path(curves, inverse):
     front, back = curves
     return 'M' + point(front[0]) + ' C' + ' '.join(point(p) for p in front[1:]) + ' C' + ' '.join(
         point(p) for p in reversed(back[:-1]))
+
+
+def beam_crossings(data, matrix, strips):
+    """Resolved fill intersections only, with flattening error discounted."""
+    from .readability_paths import penetration_witness, transformed_contours
+    ribbon = transformed_contours(data, matrix)
+    if not ribbon:
+        raise ValueError('FINAL_SLUR_UNRESOLVED_FILL')
+    return {key for key, polygons in strips.items() for poly in polygons
+            if (penetration_witness(ribbon, (poly,), .1)
+                or penetration_witness((poly,), ribbon, .1))}
+
+
+def outside_beam_tips(data, matrix, strips, ends, side, clearance, limit):
+    """Lift only tips on an intersected anchor beam, in clean pixels.
+
+    Match the orientation of the native arch. Its two interior controls
+    and all x coordinates stay fixed. A failed bound is not a valid repair.
+    """
+    crossed = beam_crossings(data, matrix, strips)
+    if not crossed:
+        return None
+    curves = native_ribbon(data, matrix)
+    if side not in (-1, 1) or not 0 < clearance < limit:
+        raise ValueError('TAB_SLUR_INVALID_BEAM_SIDE')
+    shifts = [0., 0.]
+    for i, key in enumerate(ends):
+        if key in crossed:
+            _, start_y = curves[0][i*3]
+            edge = max(side*y for poly in strips[key] for _, y in poly)
+            shifts[i] = side * max(0., edge + clearance - side*start_y)
+    if max(map(abs, shifts)) > limit:
+        raise ValueError('FINAL_SLUR_DISPLACEMENT_BUDGET')
+    adjusted = tuple(tuple((x, y + dy) for (x, y), dy in
+        zip(c, (shifts[0], 0., 0., shifts[1]), strict=True)) for c in curves)
+    new = smooth_path(adjusted, matrix.inverse())
+    arc_shape_checks(new, matrix)
+    if beam_crossings(new, matrix, strips):
+        raise ValueError('TAB_SLUR_BEAM_NOT_CLEARED')
+    checks = ribbon_shape_checks(curves, (), modified_curves=adjusted)
+    checks['endpoint_position_and_tangent_preservation'] = 'SAME_X_BOUNDED_BEAM_SIDE_ATTACHMENT'
+    return new, shifts, crossed, checks
 
 
 def correct_tip_overhang(data, matrix, staff_space):

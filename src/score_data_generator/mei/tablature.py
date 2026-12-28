@@ -19,13 +19,14 @@ def tab_staff_definition(parent, score, staff, state, node):
     return definition
 
 
-def tab_event(parent, score, event, node):
+def tab_event(parent, score, event, node, *, breaksec):
     if event.kind == "mrest":
         node(parent, "mRest", event.event_id)
         return
     duration = event.notated_duration
     group = node(parent, "tabGrp", event.event_id + "_tab_group",
-        {"dur": duration.base, "dots": duration.dots or None, "corresp": "#" + event.event_id})
+        {"dur": duration.base, "dots": duration.dots or None, "corresp": "#" + event.event_id,
+         "breaksec": breaksec})
     node(group, "tabDurSym", event.event_id + "_tab_duration")
     rows = {r.note_id: r for r in score.musical.tablature.assignments}
     for note in event.notes:

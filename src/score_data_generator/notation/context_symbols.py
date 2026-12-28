@@ -8,9 +8,11 @@ native call, stored PASS or original execution directory.
 from dataclasses import dataclass
 from fractions import Fraction
 from .rule_sampling import integer
+from .phrase_expression import optional_mark
+from .selection_law import draw, laws_for
 
 POLICY = 'current-context-symbols'
-VOCABULARY = ('arpeggio:up', 'glissando:straight', 'grace:before')
+VOCABULARY = ('arpeggio:down', 'arpeggio:up', 'glissando:straight', 'grace:before')
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,9 +40,91 @@ def _q(v): return Fraction(v['numerator'],v['denominator'])
 def _position(e): return e['measure_index'],_q(e['onset'])
 
 
+def _phrase_domain(strategy, selection, pid, target, domain, windows):
+    """Sample an eligible musical window, then an attack within that window.
+
+    Long or densely subdivided voices do not receive extra phrase weight.
+    The full topology and address survive projection to a single part.
+    """
+    if not windows or len(selection['targets']) == 1:
+        return domain
+    groups = {}
+    for item in domain:
+        event = item[0] if isinstance(item, tuple) else item
+        voice, bar = event['voice_id'], event['measure_index']
+        window = windows[voice, bar]
+        key = (voice, window['start_measure'], window['end_measure'], window['role'])
+        groups.setdefault(key, []).append(item)
+    seed = strategy['component_seed']
+    candidates = sorted(groups)
+    mode = strategy['selection'].get('selection_mode') or 'context_weighted'
+    law, = laws_for(mode, seed, 'symbol_window', ((pid, target),))
+    phrase = draw(law, [POLICY, seed, pid, target, 'phrase'], candidates,
+                  costs=[0 if role in ('lead', 'counterline') else 6 for *_, role in candidates])
+    density = selection['density']
+    featured = phrase[-1] == 'lead'
+    if not optional_mark(strategy, density, (pid, phrase), target,
+                         emphasis=4 if featured else -2):
+        # A rich solo can carry an approach even when every other auxiliary
+        # mark is declined. Ensemble parts never inherit this solo obligation.
+        if not (density == 'rich' and target == 'grace:before'
+                and len(strategy['topology']['parts']) == 1):
+            return []
+    return groups[phrase]
+
+
+def _grace_paths(note, active, bounds):
+    """One vote per distinct diatonic approach to a fresh written leaf.
+
+    Follow the principal's actual transposition (including octave display).
+    Both the written and sounding *entire* gesture must fit the active part.
+    No repetition of the principal is needed to fill a two-note packet.
+    """
+    if not bounds:
+        return ()
+    from .tonal_grammar import scale_spell
+    scale = 'cdefgab'
+    pitch = note['written_pitch']
+    center = 7*pitch['octave'] + scale.index(pitch['step'])
+    def midi(p):
+        return 12*(p['octave']+1) + (0,2,4,5,7,9,11)[scale.index(p['step'])] + p['alter']
+    offset = note['sounding_midi'] - midi(pitch)
+    choices = []
+    for side in (-1,1):
+        fragment = []
+        previous = midi(pitch)
+        for distance in (1,2):
+            index = center + side*distance
+            if not 0 <= index//7 <= 9:
+                break
+            alter = scale_spell(index, active['key_fifths'], active['key_mode'],
+                                active['minor_policy'], ascending=side<0)[2]
+            item = dict(step=scale[index%7], octave=index//7, alter=alter)
+            value = midi(item)
+            if not (1 <= side*(value-previous) <= 3 and -2 <= alter <= 2 and
+                    bounds['written_min'] <= value <= bounds['written_max'] and
+                    bounds['sounding_min'] <= value+offset <= bounds['sounding_max']):
+                break
+            fragment.insert(0,item)
+            choices.append(tuple(fragment))
+            previous = value
+    return tuple(choices)
+
+
 def resolve(source):
     selection=(source.get('musical_notation') or {}).get('symbol_plan')
     if selection is None: return dict(controls=[],graces=[],opportunities=[])
+    if source.get('piano_display_plan') is not None:
+        # Selection precedes the display transform. Verify the complete inverse
+        # and rebuild automatic occurrences on that original score, then map
+        # the resolved control's staff to the first actual printed event.
+        from .piano_display import origin_source
+        expected = resolve(origin_source(source))
+        staff = {e['event_id']: e['display_staff_id'] for e in source['events']}
+        for control in expected['controls']:
+            if control.get('event_ids'):
+                control['staff_id'] = staff[control['event_ids'][0]]
+        return expected
     from .score_display import compact, compact_attachment_plan
     if compact(source):
         return compact_attachment_plan(source, resolve)
@@ -73,10 +157,15 @@ def resolve(source):
     if combined(source.get('musical_notation')):
         occupied, _, _ = required_occupancy(source)
     expression = (source.get('musical_notation') or {}).get('expression_plan')
+    embellished = set()
     if expression is not None:
         from .expression_plan import resolve_plan
         for row in resolve_plan(source, expression):
             occupied.control(row['control'])
+            if row['control']['kind'] in ('ornament', 'tremolo_single'):
+                embellished.update(row['control']['event_ids'])
+    windows = {(w['voice_id'], m): w for w in strategy.get('windows', ())
+               for m in range(w['start_measure'], w['end_measure'] + 1)}
     controls=[];graces=[];opportunities=[];declined=[]
     for part in source['parts']:
         pid=part['part_id']
@@ -90,23 +179,19 @@ def resolve(source):
             family = group(profile['instrument_id'])
             if event.get('tuplet_group_id') or _q(event['duration'])<Fraction(1,8): continue
             fresh=all(n['note_id'] not in tied for n in event['notes'])
-            if 'arpeggio:up' in domains and family in ('keyboard','fretted') and event['kind']=='chord' and fresh:
-                domains['arpeggio:up'].append(event)
+            if family in ('keyboard','fretted') and event['kind']=='chord' and fresh:
+                for direction in ('arpeggio:up','arpeggio:down'):
+                    if direction in domains:
+                        domains[direction].append(event)
             if ('grace:before' in domains and family in ('keyboard','wind','bowed','struck_pitched','vocal')
                     and fresh and event['semantic_staff_id']==event['display_staff_id']):
-                pitch=event['notes'][0]['written_pitch'];active=state(event)
-                degree=pitch['octave']*7+'cdefgab'.index(pitch['step'])-1
-                from .tonal_grammar import scale_spell
-                # Written key owns the approach spelling; use the immediately
-                # lower diatonic degree, never a default C4 or changed main note.
-                step='cdefgab'[degree%7];octave=degree//7
-                alter=scale_spell(degree,active['key_fifths'],active['key_mode'],active['minor_policy'])[2]
-                midi=12*(octave+1)+dict(zip('cdefgab',(0,2,4,5,7,9,11)))[step]+alter+active['transposition_semitones']
+                active = state(event)
                 bounds=part.get('declared_range')
                 if source.get('ensemble_context'):
                     bounds=dict(sounding_min=profile['sounding_range'][0],sounding_max=profile['sounding_range'][1],written_min=profile['written_range'][0],written_max=profile['written_range'][1])
-                if bounds and bounds['sounding_min']<=midi<=bounds['sounding_max'] and bounds['written_min']<=midi-active['transposition_semitones']<=bounds['written_max'] and 0<=octave<=9:
-                    domains['grace:before'].append((event,dict(step=step,octave=octave,alter=alter)))
+                paths = _grace_paths(event['notes'][0], active, bounds)
+                if paths:
+                    domains['grace:before'].append((event,paths))
         if 'glissando:straight' in domains:
             by_voice = {}
             for event in local:
@@ -128,18 +213,42 @@ def resolve(source):
                 sa,sb=state(a),state(b)
                 if any(sa[k]!=sb[k] for k in ('clef_shape','clef_line','key_fifths','transposition_semitones')):continue
                 domains['glissando:straight'].append((a,b))
+        # Select one direction per player, then one window, then one
+        # chord. Supporting both directions gives arpeggiation no extra
+        # opportunity to displace the other symbol types.
+        if domains.get('arpeggio:up') and domains.get('arpeggio:down'):
+            direction = integer([POLICY,seed,pid,'chord_direction'],2)
+            del domains[('arpeggio:down','arpeggio:up')[direction]]
         targets=sorted((t for t,d in domains.items() if d),key=lambda t:(integer([POLICY,seed,pid,'kind',t],2**63),t))
         limit={'sparse':1,'normal':2,'rich':3}[selection['density']]
         selected_events=set()
-        for target in targets[:limit]:
+        for target in targets:
             domain=domains[target]
             opportunities.append(dict(part_id=pid,target=target,eligible_count=len(domain)))
+            if len(selected_events) >= limit:
+                declined.append(dict(origin='auto_symbol', part_id=pid, target=target, reason='density_limit'))
+                continue
+            domain = _phrase_domain(strategy, selection, pid, target, domain, windows)
+            if not domain:
+                declined.append(dict(origin='auto_symbol', part_id=pid, target=target, reason='phrase_omission'))
+                continue
+            def available(item):
+                start = item[0] if isinstance(item, tuple) else item
+                eid = start['event_id']
+                if eid in selected_events or eid in embellished:
+                    return False
+                if target == 'grace:before':
+                    return ('grace', eid) not in occupied.claims
+                if target.startswith('arpeggio:'):
+                    return not any(('arpeggio', n['note_id']) in occupied.claims for n in start['notes'])
+                return item[1]['event_id'] not in (selected_events | embellished)
+            domain = [item for item in domain if available(item)]
+            if not domain:
+                declined.append(dict(origin='auto_symbol', part_id=pid, target=target,
+                                     reason='no_unoccupied_phrase_attack'))
+                continue
             index=integer([POLICY,seed,pid,'attachment',target],len(domain));chosen=domain[index]
             event=chosen[0] if isinstance(chosen,tuple) else chosen
-            if event['event_id'] in selected_events:
-                declined.append(dict(origin='auto_symbol', part_id=pid, target=target,
-                    event_id=event['event_id'], reason='prior_auto_symbol_attachment'))
-                continue
             ident='auto_symbol_'+pid+'_'+target.replace(':','_')
             if target.startswith('glissando:'):
                 a,b=chosen;direction='up' if b['notes'][0]['sounding_midi']>a['notes'][0]['sounding_midi'] else 'down'
@@ -151,10 +260,17 @@ def resolve(source):
                 accepted = occupied.control(candidate, required=False)
                 if accepted:
                     controls.append(candidate)
+                    embellished.add(b['event_id'])
             else:
                 row=dict(id=ident,target=target,anchors=[anchor(event,pid)],attachment='chord' if target.startswith('arpeggio:') else 'event')
                 if target.startswith('grace:'):
-                    row['grace']=dict(pitches=[chosen[1],event['notes'][0]['written_pitch']],duration_base=16,slashed=True)
+                    mode = strategy['selection'].get('selection_mode') or 'context_weighted'
+                    law, = laws_for(mode,seed,'grace_shape',((pid,event['measure_index']),))
+                    paths = chosen[1]
+                    long = selection['density']=='rich' and _q(event['duration'])>=Fraction(1,4)
+                    shape = draw(law,[POLICY,seed,pid,'approach',event['measure_index']],paths,
+                                 costs=[5*int((len(path)>1)!=long) for path in paths])
+                    row['grace']=dict(pitches=list(shape), duration_base=16, slashed=True)
                 plan=normalize_occurrences(dict(policy_id='notation-occurrences-v1',occurrences=[row]),measure_count=len(source['measures']))
                 candidates, groups = resolve_occurrences(source,plan), resolve_graces(source,plan)
                 accepted = (occupied.control(candidates[0], required=False) if candidates

@@ -586,6 +586,31 @@ class _ShapeHistory:
         # Only these older shapes can couple a proposal to a prior block.
         return any(i < start for i in self.delayed[index])
 
+    def proposal_joins(self, counts):
+        """Find narrow proposal separators inside long, densely coupled runs.
+
+        Unlike a true singleton these require an independent entrance and
+        an equality check. Bound the extra rejection factor to 4 per cut,
+        with at most two cuts between true proposal separators.
+        """
+        start = 0
+        for j, width in enumerate(counts):
+            if width != 1 and j+1 < len(counts):
+                continue
+            stop = j+1
+            if stop-start >= 48 and sum(len(self.delayed[k]) for k in range(start,stop)) >= 40:
+                cuts = []
+                for _ in range(min(2, (stop-start)//18-1)):
+                    # A deterministic partition, independent of shape draws.
+                    options = ((counts[p-1], abs(2*p-start-stop), p)
+                        for p in range(start+14, stop-13) if 1 < counts[p-1] <= 4
+                        and all(abs(p-i) >= 14 for i in cuts))
+                    choice = min(options, default=None)
+                    if choice is not None:
+                        cuts.append(choice[-1])
+                yield from sorted(cuts)
+            start = stop
+
     def separates(self, index):
         return index not in self.crossing
 
@@ -618,37 +643,77 @@ def guitar_proposal_scale(length):
     return 1 << min(26, 12000 // length) if length >= 96 else 0
 
 
+def _live_widths(ends, pitch_sets):
+    """Choice count across each cut, before and after half-open releases."""
+    width = 1
+    widths = []
+    releases = [1] * len(ends)
+    for i, end in enumerate(ends):
+        width //= releases[i]
+        if i < end:
+            size = len(pitch_sets[i])
+            width *= size
+            releases[end] *= size
+        widths.append(width)
+    return widths
+
+
 def _delayed_history(seed, musical, pitch_sets, following, laws, work, infos, layer_limit):
-    # Decide before the first draw. The product is an upper bound on the
-    # number of distinct live shape memories, not a feasibility judgment.
-    delayed = [[] for _ in musical]
-    active = {}
-    wide = False
+    """Put cheap older shapes in the proposal, then thin only the residue.
+
+    A busy chord must not force all other bars to pay the product of many
+    rejection probabilities. The schedule depends on admissible domains
+    and actual overlap before the first draw. It never chooses pitches.
+    Graph, resource, mass and correction limits are enforced independently.
+    """
+    from bisect import bisect_left
+    from .guitar_voicing import PROCEDURAL_GRAPH_STATES
+
+    n = len(infos)
+    starts = [row['at'] for row in infos]
+    last = list(range(n))
+    wanted = list(range(n))
+    lags = []
     for i, future in enumerate(following):
-        if len(pitch_sets[i]) < 2:
+        size = len(pitch_sets[i])
+        if size < 2:
             continue
-        # Even when the next weighted attack shares no *shape*, its motion
-        # cost can distinguish all previous pitches. Include that live choice
-        # in the width estimate before deciding which long lags to defer.
-        if future and laws[future[0]] != 'free':
-            active[i] = future[0]
+        # All still-sounding shapes occupy strings, including those from a
+        # free voice. Motion also reads the first following weighted attack.
+        held = bisect_left(starts, infos[i]['end'], i + 1) - 1
+        last[i] = max(held, future[0]) if future and laws[future[0]] != 'free' else held
+        wanted[i] = last[i]
         for j in future[1:]:
             if laws[j] != 'free' and not pitch_sets[i].isdisjoint(pitch_sets[j]):
+                wanted[i] = max(wanted[i], j)
+                lags.append((size * (j - last[i]), j, i))
+
+    delayed = [[] for _ in musical]
+    wide = max(_live_widths(wanted, pitch_sets), default=0) > layer_limit
+    if wide:
+        # Keep half the state budget available for the resource witnesses.
+        # The width estimate only budgets optional memory, never determines
+        # whether a musical transition is legal.
+        capacity = min(layer_limit, PROCEDURAL_GRAPH_STATES // (2 * n))
+        widths = _live_widths(last, pitch_sets)
+        for _, j, i in sorted(lags):
+            cuts = range(last[i], j)
+            size = len(pitch_sets[i])
+            if any(widths[k] * size > capacity for k in cuts):
                 delayed[j].append(i)
-                active[i] = j
-        active = {k: end for k, end in active.items() if end > i}
-        width = 1
-        # At a simultaneous or overlapping attack a free voice still
-        # occupies strings. Its shape crosses the boundary even when
-        # its history is invisible to all future motion preferences.
-        if i + 1 < len(infos) and infos[i]['end'] > infos[i+1]['at'] and i not in active:
-            width *= len(pitch_sets[i])
-        for k in active:
-            width *= len(pitch_sets[k])
-        wide |= width > layer_limit
-    if wide or (guitar_proposal_scale(len(musical)) and any(law != 'free' for law in laws)):
-        lags = delayed if wide else [[] for _ in musical]
-        return _ShapeHistory(seed, musical, tuple(map(tuple, lags)), work, laws)
+            else:
+                for k in cuts:
+                    widths[k] *= size
+                last[i] = max(last[i], j)
+    if wide or (guitar_proposal_scale(n) and any(law != 'free' for law in laws)):
+        return _ShapeHistory(seed, musical, tuple(tuple(sorted(row)) for row in delayed), work, laws)
+
+
+# Exact one-layer accelerators. Entries hold references to already materialized
+# resources and immutable history, not their Cartesian product or new graph
+# states. Exhausting this space affects reuse only.
+_EDGE_MEMO_LIMIT = 1024
+_SPELLING_LIMIT = 4096
 
 
 def _sample_event_graph(seed, mode, infos, domains, baseline, voices, work, *, state_limit, bass_voices=()):
@@ -718,6 +783,8 @@ def _sample_event_graph(seed, mode, infos, domains, baseline, voices, work, *, s
                        for i, layer in enumerate(musical))
     correction = _delayed_history(seed, musical, pitch_sets, following_attacks, laws, work, infos, GRAPH_LIMITS[1])
 
+    # The bounded spelling lookup has its own logical work contract.
+    # Once it fills, a repeated uncached adjustment still costs one check.
     motion = {}
 
     def advance_history(index, pitches, history, count):
@@ -725,7 +792,7 @@ def _sample_event_graph(seed, mode, infos, domains, baseline, voices, work, *, s
         if info.get('reset'):
             history = ((), None)
         if info.get('continuation'):
-            return 0, history
+            return 0, history, 0
         surcharges, previous = history
         local, current = _cost(info, by_music[index][pitches][0], previous)
         future = {}
@@ -753,7 +820,8 @@ def _sample_event_graph(seed, mode, infos, domains, baseline, voices, work, *, s
         if not joint_support:
             sums = tuple(sorted((layer, candidate, amount) for (layer, candidate), amount in future.items()))
             next_spelling = current if following and laws[following[0]] != 'free' else None
-            return (0 if laws[index] == 'free' else local), (sums, next_spelling)
+            return (0 if laws[index] == 'free' else local), (sums, next_spelling), 0
+        unretained = 0
         if following and laws[following[0]] != 'free':
             first = following[0]
             allowed = pitch_sets[first]
@@ -766,13 +834,15 @@ def _sample_event_graph(seed, mode, infos, domains, baseline, voices, work, *, s
                     work()
                     shape = by_music[first][candidate][0]
                     delta = _cost(infos[first], shape, current)[0] - _cost(infos[first], shape, None)[0]
-                    if len(motion) < 4096:
+                    if len(motion) < _SPELLING_LIMIT:
                         motion[adjustment_key] = delta
+                    else:
+                        unretained += 1
                 if delta:
                     key = first, candidate
                     future[key] = future.get(key, 0) + delta
         sums = tuple(sorted((layer, candidate, amount) for (layer, candidate), amount in future.items() if amount))
-        return (0 if laws[index] == 'free' else local), (sums, None)
+        return (0 if laws[index] == 'free' else local), (sums, None), unretained
 
     def musical_cost(info, positions, history):
         if info.get('reset'):
@@ -788,19 +858,11 @@ def _sample_event_graph(seed, mode, infos, domains, baseline, voices, work, *, s
             if len(shapes) >= period and shapes[-period] == pitches:
                 local += 6
         return local, (*history, (pitches, current))[-4:]
-    def advance(state, pitches, index):
-        nonlocal retained_resources, retained_music, seen_layer
-        if seen_layer != index:
-            seen_layer = index
-            seen_states.clear()
-            resource_sets.clear()
-        resources, histories, counts = state
-        info = infos[index]; voice = voices.index(info['event']['voice_id'])
-        group = count_groups[index]
-        updated_counts = list(counts)
-        if group is not None:
-            if counts[voice] and counts[voice] != len(pitches): return None
-            updated_counts[voice] = len(pitches) if last_count_use[group] > index else 0
+    memo_budget = min(_EDGE_MEMO_LIMIT, state_limit)
+    fingering, transitions = {}, {}
+
+    def position_edges(resources, pitches, index, voice):
+        info = infos[index]
         at, end = info['at'], info['end']; following = set()
         next_at = infos[index+1]['at'] if index+1 < len(infos) else None
         for held in resources:
@@ -824,6 +886,38 @@ def _sample_event_graph(seed, mode, infos, domains, baseline, voices, work, *, s
                 if resource not in following:
                     _require(len(following) < state_limit, 'FINITE_SAMPLING_RESOURCE_BUDGET_EXHAUSTED')
                     following.add(resource)
+        return frozenset(following)
+
+    def advance(state, pitches, index):
+        nonlocal retained_resources, retained_music, seen_layer
+        if seen_layer != index:
+            seen_layer = index
+            seen_states.clear()
+            resource_sets.clear()
+            fingering.clear()
+            transitions.clear()
+        resources, histories, counts = state
+        info = infos[index]; voice = voices.index(info['event']['voice_id'])
+        group = count_groups[index]
+        updated_counts = list(counts)
+        if group is not None:
+            if counts[voice] and counts[voice] != len(pitches): return None
+            updated_counts[voice] = len(pitches) if last_count_use[group] > index else 0
+        # Check the held fretboard once across every equivalent history.
+        # Charge the exact cold traversal on hits too. Search and accounting
+        # limits are properties of the problem, never of cache residency.
+        key = resources, pitches
+        if key in fingering:
+            following = fingering[key]
+            remaining = len(resources) * len(by_music[index][pitches])
+            while remaining > 0:
+                step = min(256, remaining)
+                work(step)
+                remaining -= step
+        else:
+            following = position_edges(resources, pitches, index, voice)
+            if len(fingering) < memo_budget:
+                fingering[key] = following
         if not following: return None
         # Prior spelling may belong to a different harmony; retain its actual
         # spelling with the history instead of deriving it from the new chord.
@@ -832,10 +926,21 @@ def _sample_event_graph(seed, mode, infos, domains, baseline, voices, work, *, s
             # would distinguish prefixes with identical resource completions.
             local, updated = 0, histories
         else:
-            local, history = advance_history(index, pitches, histories[voice], updated_counts[voice])
+            # Only the moving voice affects this recurrence. Neither a
+            # held string number nor the other line's articulation can
+            # affect the future spelling or the local motion cost here.
+            motion_key = pitches, histories[voice], updated_counts[voice]
+            if motion_key in transitions:
+                local, history, unretained = transitions[motion_key]
+                if unretained:
+                    work(unretained)
+            else:
+                local, history, unretained = advance_history(index, *motion_key)
+                if len(transitions) < memo_budget:
+                    transitions[motion_key] = local, history, unretained
             updated = list(histories)
             updated[voice] = history
-        key = frozenset(following)
+        key = following
         held_set = resource_sets.get(key)
         new_resources = 0 if held_set is not None else len(key)
         next_state = (key if held_set is None else held_set), tuple(updated), tuple(updated_counts)

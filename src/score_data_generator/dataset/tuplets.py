@@ -2,7 +2,7 @@
 from fractions import Fraction
 from math import isfinite
 from .contract import require
-from score_data_generator.notation.tab_presentation import printed_tuplet_selection, shared_guitar_tuplet_lanes
+from score_data_generator.notation.tab_presentation import printed_tuplet_selection, uses_tab_tuplet_lanes
 from .grouped_graph import _ratio
 
 
@@ -72,10 +72,45 @@ def validate_tuplets_source(semantic):
     require(all(e["tuplet_group_id"] is None or e["tuplet_group_id"] in groups for e in events.values()), "TUPLET_SOURCE_GROUP_MISSING")
 
 
+def _check_tab_stems(visual):
+    """Independently intersect actual TAB bracket segments with stem centrelines."""
+    from math import isfinite
+
+    stems = {}
+    arms = []
+    for obj in visual['objects']:
+        if obj['class_key'] not in {'stem', 'tuplet_bracket'}:
+            continue
+        geom = obj['geometry']
+        points = geom.get('points', ())
+        require(geom.get('frame') == 'CLEAN_PX' and geom.get('kind') == 'polyline'
+                and len(points) >= 2 and all(len(p) == 2 and all(isfinite(x) for x in p) for p in points),
+                'TAB_TUPLET_LINE_GEOMETRY')
+        lane = obj['system_id'], obj['display_staff_id']
+        if obj['class_key'] == 'stem':
+            x = points[0][0]
+            ys = [p[1] for p in points]
+            require(all(abs(px-x) < 1e-5 for px, _ in points) and max(ys) > min(ys),
+                    'TAB_TUPLET_STEM_AXIS')
+            stems.setdefault(lane, []).append((x, min(ys), max(ys)))
+        else:
+            arms.append((lane, points))
+    for lane, points in arms:
+        for (x1, y1), (x2, y2) in zip(points, points[1:]):
+            require(abs(x1-x2) < 1e-5 or abs(y1-y2) < 1e-5, 'TAB_TUPLET_BRACKET_AXIS')
+            for x, top, bottom in stems.get(lane, ()):
+                require(x < min(x1,x2)-1e-5 or x > max(x1,x2)+1e-5
+                        or min(y1,y2) > bottom+1e-5 or max(y1,y2) < top-1e-5,
+                        'TAB_TUPLET_STEM_INTERSECTION')
+
+
 def validate_tuplet_links(semantic, visual, alignment):
     validate_tuplets_source(semantic)
     from .nested_tuplets import validate_nested_tuplet_links
     validate_nested_tuplet_links(semantic, visual, alignment)
+    if (visual.get('coordinate_space') == 'CLEAN_PX' and uses_tab_tuplet_lanes(semantic)
+            and any(r['kind'] == 'tuplet' for r in semantic['relations'])):
+        _check_tab_stems(visual)
     display = printed_tuplet_selection(semantic)
     if display is None:
         return
@@ -130,7 +165,7 @@ def validate_tuplet_capture_parent(semantic, visual, alignment, clean_visual, *,
     require(set(clean) == set(child), "TUPLET_CAPTURE_CLEAN_GLYPH_MEMBERSHIP")
     from score_data_generator.notation.metric_rhythm import selected as metric_selected
     replay = None
-    if metric_selected(semantic) or shared_guitar_tuplet_lanes(semantic):
+    if metric_selected(semantic) or uses_tab_tuplet_lanes(semantic):
         from .primitive_transport import PrimitiveTransport
         require(type(transform) is dict and type(transform.get('transform')) is dict,
             'METRIC_TUPLET_CAPTURE_MAP_REQUIRED')

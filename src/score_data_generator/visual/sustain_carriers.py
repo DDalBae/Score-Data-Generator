@@ -1,10 +1,11 @@
 """Final-frame receipt for every actual sequential print carrier."""
-from score_data_generator.notation.sustain_carriers import allocate, selected, POLICY
+from score_data_generator.notation.sustain_carriers import allocate, policy_for, MEASURE_RESTS
 from .geometry import envelope_for_shapes
 
 
 def bind(index, graph, engraving, truth, alignment):
-    if not selected(engraving):return
+    policy = policy_for(engraving)
+    if policy is None:return
     plan = allocate(graph, engraving)
     measures = {n for s in engraving['systems'] if s['page_number']==truth['page_no'] for n in s['measure_numbers']}
     tab = (graph.get('tablature') or {}).get('view_kind') == 'tablature'
@@ -23,8 +24,9 @@ def bind(index, graph, engraving, truth, alignment):
     events={e['event_id']:e for e in graph['events']}
     represented = [r['relation_id'] for r in graph['relations']
         if r['relation_id'] in plan['represented_relation_ids'] and events[r['event_ids'][0]]['measure_index'] in measures]
-    receipt = dict(policy_id=POLICY, carriers=rows, represented_relation_ids=represented,
-        source_relation_status='REPRESENTED_BY_CONTINUOUS_SUSTAIN_CARRIER',
+    receipt = dict(policy_id=policy, carriers=rows, represented_relation_ids=represented,
+        source_relation_status=('NO_RELATION_ABSORBED' if policy == MEASURE_RESTS
+             else 'REPRESENTED_BY_CONTINUOUS_SUSTAIN_CARRIER'),
         source_events='UNCHANGED', performed_attacks='TIE_MERGED_SOURCE_AUTHORITY')
     truth['sustain_carriers']=receipt
     alignment['sustain_carriers']=receipt

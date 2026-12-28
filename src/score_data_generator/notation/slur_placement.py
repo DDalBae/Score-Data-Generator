@@ -127,11 +127,11 @@ def merge_readability_hints(score, engraving, report):
 def _context_hints(score, report):
     """Exterior native lanes for the explicit contextual expression owner.
 
-    The lower boundary staff and a declared down-stem voice use the lower lane.
+    The lower boundary staff and a declared down-stem voice normally use the
+    lower lane. In TAB the rhythm beam sits outside all six string lines.
     This is source-derived routing, not a waiver of the final silhouette gate.
     Historical expression selections and explicit relation directions survive.
     """
-    from fractions import Fraction
     notation = getattr(getattr(score, 'musical', None), 'notation', None)
     selection = getattr(notation, 'expression_plan', None)
     from .expression_plan import CONTEXT_POLICIES
@@ -140,10 +140,19 @@ def _context_hints(score, report):
     from score_data_generator.core.wire import json_value
     from .expression_plan import context_slurs
     selected = {r['relation_id'] for r in context_slurs(score, json_value(selection))}
+    return _place_context_slurs(score, report, selected)
+
+
+def _place_context_slurs(score, report, selected):
+    """Route an exact selected set independently of optional legato sampling."""
+    from fractions import Fraction
     events = {e.event_id: e for e in score.events}
     leaves = {n.note_id: e for e in score.events for n in e.notes}
     staves = {s.staff_id: s for s in score.staves}
     voices = {v.voice_id: v for v in score.voices}
+    tab = getattr(score.musical, 'tablature', None)
+    courses = ({a.note_id: a.string_number for a in tab.assignments}
+               if getattr(tab, 'view_kind', None) == 'tablature' else {})
     prefix = {}; clock = Fraction(0)
     for measure in score.measures:
         prefix[measure.number] = clock
@@ -184,10 +193,21 @@ def _context_hints(score, report):
                 for v in score.voices) == 1:
             peak = _boundary_peak_obstacles(own, first, last)
         if order == {True} or lower_boundary or down_voice or peak:
-            rows.append(dict(relation_id=relation.relation_id, source_curvedir='above', curvedir='below',
+            # A lower-layer phrase can sound on the top string while the
+            # other layer rests. A deep lower arc can return through its own
+            # down beam. Use the free exterior lane from the native MEI step.
+            top = (bool(courses) and not other and down_voice
+                and staff.coordinate_policy == 'tablature_string_lines' and staff.line_count == 6
+                and first.measure_index == last.measure_index and first.beam_group_id is not None
+                and all(e.beam_group_id == first.beam_group_id for e in own)
+                and all(len(e.notes) == 1 and courses.get(e.notes[0].note_id) == 1
+                        for e in (first, last)))
+            rows.append(dict(relation_id=relation.relation_id, source_curvedir='above',
+                curvedir='above' if top else 'below',
                 mixed_beam_ids=[], obstacle_note_ids=sorted(owners.union(peak)),
                 native_type='strategy-context-slur-routing-v1', native_corresp_ids=list(anchors),
-                reason=('contextual_motif_upper_leap_at_anchor' if peak else
+                reason=('contextual_top_string_over_down_beam' if top else
+                    'contextual_motif_upper_leap_at_anchor' if peak else
                     'contextual_motif_declared_stem_or_boundary_lane')))
     return {**report, 'slur_overrides': sorted(rows, key=lambda r: r['relation_id'])}
 

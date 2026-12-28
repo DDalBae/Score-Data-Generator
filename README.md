@@ -1,200 +1,116 @@
 # Score Data Generator
 
-**Generate a piece of music, print it in several forms, and trace each printed note back to its source.**
+**English** · [한국어](README.ko.md)
 
-[Quick start](#quick-start) · [Request guide](#request-guide) · [Output files](#output-files) · [Datasets](#datasets) · [Current limitations](#current-limitations)
+**Generate sheet music, MIDI, and note-level ground truth from one score.**
 
-Score Data Generator is a rule-based Python toolkit for creating synthetic sheet music and aligned ground truth for optical music recognition (OMR). A JSON request describes the music. The generator writes a structured score, projects it into the requested forms of notation, and can render pages with labels and staff masks.
+Score Data Generator is a rule-based Python toolkit. Describe an ensemble, meter, and length in JSON, then explore the music as a full score, individual parts, or guitar tablature. For optical music recognition (OMR) datasets, you can trace a printed notehead back to its voice, pitch, and onset.
 
-A note tied across a barline illustrates why the distinction matters. A score reader needs both written notes, a MIDI player needs one attack, and an image dataset needs the position of each printed notehead. This project keeps those representations linked by ID.
+**Developer preview** · CPython 3.13 · Music engraving by [Verovio](THIRD_PARTY_NOTICES.md)
 
-**Developer preview · 0.1.0a2 · CPython 3.13**
+[Quick start](#quick-start) · [One piece, two notations](#one-piece-two-notations) · [Request guide](#request-guide) · [Output files](#output-files) · [Datasets](#datasets) · [Current limitations](#current-limitations)
 
-Music engraving by [Verovio 6.2.1](https://book.verovio.org/introduction/licensing.html) (GNU LGPLv3), installed separately. [Third-party notices](THIRD_PARTY_NOTICES.md) · [Project rights](LICENSE.md)
+| Solo piano · 3/4 | Two B♭ clarinets and cello · 4/4 |
+| :---: | :---: |
+| [![Eight bars of piano music alternating chordal accompaniment with moving inner voices.](docs/images/piano.png)](docs/images/piano.png) | [![Eight-bar trio score with staggered rhythms and tuplets across three parts.](docs/images/trio.png)](docs/images/trio.png) |
+| The short chords in bar 1 break into separate notes in bar 2. In bar 3 the accompaniment comes in first. | Compare the second clarinet’s quintuplet in bar 2 with the staggered triplets in bar 7. |
 
-## What you can do
-
-| Goal | Starting point | Result |
-| --- | --- | --- |
-| Inspect a piece before printing | `compose` | Timed notes, rests, chords and relations in JSON, plus MEI notation |
-| Hear the timing | `compose --midi …` | A MIDI file and a record of how source notes map to performed time |
-| Compare two notations of one performance | [Guitar request](examples/guitar.json) | Staff notation and six-line TAB with separate page layouts |
-| Study a score and its parts | [Trio with parts](examples/trio-parts.json) | Views of the same ensemble with source references and instrument transposition |
-| Check the printed result | `preview` | Local PNG pages and a list of their paths |
-| Build an annotated dataset | `run` → `export` → `verify-package` | A portable package with semantic data, page geometry, images and masks |
-
-The source and MIDI workflow runs with the Python standard library. Printing adds native dependencies. Verified dataset generation has stricter host requirements.
+Select an image to open the original page. These examples come from a development build. The commands below generate new music from the example requests.
 
 ## Quick start
 
-Extract the source archive and open a terminal in the directory containing `pyproject.toml`. Use CPython 3.13. On Windows, `py -3.13` can replace `python`. The launcher selects the local `src` directory for the process. You do not need Git, an editable install or a separate asset store for composition.
+Run the commands from the directory containing `pyproject.toml` with CPython 3.13. On Windows you can use `py -3.13` in place of `python`. Choose a **new output path outside the project** for each run.
 
-Choose a **new output path outside the project** for each run. The commands below create sibling directories. Existing outputs are protected.
+### 1. Compose and hear eight bars of piano music
 
-### 1. Compose eight bars of piano music
+Composition and MIDI export use only the Python standard library.
 
 ```sh
 python -B tools/source_python.py compose --request examples/piano.json --options examples/options/two-pages.json --midi notes --output ../piano-demo
 ```
 
-Open `../piano-demo/score.mei` in a viewer that supports the Music Encoding Initiative (MEI) format, or play `../piano-demo/preview.mid`. A completed composition writes `composition.json` with status `SOURCE_AND_MEI`. The command makes no native engraving calls.
+Play `../piano-demo/preview.mid` or open `score.mei` in a viewer that supports the Music Encoding Initiative (MEI) format.
 
-### 2. Follow a tie from notation to sound
+> **Why are there more written notes than MIDI attacks?**
+>
+> In a previous piano run, we counted **177 written notes** (including each pitch in a chord) and **176 attacks**. One note tied from bar 4 into bar 5. The page needed two noteheads and playback needed only one attack. The examples make fresh musical choices on each run, so your counts may differ.
 
-Run this Python snippet from the same project directory after step 1.
+### 2. Render PNG pages
 
-```python
-import json
-from pathlib import Path
-
-root = Path("../piano-demo")
-score = json.loads((root / "source.json").read_text(encoding="utf-8"))
-timing = json.loads((root / "timing.json").read_text(encoding="utf-8"))
-
-events = {event["event_id"]: event for event in score["events"]}
-tie = next(r for r in score["relations"] if r["kind"] == "tie")
-print([events[key]["measure_index"] for key in tie["event_ids"]])
-print(sum(len(event["notes"]) for event in events.values()), len(timing["notes"]))
-```
-
-For the supplied piano request the output is `[4, 5]` and `177 176`. A note in bar 4 continues into bar 5 without a second attack. The example counts pitches inside chords separately. Its numbers apply to this input and revision.
-
-### 3. Render the pages
-
-With an environment that provides compatible wheels, install the optional dependencies once. Use the same Python interpreter for both commands.
+On a platform with compatible wheels, install the optional rendering dependencies once. Use the same interpreter for both commands.
 
 ```sh
 python -m pip install -r requirements-render.txt
 python -B tools/source_python.py preview --composition ../piano-demo --output ../piano-print
 ```
 
-Open `../piano-print/preview.json`. Its `png` array lists paths relative to `piano-print`. The first piano page is `music/fonts/bravura/raster/page_001.png`. The preview checks the saved inputs, renders all requested views and verifies the resulting source against the composition. The completion file is written only after those checks pass.
+The `png` array in `../piano-print/preview.json` lists the relative path of each page.
 
-## Request guide
+## One piece, two notations
 
-Start with a copy of [`examples/solo.json`](examples/solo.json). It fixes the instrument family, length, difficulty and seed while leaving the exact instrument and other musical choices to the planner.
+| Guitar in standard notation · 6/8 | The same piece in six-line TAB |
+| :---: | :---: |
+| [![Two guitar voices in standard notation with a B minor chord diagram.](docs/images/guitar.png)](docs/images/guitar.png) | [![The same guitar passage in tablature with strings and fret numbers.](docs/images/guitar-tab.png)](docs/images/guitar-tab.png) |
 
-```json
-{
-  "body_measures": 8,
-  "difficulty": "D3",
-  "family": "solo_pitched_wind_brass",
-  "policy_id": "shared-music-request",
-  "root_seed": 8229455964951299531
-}
-```
-
-Inspect the selected conditions without composing or rendering the piece.
+Follow the upper slur in bar 3 and the lower slur in bar 6. The staff shows pitch, while TAB shows the string and fret for each note. The two views share the same notes and timing and can use different line breaks.
 
 ```sh
-python -B tools/source_python.py support --explain --request examples/solo.json
-```
-
-`VALIDATED_SELECTIONS_ONLY` means the planner can resolve these conditions. Musical feasibility and printable layout are checked later.
-
-| Field | What it controls |
-| --- | --- |
-| `root_seed` | Integer from 0 through 2⁶³ − 1. Omit it or use `"auto"` to draw a seed for that invocation. |
-| `family`, `instrument`, `parts` | Instrument capabilities, roles and available score views. An explicit combination must be supported. |
-| `body_measures`, `meter`, `quarter_bpm` | Body length, meter such as `[3, 4]`, and quarter-note tempo. Accepted combinations depend on the route. |
-| `difficulty` | A generation profile from D1 to D5 where supported. It shapes musical decisions before note generation. |
-| `composition_strategy` | Where planning starts. Available strategies include functional harmony, melodic lines, changing pitch collections and a sequence of sections. |
-| `selection_mode` | How eligible choices are sampled at decisions that use this setting. |
-| `phrase_form` | Set the form when supported. `"evolving"` lets eligible phrases refer to earlier material and vary their lengths. |
-| `development_scope` | On eligible routes, use `"independent"` for distinct voice activity or `"shared"` for coordinated development. |
-| `primary_pages`, `all_parts` | Main document length and whether to request individual parts. Separate layout options can specify breaks for each view. |
-
-**Randomness and constraints.** `context_weighted` applies musical preferences to eligible choices. `free` omits those preference costs for the applicable draw. `mixed` chooses between the two by episode. All three retain hard constraints such as range, duration and ties. A free draw does not imply a uniform distribution over complete scores.
-
-**Reproducibility.** Save the request, layout options, code revision and resource profile. The resolved integer is in `resolved.json` under `request.root_seed`. Put that value into the original request before replaying an automatic seed. Separate invocations with `"auto"` can choose different seeds. Some JSON editors round integers above 2⁵³ − 1.
-
-## Working with different instruments
-
-### Trace a phrase across voices
-
-Try the [16-bar piano request](examples/piano-evolving.json) to inspect an evolving form with a common-chord pivot. The [wind quintet request](examples/quintet-independent.json) uses independent voice development. Both examples expose their planning decisions before you commit to a full composition.
-
-```sh
-python -B tools/source_python.py support --explain --request examples/piano-evolving.json
-python -B tools/source_python.py support --explain --request examples/quintet-independent.json
-```
-
-To compare the parts after composition, group the events in `source.json` by `voice_id` and `measure_index`. Look for a rest at the start of one voice while a second voice sustains a note. Follow the tie relations before counting new attacks.
-
-### Compare two piano settings
-
-```sh
-python -B tools/source_python.py compose --request examples/piano-d4.json --options examples/options/two-pages.json --midi notes --output ../piano-d4
-```
-
-The [D3](examples/piano.json) and [D4](examples/piano-d4.json) inputs share a seed, 3/4 meter and eight bars. D4 also enables adaptive staff spacing. Compare the voices and attacks in `source.json` and `timing.json` before attributing a visual difference to musical density.
-
-### Inspect transposition and TAB
-
-```sh
-python -B tools/source_python.py compose --request examples/trio.json --options examples/options/two-pages.json --midi ensemble --output ../trio-demo
 python -B tools/source_python.py compose --request examples/guitar.json --options examples/options/guitar.json --midi ensemble --output ../guitar-demo
 ```
 
-- **Trio** — The flute, B-flat clarinet and cello share a timeline. Compare `written_pitch` with `sounding_midi` on a clarinet note. This request asks for a full score. [`trio-parts.json`](examples/trio-parts.json) also requests the parts.
-- **Guitar** — Open `score.mei` and `views/tab_001/score.mei` from the guitar output. The [layout options](examples/options/guitar.json) let the two views break systems independently. Both describe one performance. Use `--midi ensemble` for this two-voice guitar example. This mode can play the timed notes of a single instrument and preserves the source timing across voices. It leaves ornaments unrealized.
+Compare `../guitar-demo/score.mei` with `../guitar-demo/views/tab_001/score.mei`. This example uses `--midi ensemble` to play both voices of a single guitar together.
 
-The [example index](examples/README.md) also covers string quartet, wind quintet, marimba, band, chamber ensemble, wordless voice with piano, SATB and lead sheet. The advanced requests use separate commands for explicit generation plans and harmony-only charts.
+## Request guide
+
+Copy a request from `examples/` and edit the musical conditions. The collection also covers string quartet, wind quintet, marimba, band, and wordless voice with piano.
+
+| Goal | Fields | What to expect |
+| --- | --- | --- |
+| Choose instruments | `family`, `instrument`, `parts` | Instruments have distinct ranges, transpositions, techniques, and score views. |
+| Set length and meter | `body_measures`, `meter`, `quarter_bpm` | `[3, 4]` means 3/4 time. Tempo is measured in quarter notes per minute. |
+| Shape the phrases | `difficulty`, `phrase_form`, `development_scope` | Supported ensembles can transform earlier material or develop voices independently. |
+| Choose a musical starting point | `composition_strategy`, `selection_mode` | Start from harmony, melodic lines, or pitch collections and sample eligible choices. |
+| Plan the printed score | `primary_pages`, `all_parts` | The score and individual parts can have separate line breaks. |
+
+`context_weighted` uses musical preferences. `free` omits those preference costs for an eligible decision. `mixed` switches between the two by episode. All three respect range, duration, and ties. A free choice at one step does not imply a uniform distribution over complete pieces.
+
+Use `support --explain` to inspect the requested combination before composition. Note allocation and page layout are checked later.
+
+```sh
+python -B tools/source_python.py support --explain --request examples/quintet-independent.json
+```
 
 ## Output files
 
-| Location | What to examine |
+| File | What to inspect |
 | --- | --- |
-| `request.json`, `options.json` | The input conditions and layout choices supplied by the caller |
-| `resolved.json`, `selection.json` | Automatic decisions and the concrete request |
-| `plan.json` | The plan, required views, budgets and resource binding |
-| `source.json` | Measures, parts, voices, events, individual notes, controls and relations |
-| `engraving.json`, `score.mei` | The engraving plan and initial notation for the primary view |
-| `views/<id>/` | Projected source, engraving plan and MEI for another requested view |
-| `preview.mid`, `timing.json` | Optional MIDI performance and exact timing links |
-| `composition.json` | Completed composition, view list and file hashes |
-
-The piano example stores onset and duration as fractions of a whole note. A chord is one event with multiple notes. A rest occupies time. A tie joins written notes across events. A view can change spelling, display staff or page breaks while retaining links to the underlying musical material.
+| `source.json` | Measures, voices, notes, rests, exact onsets and durations, and relations such as ties |
+| `engraving.json`, `score.mei` | Display decisions and notation for the main view |
+| `views/<id>/` | Additional views such as parts or guitar TAB |
+| `preview.mid`, `timing.json` | Optional MIDI and the link from source notes to playback times |
+| `composition.json` | Completion status, available views, and file integrity information |
 
 ## Datasets
 
-For aligned labels, use the [qualified generation and export instructions](docs/RUNNING.md#qualified-run-and-independent-verification). A local `preview` directory cannot be used as an accepted dataset run.
+For labeled pages, follow the [qualified generation and verification guide](docs/RUNNING.md#qualified-run-and-independent-verification) to run `run` → `export` → `verify-package`. Use `preview` for visual inspection.
 
-1. Prepare a verified resource cache and compose a plan for the pinned host.
-2. Run the plan. All required views of a piece must pass before any requested capture variants are made.
-3. Export the accepted parent with its views. The package records the final page geometry, source links and coordinate transforms.
-4. Run `verify-package` on the exported bytes in a fresh process. Full verification decodes the images and masks. `--metadata-only` omits array decoding.
+Once all required views pass, the dataset workflow records coordinate transforms between the clean pages and their derived images. A separate process can check the exported package, including source links, printed symbols, images, and masks. The `--metadata-only` option skips decoding image and mask arrays.
 
-| Staff mask | Meaning |
+| Mask | What it describes |
 | --- | --- |
-| `amodal_staff_coverage` | Antialiased coverage of the staff lines, including portions hidden by other notation |
-| `overlap_ignore` | Pixels where staff and non-staff marks overlap |
-| `sampling_valid_mask` | Pixels inside the valid source sampling domain |
-
-The [architecture guide](docs/ARCHITECTURE.md) maps each stage to the Python modules that implement it.
+| `amodal_staff_coverage` | Staff line coverage per pixel, including segments hidden by notation |
+| `overlap_ignore` | Regions where staff lines intersect other marks |
+| `sampling_valid_mask` | Pixels that map to valid locations in the source image |
 
 ## Current limitations
 
-- **Instrument combinations.** Available techniques, meters, page budgets and MIDI modes depend on the chosen family. Some valid requests have no feasible musical realization or no acceptable layout within the supplied candidates.
-- **Musical variety.** Different seeds can still produce similar contours, textures or phrase shapes. The generator does not guarantee a unique piece per seed. Difficulty profiles have not been calibrated against human performance grades.
-- **Playback.** MIDI represents selected pitches and timing. Expressive dynamics, articulation, fingering, resonance and instrumental technique are not fully simulated. A chord-symbol chart alone cannot supply a complete performance.
-- **Layout and cost.** Dense passages and multiple views can make search, engraving and verification slow. A layout can fail even after composition succeeds. Geometric checks do not establish flawless ink separation or human readability.
-- **Portability.** Local verification used Windows x64 and CPython 3.13.9. The qualified dataset path checks exact binary and font digests. Other physical machines, Linux and macOS have not been independently verified for this release.
-- **Scope.** Current input and package contracts are supported. Earlier formats may be rejected. This project generates scores and ground truth. It does not read scanned scores, train models or measure recognition accuracy.
+- **Variety** — Pieces can share contours and accompaniment patterns. Difficulty controls generation and has not been calibrated against human performance grades.
+- **Combinations and layout** — Each ensemble supports a specific set of meters, techniques, and views. A valid composition can still exceed its page budget. Dense scores with many parts can take longer to generate and verify.
+- **Playback** — MIDI is useful for checking pitch and timing. Support for ornament realization, articulation, pedal resonance, and expressive playing is limited.
+- **Portability** — The public preview was checked locally on Windows x64 with CPython 3.13.9. The dataset workflow also checks binaries and fonts. Other machines and operating systems remain unverified.
 
-One Windows run of the eight-bar piano example took about **28 seconds to compose with MIDI** and **67 seconds to render the two-page preview**. These are separate measurements on one machine. Input, hardware and cache state affect the timings. See [local verification and limits](docs/PIPELINE_PROGRESS.md).
+## Documentation and licensing
 
-## Troubleshooting
+[Running locally](docs/RUNNING.md) · [Architecture](docs/ARCHITECTURE.md) · [Verification scope](docs/PIPELINE_PROGRESS.md) · [Contributing](CONTRIBUTING.md)
 
-| Symptom | First check |
-| --- | --- |
-| A command refuses the output path | Pick a new sibling directory. A failed attempt may leave partial files. |
-| A request is rejected | Inspect `support --explain`, the explicit fields and the first error. Preserve the original seed when reporting it. |
-| PNG rendering fails | Check the Python environment, locked wheel versions and resources. Look for the completion receipt before using partial output. |
-| A dataset run rejects the host | Compare the actual host with [the pinned profile](docs/RUNNING.md). Editing hashes would invalidate the comparison. |
-
-## Development and licensing
-
-Run `python -B tools/source_python.py --help` for the command list. See [contributing](CONTRIBUTING.md) for the focused tests and [validation scope](docs/PIPELINE_PROGRESS.md) for the checks completed locally.
-
-The project is a developer preview. No open-source license has been selected for the project's own materials. See [project rights](LICENSE.md) and [third-party notices](THIRD_PARTY_NOTICES.md), including the GNU LGPLv3 and GPLv3 texts for Verovio.
+Engraving uses Verovio 6.2.1 (GNU LGPLv3), installed separately. The project’s own materials do not yet have an open-source license. See [project rights](LICENSE.md) and [third-party notices](THIRD_PARTY_NOTICES.md).

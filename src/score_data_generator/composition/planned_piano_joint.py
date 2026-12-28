@@ -35,19 +35,22 @@ class PianoJointAllocation:
             59 if onset < Fraction(1, 4) else 67)
 
 
-def allocate_joint(intent, parts, staves, voices, measures):
-    notation = intent.get("notation") or {}
+def allocate_joint(notation, parts, staves, voices, measures, polyphony):
+    """Use the same typed voice and rapid-window decisions before and after emission."""
     if not notation.get("joints"):
         return None
     part = next(p for p in parts if p.instrument_id == "piano")
     upper, lower = sorted((s for s in staves if s.part_id == part.part_id), key=lambda s: s.number)
-    if "polyphony" in intent:
-        from .polyphony import PianoTextureAllocation
-        texture = PianoTextureAllocation(intent, parts, staves, voices, measures)
-        available = [m.number for m in measures if m.kind == "complete" and not texture.fast(m.number)][:4]
+    if polyphony is not None:
+        from score_data_generator.core.polyphony import PolyphonyPlan
+        if not isinstance(polyphony, PolyphonyPlan) or polyphony.part_id != part.part_id:
+            raise ValueError("POLYPHONY_JOINT_REQUIRES_SUSTAINED_PIANO")
+        available = [m.number for m in measures if m.kind == "complete"
+                     and not any(w.start_measure <= m.number <= w.end_measure
+                                 for w in polyphony.windows)][:4]
         if len(available) < 2:
             raise ValueError("POLYPHONY_JOINT_REQUIRES_TWO_RELIEF_BARS")
-        roles = {role: voice for voice, role in texture.voices.items()}
+        roles = {v.role: v.voice_id for v in polyphony.voice_roles}
         return PianoJointAllocation(available[0], part.part_id, upper.staff_id, lower.staff_id,
             roles["melody"], roles["bass"], roles["arpeggio"] if "cross_staff:beam" in notation.get("targets", ())
             or any("beam" in joint for joint in notation["joints"]) else None, tuple(available[1:]))
@@ -62,11 +65,9 @@ def allocate_joint(intent, parts, staves, voices, measures):
 def attach_planned_joint(score):
     """Attach controls to the already allocated cells without replacing events."""
     notation = score.musical.notation
-    from dataclasses import asdict
-    intent = {"notation": {"joints": notation.joints, "targets": notation.targets}}
-    if score.musical.polyphony is not None:
-        intent["polyphony"] = asdict(score.musical.polyphony.policy)
-    allocation = allocate_joint(intent, score.parts, score.staves, score.voices, score.measures)
+    allocation = allocate_joint({"joints": notation.joints, "targets": notation.targets},
+                                score.parts, score.staves, score.voices, score.measures,
+                                score.musical.polyphony)
     if allocation is None:
         return score
     for measure in (allocation.measure, *allocation.extra_measures):

@@ -145,12 +145,13 @@ def validate_graph_links(semantic, visual, alignment, document, row, page_order,
     from .expression_plan_graph import validate_expression_document
     validate_expression_document(semantic, visual, alignment, document, _engraving)
     if semantic.get("kit_map_id") == "omr-bounded-drum-kit-tom-v2":
-        from .percussion_graph import validate_metered_percussion
+        from .percussion_graph import validate_beam_marks, validate_metered_percussion
+        validate_beam_marks(visual)
         validate_metered_percussion(semantic, visual, alignment)
         if semantic.get('percussion_groove') is not None:
             from .percussion_groove import validate_source,validate_time_links
             validate_source(semantic)
-            validate_time_links(semantic,visual,alignment)
+            validate_time_links(semantic, visual, alignment, page_policy=(_engraving or {}).get('page_layout'))
     if _session is None or _content_keys is None:
         document_links(document, events, ids, page_order)
     else:

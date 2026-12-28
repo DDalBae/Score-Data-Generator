@@ -28,7 +28,8 @@ def resolve_band_request(value, seed, receipts, pick):
     supported = {'policy_id', 'family', 'preset', 'root_seed', 'difficulty', 'meter',
         'body_measures', 'primary_pages', 'concert_fifths', 'quarter_bpm', 'tempo_word',
         'phrase_form', 'all_parts', 'composition_strategy', 'expression', 'beat_groups', 'meter_timeline',
-        'tempo_change', 'tuplet', 'presentation', 'presentation_seed', 'capture', 'budgets'}
+        'tempo_change', 'tuplet', 'presentation', 'presentation_seed', 'capture', 'budgets',
+        'selection_mode'}
     if set(value) - supported:
         raise ValueError('BAND_UNSUPPORTED_LOCK:' + ','.join(sorted(set(value) - supported)))
     if value.get('family', 'mixed_ensemble') != 'mixed_ensemble' or value['preset'] != 'rock_pop_fullkit':
@@ -55,6 +56,10 @@ def resolve_band_request(value, seed, receipts, pick):
         raise ValueError('PROCEDURAL_ALL_PARTS_BOOL')
     if 'composition_strategy' in value and value['composition_strategy'] != 'line_first':
         raise ValueError('BAND_MELODY_STRATEGY')
+    from score_data_generator.notation.selection_law import MODES
+    receipts.append(dict(field='composition_strategy', selected='line_first',
+                         origin='explicit' if 'composition_strategy' in value else 'band_default'))
+    mode = pick('selection_mode', MODES, 'selection_law')
     ps = value.get('presentation_seed', integer([CURRENT_POLICY, seed, 'presentation'], 2 ** 63))
     if type(ps) is not int or not 0 <= ps < 2 ** 63:
         raise ValueError('PROCEDURAL_PRESENTATION_SEED')
@@ -74,20 +79,27 @@ def resolve_band_request(value, seed, receipts, pick):
         views=dict(part_indices=parts, page_count=1, compress_rests=False,
             written_policy='written', parent_count=None),
         time_controls=[dict(kind='tempo', text=word, measure_index=1, bpm=bpm)])
-    if 'composition_strategy' in value:
-        music['rhythm_section']['melody_strategy'] = value['composition_strategy']
-    if value.get('expression'):
-        if 'melody_strategy' not in music['rhythm_section']:
-            raise ValueError('BAND_EXPRESSION_REQUIRES_LINE')
+    music['rhythm_section'].update(melody_strategy='line_first', selection_mode=mode)
+    # Grades sharing an eighth or sixteenth grid still differ in the
+    # number of attacks available to the line and its answering players.
+    # Keep the named form, seed, register, beat grouping and roster fixed.
+    if grade in ('D2', 'D4'):
+        band = music['rhythm_section']
+        band['bass_connecting_notes'] = False
+        band['fill_every_measures'] = 8 if grade == 'D2' else 4
+        band['phrase_activity'] = 'reduced'
+    if pick('expression', (True, False), 'expression'):
         from fractions import Fraction
         from score_data_generator.core.instrumentation import normalize_instrumentation
+        from score_data_generator.notation.band_development import lead_marks
         from score_data_generator.notation.rhythm_section import (RhythmSectionPolicy, normalize_rhythm_section,
             band_line_materials)
         roster = normalize_instrumentation(music['instrumentation'])
         ids = {p['instrument_id']: p['part_id'] for p in roster['parts']}
         selection = RhythmSectionPolicy(**normalize_rhythm_section(music['rhythm_section']))
         marked = set()
-        for bar, (speaker, atoms) in enumerate(band_line_materials(selection, music['densities'][0]), 1):
+        statements = band_line_materials(selection, music['densities'][0])
+        for bar, (speaker, atoms) in enumerate(statements, 1):
             if speaker in marked:
                 continue
             onset = Fraction()
@@ -101,6 +113,7 @@ def resolve_band_request(value, seed, receipts, pick):
             marked.add(speaker)
         if marked != {'voice_soprano', 'piano'}:
             raise ValueError('BAND_PHRASE_RESPONSE_REQUIRED')
+        music['notation'] = lead_marks(selection, music['densities'][0], ids, statements)
     raw = dict(schema_version='sdg_generation_request', root_seed=seed,
         families=[dict(family='ensemble_score_bounded', count=1, music=music)])
     for key in ('capture', 'budgets'):
@@ -216,7 +229,11 @@ def musical_music(value, family, *, canonical=False):
         from .notation_request import normalize_notation
         from score_data_generator.notation.sectional_form import selected_v2 as form_v2
         from score_data_generator.notation.beat_repeats import selected_v2 as beat_v2
-        result['notation'] = normalize_notation(result['notation'], family, measure_count=max(result['measure_counts']) if form_v2(result) or beat_v2(result.get('beat_repeats')) else 8)
+        from score_data_generator.notation.rhythm_section import timed_band
+        long_form = (form_v2(result) or beat_v2(result.get('beat_repeats'))
+                     or timed_band(result.get('rhythm_section')))
+        notation_bars = max(result['measure_counts']) if long_form else 8
+        result['notation'] = normalize_notation(result['notation'], family, measure_count=notation_bars)
         if 'expression_plan' in result['notation'] and 'composition' not in result:
             raise ValueError('EXPRESSION_PLAN_REQUIRES_COMPOSABLE_MUSIC')
     axes = {'densities': ('sparse', 'medium', 'dense'), 'register_profiles': ('normal', 'low', 'high'), 'concert_fifths': range(-7, 8) if 'grammar' in result else range(-2, 3), 'measure_counts': range(4, 129) if 'page_layout' in result else range(4, 17), 'page_counts': range(1, 5), 'part_counts': (len(result['instrumentation']['parts']),) if 'instrumentation' in result else (6, 7, 8) if family == 'ensemble_score_bounded' else tuple(defaults['part_counts']), 'textures': TEXTURES[family]}
@@ -242,7 +259,9 @@ def musical_music(value, family, *, canonical=False):
             targets.add('pedal:span')
         if result['tie_at_page_boundary']:
             targets.add('relation:tie')
-        result['notation'] = normalize_notation({**result['notation'], 'targets': sorted(targets)}, family, measure_count=max(result['measure_counts']) if form_v2(result) or beat_v2(result.get('beat_repeats')) else 8)
+        if sorted(targets) != result['notation']['targets']:
+            result['notation'] = normalize_notation({**result['notation'], 'targets': sorted(targets)},
+                                                    family, measure_count=notation_bars)
     if result['continuity_policy'] not in {'all_selected_pages', 'multi_page_only'}:
         raise ValueError('INVALID_CONTINUITY_ALLOCATION_POLICY')
     boundary = max if result['continuity_policy'] == 'multi_page_only' else min
@@ -277,7 +296,7 @@ def musical_music(value, family, *, canonical=False):
         composition_views = {k: v for k, v in views.items() if k != 'ossia_views'}
     if 'composition' in result and 'notation' in result:
         from score_data_generator.notation.composable_expressions import check_selection
-        check_selection(result['notation'], phrase_piano=phrase_piano, measure_count=max(result['measure_counts']) if form_v2(result) or beat_chain else 8)
+        check_selection(result['notation'], phrase_piano=phrase_piano, measure_count=notation_bars)
         if 'harmony_policy' in views:
             if views['harmony_policy'] != 'written':
                 raise ValueError('COMPOSITION_REQUEST_AXES_OR_VIEWS_SCOPE')
@@ -354,7 +373,7 @@ def musical_music(value, family, *, canonical=False):
         selected_points = grouped and 'composition' in result and ('notation' in result)
         if selected_points:
             from score_data_generator.notation.composable_expressions import check_selection
-            check_selection(result['notation'], phrase_piano=phrase_piano, measure_count=max(result['measure_counts']) if form_v2(result) or beat_chain else 8)
+            check_selection(result['notation'], phrase_piano=phrase_piano, measure_count=notation_bars)
         if type(result['time_controls']) is not list:
             raise ValueError('METER_TIMELINE_TIME_CONTROLS_LIST')
         if family != ('piano_grand_staff' if metered else 'lead_sheet') or any((x != 'normal' for x in result['register_profiles'])) or result['page_counts'] != [1] or (result['part_counts'] != [1]) or any((not 4 <= x <= 16 for x in result['measure_counts'])) or indices or spans or result['tie_at_page_boundary'] or ('polyphony' in result and (not metered)) or ('notation' in result and (not selected_points)) or any((k in result for k in ('instrumentation', 'tablature', 'rhythm_section', 'repedal', 'techniques'))):

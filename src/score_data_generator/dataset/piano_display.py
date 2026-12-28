@@ -15,7 +15,11 @@ def music_source(source):
     """Only the selected exact inverse may enter historical music validators."""
     if type(source) is dict and 'piano_display_plan' in source:
         from score_data_generator.notation.piano_display import origin_source
-        return origin_source(source)
+        from .validation_session import source_validation_result
+        # Many independent owners ask for the same inverse. Key by every
+        # current input byte, never by the digest claimed in a display plan.
+        return source_validation_result("keyboard_display_inverse",
+            "staff_routes_clefs_octaves", source, origin_source)
     require('piano_display' not in source.get('composition', {}).get('resolved_presentation', {}),
         'PIANO_DISPLAY_MISSING_PLAN')
     return source
@@ -157,6 +161,17 @@ def validate_source(source):
         and plan['origin_music_content_key'] == origin['composition']['music_content_key'],
         'PIANO_DISPLAY_SOURCE_IDENTITY')
     _preserved_music(source, origin)
+    if source['family'] == 'piano_vocal':
+        # Program staff numbers refer only to the two keyboard staves. Check
+        # the untouched singer independently, including the printed spelling.
+        singer, = [part['part_id'] for part in source['parts'] if part['family'] == 'vocal']
+        staff, = [s['staff_id'] for s in source['staves'] if s['part_id'] == singer]
+        other = {e['event_id'] for e in origin['events'] if e['semantic_staff_id'] == staff}
+        def outside(row):
+            return ([e for e in row['events'] if e['event_id'] in other or e['display_staff_id'] == staff],
+                    [q for q in row['state_timeline'] if q['staff_id'] == staff],
+                    [q for q in row['relations'] if q.get('staff_id') == staff or other.intersection(q['event_ids'])])
+        require(outside(source) == outside(origin), 'PIANO_DISPLAY_VOCAL_STAFF_CHANGED')
     return plan
 
 
@@ -241,8 +256,7 @@ def _clef_anchor_times(source, carriers, by_id, parents):
             cursor += duration
 
 
-def validate_mei(source, mei_bytes, engraving):
-    """Recover printed spelling and sound without a native provider or Score."""
+def _display_xml(mei_bytes):
     require(type(mei_bytes) is bytes and 0 < len(mei_bytes) <= 32 * 1024**2
         and b'<!DOCTYPE' not in mei_bytes.upper() and b'<!ENTITY' not in mei_bytes.upper()
         and b'\0' not in mei_bytes, 'PIANO_DISPLAY_MEI_BYTES')
@@ -250,16 +264,65 @@ def validate_mei(source, mei_bytes, engraving):
         root = ET.fromstring(mei_bytes)
     except ET.ParseError as exc:
         raise ValueError('DATASET_PIANO_DISPLAY_MEI_XML') from exc
-    tag = lambda name: '{' + NS + '}' + name
     nodes = list(root.iter()); ids = [r.get(XML_ID) for r in nodes if r.get(XML_ID)]
     require(len(ids) == len(set(ids)), 'PIANO_DISPLAY_MEI_IDS')
     by_id = {r.get(XML_ID): r for r in nodes if r.get(XML_ID)}
     parents = {child: parent for parent in nodes for child in parent}
+    return root, by_id, parents
+
+
+def validate_inner_rests(source, mei_bytes):
+    """Recover staff, layer and locator independently from the parent voices."""
+    from score_data_generator.notation.phrase_texture import has_inner_staff_pair
+    if not has_inner_staff_pair((source.get('polyphony') or {}).get('policy')):
+        return
+    _, index, parents = _display_xml(mei_bytes)
+    voices = {v['voice_id']: v for v in source['voices'] if v['role'] in ('bass', 'support')}
+    surfaces = {s['staff_id']: s for s in source['staves']}
+    require(len(voices) == 2 and {v['role'] for v in voices.values()} == {'bass', 'support'}
+            and len({v['semantic_staff_id'] for v in voices.values()}) == 1, 'PIANO_REST_PAIR')
+    for event in source['events']:
+        voice = voices.get(event['voice_id'])
+        if (voice is None or event['kind'] != 'rest'
+                or event['display_staff_id'] != voice['semantic_staff_id']):
+            continue
+        surface = surfaces[voice['semantic_staff_id']]
+        up = voice['role'] == 'support'
+        rest = index.get(event['event_id'])
+        require(rest is not None and rest.tag == f'{{{NS}}}rest'
+                and voice['stem_direction'] == ('up' if up else 'down')
+                and rest.get('loc') == str(2 * (surface['line_count'] - 1) if up else 0)
+                and not any(k in rest.attrib for k in ('ploc', 'oloc', 'staff', 'stem.dir')),
+                'PIANO_REST_LINE')
+        layer = parents.get(rest)
+        while layer is not None and layer.tag != f'{{{NS}}}layer':
+            layer = parents.get(layer)
+        staff = parents.get(layer)
+        measure = parents.get(staff)
+        require(layer is not None and layer.get('n') == str(voice['number'])
+                and measure is not None and measure.tag == f'{{{NS}}}measure'
+                and measure.get('n') == str(event['measure_index'])
+                and staff is not None and staff.tag == f'{{{NS}}}staff'
+                and staff.get('n') == str(surface['number']), 'PIANO_REST_OWNER')
+
+
+def validate_mei(source, mei_bytes, engraving):
+    """Recover printed spelling and sound without a native provider or Score."""
+    root, by_id, parents = _display_xml(mei_bytes)
+    tag = lambda name: '{' + NS + '}' + name
     staves = {s['staff_id']: s['number'] for s in source['staves']}
     events = {e['event_id']: e for e in source['events']}
     note_rows = [(e, n) for e in source['events'] for n in e['notes']]
     note_rows += [(events[g['anchor_event_id']], n) for g in source.get('grace_groups', ()) for n in g['notes']]
-    expected = {n['note_id'] for _, n in note_rows}
+    # A head may stand for a run of tied leaves. Prove each interval,
+    # duration, owner list and boundary tie before projecting its identity.
+    from .sustain_carriers import validate_mei as validate_holds
+    from score_data_generator.notation.sustain_carriers import carrier_maps
+    holds = validate_holds(source, engraving, mei_bytes)
+    emap, nmap = carrier_maps(holds) if holds else ({}, {})
+    def printed(tone):
+        return nmap[tone]['carrier_id'] if tone in nmap else tone
+    expected = {printed(n['note_id']) for _, n in note_rows}
     auxiliary_clefs = set()
     if source.get('ossia_plan') is not None:
         from .ossia_geometry import validate_mei as validate_ossia_mei, auxiliary_state_nodes
@@ -273,7 +336,7 @@ def validate_mei(source, mei_bytes, engraving):
     require({n.get(XML_ID) for n in root.iter(tag('note'))} == expected, 'PIANO_DISPLAY_MEI_NOTE_MEMBERSHIP')
     accidentals = {-2: 'ff', -1: 'f', 0: 'n', 1: 's', 2: 'ss'}
     for event, note in note_rows:
-        node = by_id[note['note_id']]; pitch = note['written_pitch']; shift = _displacement(source, event)
+        node = by_id[printed(note['note_id'])]; pitch = note['written_pitch']; shift = _displacement(source, event)
         gestural = node.get('accid.ges')
         if gestural is None:
             children = list(node.iter(tag('accid')))
@@ -314,7 +377,9 @@ def validate_mei(source, mei_bytes, engraving):
         'PIANO_DISPLAY_MEI_MIDBAR_MEMBERSHIP')
     for state, row in carriers:
         node = by_id[row['mei_id']]; event = events[row['event_id']]
-        owner = by_id[event['notes'][0]['note_id'] if event['kind'] == 'note' else event['event_id']]
+        eid = event['event_id']
+        owner = by_id[printed(event['notes'][0]['note_id']) if event['kind'] == 'note' else
+                      emap[eid]['carrier_id'] if eid in emap else eid]
         expected_attrs = {XML_ID: row['mei_id'], 'shape': state['clef_shape'], 'line': str(state['clef_line'])}
         if not row['visible']:
             expected_attrs.update(visible='false', corresp='#' + state['state_id'] + '_staff_clef')
@@ -348,6 +413,10 @@ def validate_clean(source, engraving, visual, alignment, staff):
     notes.update({n['note_id']: (events[g['anchor_event_id']], n) for g in source.get('grace_groups', ())
         for n in g['notes'] if events[g['anchor_event_id']]['measure_index'] in measures})
     objects = {o['visual_id']: o for o in visual['objects']}
+    from .sustain_carriers import validate_links
+    from score_data_generator.notation.sustain_carriers import carrier_maps
+    holds = validate_links(source, engraving, visual, alignment)
+    emap, nmap = carrier_maps(holds) if holds else ({}, {})
     rows = staff['notehead_staff_alignment']
     require(len(rows) == len(notes) and {r['tone_id'] for r in rows} == set(notes)
         and visual['coordinate_space'] == 'CLEAN_PX' and staff['coordinate_space'] == 'RASTER_PIXEL',
@@ -356,8 +425,11 @@ def validate_clean(source, engraving, visual, alignment, staff):
     _register_domains(source, staff, surfaces)
     for row in rows:
         event, note = notes[row['tone_id']]; obj = objects.get(row['visual_id'])
+        nid, eid = note['note_id'], event['event_id']
+        tone_ids = nmap[nid]['note_ids'] if nid in nmap else [nid]
+        event_ids = emap[eid]['event_ids'] if eid in emap else [eid]
         require(obj is not None and obj['class_key'].startswith('notehead_')
-            and obj['tone_ids'] == [note['note_id']] and obj['semantic_event_ids'] == [event['event_id']]
+            and obj['tone_ids'] == tone_ids and obj['semantic_event_ids'] == event_ids
             and row['event_id'] == event['event_id']
             and all(row.get(k) == obj.get(k) == event[k] for k in ('voice_id', 'semantic_staff_id', 'display_staff_id')),
             'PIANO_DISPLAY_ACTUAL_HEAD_OWNER')

@@ -213,7 +213,17 @@ class ValidationSession:
     def _entry_class(cls, key):
         return "proof" if key[0] in cls._PROOF_NAMESPACES else "payload"
 
-    def transfer_voicing_calculations(self, target):
+    _READER_PATHS = frozenset(('reader_constrained_voicing_graph',
+                               'dataset.tonal_grammar.melody_path'))
+    _EXPENSIVE_PATHS = _READER_PATHS | {'producer_constrained_voicing_graph',
+                                         'producer.tonal_melody.path'}
+    # One bar can generate dozens of short rhythm problems. They are useful
+    # to adjacent groups, but their keys have no cross-page ownership.
+    _PACKET_OPERATIONS = frozenset(('notation.reference_packet',
+                                    'dataset.music_development.expected_latent_packet',
+                                    'dataset.accompaniment_patterns.expected_bass_rhythm'))
+
+    def transfer_music_calculations(self, target):
         """Move only exact, immutable reader arithmetic within one capture.
 
         The page reads and validates its own bytes, reassembles the graph
@@ -222,9 +232,10 @@ class ValidationSession:
         """
         require(type(target) is ValidationSession and target is not self,
                 "VALIDATION_GRAPH_DESTINATION")
-        prefix = ("operation_computation", VALIDATOR_REVISION, "reader_constrained_voicing_graph")
+        prefix = ('operation_computation', VALIDATOR_REVISION)
         for key in tuple(self.entries):
-            if key[:3] == prefix and key[4] == 'json':
+            if (len(key) == 6 and key[:2] == prefix and key[2] in self._READER_PATHS
+                    and key[4] == 'json'):
                 value, _ = self._remove(key)
                 target._put(key, value)
 
@@ -256,23 +267,26 @@ class ValidationSession:
             if (bytes_full and self._class_bytes[kind] + added * incoming_size > self.max_bytes // 2
                     or entries_full and self._class_entries[kind] + added > self.max_entries // 2):
                 borrowing.add(kind)
-        # Short per-group rhythm cells can fill the entry budget several
-        # times in one score. Prefer the producer and independent reader
-        # graph within their existing class before evicting either for a
-        # cheap cell. Byte pressure and single-entry sessions keep plain LRU.
-        oldest = None
-        def expensive(key):
-            return (len(key) > 2 and key[0] == 'operation_computation'
-                    and key[2] in ('producer_constrained_voicing_graph',
-                                   'reader_constrained_voicing_graph'))
+        # Under entry pressure, recycle the oldest short packet before a
+        # proof needed by the next child or page. Fall through to ordinary
+        # entries, then expensive paths. Byte pressure still uses class LRU.
+        oldest = ordinary = None
         for key in self.entries:
             if self._entry_class(key) not in borrowing:
                 continue
+            if bytes_full or not entries_full:
+                return key
             if oldest is None:
                 oldest = key
-            if (bytes_full or not entries_full or not expensive(key)):
+            op = key[2] if len(key)>2 and key[0] == 'operation_computation' else None
+            if op in self._PACKET_OPERATIONS:
+                self._count('validation_cache_packet_replacements')
                 return key
-        return oldest if oldest is not None else next(iter(self.entries))
+            if ordinary is None and op not in self._EXPENSIVE_PATHS:
+                ordinary = key
+            if self._entry_class(key) == 'payload':
+                break
+        return ordinary or oldest or next(iter(self.entries))
 
     def _get(self, key):
         entry = self.entries.get(key)

@@ -23,6 +23,10 @@ class StrategyContact:
     measure_index: int
     onset: Fraction
     sounding_pitches: tuple[int, ...]
+    # The joint sonority is complete at onset. Players may already be holding
+    # their note. Both tuples are always in original, not leadership, order.
+    entry_onsets: tuple[Fraction, ...] | None = field(default=None, kw_only=True, metadata={"omit_none": True})
+    reference_voice: str | None = field(default=None, kw_only=True, metadata={"omit_none": True})
 
 
 @dataclass(frozen=True, slots=True)

@@ -22,7 +22,10 @@ def selected_page_policy(parent, view_id=None):
 
 
 def validate_page_policy(policy):
-    require(type(policy) is dict and set(policy) - {"staff_gap_spaces", "raster_scale", "max_vertical_justification_per_mille", "text_lanes", "part_labels", "part_label_display", "tempo_presentation", "tempo_curve_presentation", "fit_policy", "technique_text", "document_context", "repeat_display", "piano_hands", "fingering", "piano_engraving", "piano_display", "adaptive_staff_gap", "tab_presentation", "slur_placement", "tab_harmonic_placement", "tab_tie_placement", "tab_rest_placement", "sustain_notation", "staffed_chord_symbols"} == _FIELDS, "PAGE_POLICY_FIELDS")
+    require(type(policy) is dict and set(policy) - {"staff_gap_spaces", "raster_scale", "max_vertical_justification_per_mille", "text_lanes", "part_labels", "part_label_display", "tempo_presentation", "tempo_curve_presentation", "fit_policy", "technique_text", "document_context", "repeat_display", "piano_hands", "fingering", "piano_engraving", "piano_display", "adaptive_staff_gap", "tab_presentation", "slur_placement", "tab_harmonic_placement", "tab_tie_placement", "tab_rest_placement", "sustain_notation", "staffed_chord_symbols", "staff_clefs"} == _FIELDS, "PAGE_POLICY_FIELDS")
+    if 'staff_clefs' in policy:
+        from score_data_generator.notation.register_reading import STAFF_CLEFS
+        require(policy['staff_clefs'] == STAFF_CLEFS, 'STAFF_CLEF_POLICY')
     if 'staffed_chord_symbols' in policy:
         require(policy['staffed_chord_symbols'] is True, 'STAFFED_CHORD_SYMBOLS_SELECTION')
     if 'sustain_notation' in policy:
@@ -234,6 +237,11 @@ def validate_page_engraving(policy, engraving, semantic, render):
         validate_generic_context(semantic, engraving)
     declared = semantic.get('composition', {}).get('resolved_presentation', {})
     actual = engraving.get('page_layout', {})
+    if any('staff_clefs' in row for row in (policy, declared, actual)):
+        from score_data_generator.notation.register_reading import STAFF_CLEFS, check_readings
+        require(policy.get('staff_clefs') == declared.get('staff_clefs') == actual.get('staff_clefs')
+                == STAFF_CLEFS, 'STAFF_CLEFS_SOURCE_BINDING')
+        check_readings(semantic)
     if any('adaptive_staff_gap' in row for row in (policy, declared, actual)):
         require(policy.get('adaptive_staff_gap') == declared.get('adaptive_staff_gap')
             == actual.get('adaptive_staff_gap') and policy.get('adaptive_staff_gap') is not None
@@ -252,11 +260,10 @@ def validate_page_engraving(policy, engraving, semantic, render):
         require(policy.get('piano_engraving') == declared.get('piano_engraving')
             == actual.get('piano_engraving') == selection,
             'PIANO_ENGRAVING_SOURCE_BINDING')
-        parts, staves = semantic.get('parts', []), semantic.get('staves', [])
-        require(semantic.get('family') == 'piano_grand_staff' and semantic.get('temporal_domain') is None
-            and len(parts) == 1 and parts[0].get('instrument_id') == 'piano'
-            and len(staves) == 2 and all(s.get('part_id') == parts[0].get('part_id') for s in staves),
-            'PIANO_ENGRAVING_SOURCE_SCOPE')
+        # A separate singer is outside the numbered local keyboard pair.
+        # The display contract still requires both pitched piano staves.
+        from score_data_generator.notation.piano_engraving import keyboard_pair
+        require(keyboard_pair(semantic) is not None, 'PIANO_ENGRAVING_SOURCE_SCOPE')
     fit_selected = "fit_policy" in policy or 'document_context' in policy
     require(("page_fit" in render) == fit_selected, "PAGE_FIT_SELECTION_REQUIRED")
     systems, measures, pages, projection = validate_document_engraving(engraving, semantic, render)

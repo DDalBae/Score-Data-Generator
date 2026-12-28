@@ -105,7 +105,7 @@ def _tempo(source, request=None):
             'beat_unit':row['beat_unit'],'beat_dots':row['beat_dots']}], 'GROOVE_REQUEST_TEMPO')
 
 
-def validate_time_links(source,visual,alignment):
+def validate_time_links(source, visual, alignment, *, page_policy=None):
     """Use shared time fragment/frame checks without inventing grouped topology."""
     from .grouped_graph import _paired_rows,_fragments
     page=set(alignment['event_ids']);events={e['event_id']:e for e in source['events']}
@@ -120,4 +120,4 @@ def validate_time_links(source,visual,alignment):
             require(fragment['source_svg_id']==identity and fragment['measure_id']==source['measures'][0]['measure_id']
                 and fragment['geometry']['kind']!='NOT_COMPUTED', 'GROOVE_TIME_FRAGMENT')
     from .metronome import validate_metronomes
-    validate_metronomes(source,visual)
+    validate_metronomes(source, visual, page_policy=page_policy)

@@ -80,6 +80,15 @@ def normalize(value, harmony=None):
             fields.add('lane_order')
             if row.get('placement')=='single':fields.add('degree_options')
             if value['algorithm']==STRICT_ALGORITHM and row.get('placement')=='inner_pair':fields.add('degree_options')
+        if 'interior_degrees' in row:
+            fields.add('interior_degrees')
+            interior = row['interior_degrees']
+            if (value['algorithm'] != ROLE_ALGORITHM or row.get('placement') != 'single'
+                    or type(row.get('degree_options')) is not list or len(row['degree_options']) != 1
+                    or type(interior) is not list or not 1 <= len(interior) <= 2
+                    or any(type(n) is not int or n not in (1, 3, 5) or n in row['degree_options'] for n in interior)
+                    or interior != sorted(set(interior))):
+                raise ValueError('CONSTRAINED_INTERIOR_DEGREES')
         if 'degree_allocations' in row:
             fields |= {'degree_allocations','placement_options','coverage_scope'}
             if (value['algorithm'] not in CONTEXTUAL_ALGORITHMS or value['algorithm']==STRICT_ALGORITHM
@@ -158,12 +167,121 @@ def normalize(value, harmony=None):
             if recipe['kind']=='no_chord':raise ValueError('CONSTRAINED_NC_SLOT_FORBIDDEN')
             tones=dict(recipe_tones(recipe,policy_id=TIMED))
             if any(d not in tones for d in [*(o['degree'] for o in row['occurrences']),*row.get('degree_options',[]),
+                    *row.get('interior_degrees',[]),
                     *(d for ds in row.get('degree_allocations',[]) for d in ds)]):
                 raise ValueError('CONSTRAINED_DEGREE_NOT_SURVIVING')
         for row in passing['windows']:
             if any(ref not in events for ref in (row['from_harmony'],row['to_harmony'])):
                 raise ValueError('PASSING_HARMONY_REFERENCE')
     return deepcopy(value)
+
+
+def plan_inner_turns(slots, selection, plan, harmony, voices):
+    '''A quiet line can still articulate several fresh notes over one chord.
+
+    Keep the assigned background tone on the boundary attacks. Bind a small
+    alternative domain to the middle of this harmonic interval. It is used
+    only if there is a real interior note there. No extra attacks are made.
+    '''
+    from .music_development import interlocking
+    from .structured_harmony import recipe_tones
+    from .advanced_tonality import held_measure
+    if not interlocking(selection) or selection['sampling']['harmony_mode'] != 'auto':
+        return
+    voices = {v for v, role in voices if role == 'support'}
+    if len(voices) < 2:
+        return
+    static = selection['sampling']['variety']['repetition_windows']
+    declarations = {h['event_id']: h for h in harmony['events']}
+    bars = {(b['voice_id'], b['measure_index']): b for b in plan['bars']}
+    for slot in slots:
+        voice = slot['voice_id']
+        if voice not in voices or len(slot.get('degree_options', ())) != 1:
+            continue
+        event = declarations[slot['harmony_ref']]
+        m = event['measure_index']
+        bar = bars[voice, m]
+        phrase = bar['development']
+        if (bar['phrase_role'] != 'sparse_line' or phrase['rhythm_relation'] == 'held'
+                or sum(phrase.get('pulse_contour', ())) < 3
+                or held_measure(plan['theory'], voice, m)
+                or any(w['voice_id'] == voice and w['start_measure'] <= m <= w['end_measure']
+                       for w in static)):
+            continue
+        # Do not add another seventh or a leading tone to a quiet lane.
+        tones = recipe_tones(harmony['symbols'][event['recipe_ref']], policy_id=harmony['policy_id'])
+        changes = sorted(d for d, _ in tones if d in (1, 3, 5) and d not in slot['degree_options']
+                         and not (event['root_degree'] == 5 and d == 3
+                                  or event['root_degree'] == 7 and d == 1))
+        if changes:
+            slot['interior_degrees'] = changes
+
+
+def displaced_inner_turns(policy, harmony, timeline):
+    """Find one actual weak note when the planned inner turn falls on a rest.
+
+    The producer provides its duration cells, the reader its own parsed events.
+    Do not infer rests from empty space or quantize a tuplet onset. Only sparse
+    slots with a predeclared degree choice can move. A real boundary tone stays
+    in place and a turn that already sounds anywhere in the interval suffices.
+    """
+    slots = [s for s in policy['slots'] if 'interior_degrees' in s]
+    if not slots:
+        return frozenset()
+    declarations = {h['event_id']: h for h in harmony['events']}
+    bars = {(s['voice_id'], declarations[s['harmony_ref']]['measure_index']): [] for s in slots}
+    for voice, measure, onset, duration, rest in timeline:
+        if (voice, measure) in bars:
+            bars[voice, measure].append((onset, duration, rest))
+
+    turns = set()
+    for slot in slots:
+        voice, ref = slot['voice_id'], slot['harmony_ref']
+        event = declarations[ref]
+        start = Fraction(*event['onset'])
+        end = start + Fraction(*event['duration'])
+        middle = (start + end) / 2
+        cells = bars[voice, event['measure_index']]
+        if not any(rest and t <= middle < t + d for t, d, rest in cells):
+            continue
+        notes = [(t, d) for t, d, rest in cells if not rest and start <= t < t + d <= end]
+        if not any(t == start or t + d == end for t, d in notes):
+            continue
+        if any(attack_slot(slot, event, t, d) is not slot for t, d in notes):
+            continue
+        # An eighth is the maximum length of a neighbouring articulation.
+        # Prefer the closest sounding edge, then the earlier of equal distances.
+        candidates = [(max(middle - t - d, t - middle), t, d)
+                      for t, d in notes if start < t and t + d < end and d <= Fraction(1, 8)]
+        if candidates:
+            _, t, d = min(candidates)
+            turns.add((voice, ref, t, d))
+    return frozenset(turns)
+
+
+def attack_slot(slot, declaration, onset, duration, *, displaced=()):
+    '''Project interior choices in harmonic time, independent of the bar.
+
+    Use half-open intervals. The first and last notes touching a boundary keep
+    the original degree, including when one long note covers the midpoint.
+    '''
+    if 'interior_degrees' not in slot:
+        return slot
+    start = Fraction(*declaration['onset'])
+    span = Fraction(*declaration['duration'])
+    end = start + span
+    if not start < onset < onset + duration < end:
+        return slot
+    turns = (start + span/2,)
+    # In a long stationary harmony, allow short notes an eighth inside
+    # either boundary to move as well. A rest never consumes a turn and
+    # the exact first and last attacks remain pinned.
+    if span >= Fraction(3,4) and duration <= Fraction(1,8):
+        turns += (start + Fraction(1,8), end - Fraction(1,8))
+    if (any(onset <= point < onset + duration for point in turns) or
+            (slot['voice_id'], slot['harmony_ref'], onset, duration) in displaced):
+        return dict(slot, degree_options=sorted(slot['degree_options'] + slot['interior_degrees']))
+    return slot
 
 
 @dataclass(frozen=True,slots=True)

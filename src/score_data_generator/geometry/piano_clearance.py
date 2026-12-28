@@ -186,7 +186,10 @@ def _parse(value):
         _require(type(rows) is list and len(rows) <= MAX_ROWS, kind.upper() + '_BOUND')
         table = {}
         for row in rows:
-            _fields(row, fields, kind.upper())
+            ledger = kind == 'obstacles' and isinstance(row, dict) and 'rest_glyph_id' in row
+            _fields(row, fields + ' rest_glyph_id' if ledger else fields, kind.upper())
+            if ledger:
+                _require(row['kind'] == 'rest' and _identity(row['rest_glyph_id']), 'REST_LEDGER_OWNER')
             identity = row['id']
             _require(_identity(identity) and identity not in all_ids and _identity(row['system_id']), 'DUPLICATE_OR_INVALID_ID')
             all_ids.add(identity); local = dict(row)
@@ -231,6 +234,11 @@ def _parse(value):
                     after.add(split['after_event_id'])
             table[identity] = local
         tables[kind] = table
+    for row in tables['obstacles'].values():
+        if 'rest_glyph_id' in row:
+            glyph = tables['obstacles'].get(row['rest_glyph_id'])
+            _require(glyph and glyph['kind'] == 'rest' and glyph['system_id'] == row['system_id']
+                     and 'rest_glyph_id' not in glyph, 'REST_LEDGER_MEMBERSHIP')
     heads, groups, beams, stems = (tables[k] for k in ('heads', 'groups', 'beams', 'stems'))
     _require(len({r['note_id'] for r in heads.values()}) == len(heads), 'HEAD_NOTE_MEMBERSHIP')
     used_beams, used_stems, used_events = set(), set(), set()
@@ -298,6 +306,9 @@ def inspect_inventory(value):
                 if other['id'] == obstacle['id']:
                     continue
                 if other.get('kind') == 'rest' and other['id'] < obstacle['id']:
+                    continue
+                if (obstacle.get('rest_glyph_id') == other['id']
+                        or other.get('rest_glyph_id') == obstacle['id']):
                     continue
                 contacts(obstacle, other, 'rest_required_contour', 'REST_REQUIRED_CONTOUR_CONTACT')
     for group in groups.values():

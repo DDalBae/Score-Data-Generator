@@ -240,10 +240,17 @@ def compose_musical_score(request):
     from score_data_generator.notation.sectional_form import selected_v2 as form_v2
     long_document = (form_v2(intent) and request.get('print_page_layout', {}).get('document_context', {}).get('policy_id')
         == 'bounded-document-context-v3')
-    procedural_document = (intent.get('composition_strategy', {}).get('policy_id') in ('instrumental-section-strategy-v1',)
-        and request.get('print_page_layout', {}).get('document_context', {}).get('policy_id')
-        == 'bounded-document-context-v3')
-    maximum_print_pages = 16 if long_document else 8 if procedural_document else 4
+    from score_data_generator.notation.instrumental_strategy import POLICY as STRATEGY, print_page_limit
+    strategy = intent.get('composition_strategy', {})
+    physical = request.get('print_page_layout', {}).get('document_context', {})
+    maximum_print_pages = 16 if long_document else 4
+    if strategy.get('policy_id') == STRATEGY and physical.get('policy_id') == 'bounded-document-context-v3':
+        maximum_print_pages = print_page_limit(strategy, request['family'], intent['measure_count'])
+        if type(print_pages) is int and print_pages > 8:
+            from score_data_generator.notation.document_context import DocumentContext
+            context = DocumentContext.from_mapping(physical)
+            if context.measure_count != intent['measure_count'] or context.page_count != print_pages:
+                raise ValueError("MUSICAL_PRINT_PAGE_BOUND_OR_POLICY")
     if "print_page_count" in request and (type(print_pages) is not int or not 1 <= print_pages <= maximum_print_pages
             or "page_layout" not in intent):
         raise ValueError("MUSICAL_PRINT_PAGE_BOUND_OR_POLICY")
@@ -281,6 +288,7 @@ def compose_musical_score(request):
             beat_groups=(tuple(intent['composition_strategy']['beat_groups']) if intent.get('composition_strategy', {}).get('policy_id') in ('instrumental-section-strategy-v1',) else (3, 3) if intent["meter_unit"] == 8 else (1,) * intent["meter_count"])))
     grammar_plan, rhythm_relations, interaction_feature = None, (), None
     strategy_plan = None
+    polyphony = None
     if 'composition_strategy' in intent:
         from .planned_strategy import allocate
         prepared_strategy = None
@@ -309,7 +317,8 @@ def compose_musical_score(request):
         if harmonies:plan=replace(plan,harmony_ids=tuple(h.harmony_id for h in harmonies))
     elif grammar is None:
         harmonies = make_harmonies(identity, request["seed"], intent, staves, measures)
-        plan = phrase_plan(identity, request["seed"], intent, parts, staves, voices, states, harmonies)
+        plan = phrase_plan(identity, request["seed"], intent, parts, staves, voices, states, harmonies,
+                           density=density)
         interaction = None
         if "ensemble_interaction" in intent:
             from .ensemble_interaction import plan_interaction, beam_interaction_events
@@ -330,7 +339,8 @@ def compose_musical_score(request):
         if 'ensemble_context' in intent:
             from .ensemble_context import states as instrument_states
             states = instrument_states(intent['ensemble_context'], parts, staves, measures, states)
-        events, rhythm_relations, states, harmonies, plan, grammar_plan, voicing_plan, register_plan = compose_planned(
+        (events, rhythm_relations, states, harmonies, plan, grammar_plan,
+         voicing_plan, register_plan, polyphony) = compose_planned(
             identity, request["seed"], intent, grammar, parts, staves, voices, measures, states, density,
             **({'target_identity':request['score_id']} if intent.get('voicing',{}).get('policy_id')=='constrained-spelled-voicing-v2' else {}))
     if "rhythm_section" in intent:
@@ -386,11 +396,9 @@ def compose_musical_score(request):
         from score_data_generator.core.structured_harmony import typed_plan
         score = replace(score, musical=replace(score.musical, structured_harmony=typed_plan(intent["harmony"], harmonies, planned=grammar is not None, composable=composition is not None)))
     if "polyphony" in intent:
-        from .polyphony import allocate_piano_texture
-        allocation = allocate_piano_texture(intent, parts, staves, voices, measures, seed=request["seed"])
-        score = replace(score, musical=replace(score.musical,
-            polyphony=allocation.bind(events, harmonies=harmonies, states=states)
-                if hasattr(allocation, 'bind') else allocation.plan))
+        if polyphony is None:
+            raise ValueError("MISSING_PLANNED_PIANO_POLYPHONY")
+        score = replace(score, musical=replace(score.musical, polyphony=polyphony))
     if "instrumentation" in intent:
         from score_data_generator.core.instrumentation import typed_instrumentation
         score = replace(score, musical=replace(score.musical, instrumentation=typed_instrumentation(intent["instrumentation"])))
@@ -460,23 +468,50 @@ def compose_musical_score(request):
         from score_data_generator.core.wire import _wire_value
         added=tuple(NotationControl(**{**row,'event_ids':tuple(row['event_ids']),'note_ids':tuple(row['note_ids'])}) for row in hold_notation_controls(score.as_mapping()))
         score=replace(score,notation=replace(score.notation,controls=score.notation_controls+added))
-    from score_data_generator.notation.accompaniment_patterns import metric_beaming_selected
+    from score_data_generator.notation.accompaniment_patterns import metric_beaming_selected, syncopated_tails
     if metric_beaming_selected(intent.get('score_variation')):
         from .ensemble_interaction import beam_interaction_events
-        from score_data_generator.notation.metric_rhythm import metric_context_from_grammar
+        from score_data_generator.notation.accompaniment_patterns import beam_intervals
         initial = score.state_timeline[0]
-        metrics = metric_context_from_grammar(grammar, (initial.meter_count, initial.meter_unit),
-            initial.beat_groups, len(measures))
+        bars = beam_intervals(intent['score_variation'], grammar,
+            (initial.meter_count, initial.meter_unit), initial.beat_groups, len(measures))
         protected = {eid for c in score.notation_controls if c.kind.startswith('tremolo_') for eid in c.event_ids}
         grouped_events, ordinary_beams = beam_interaction_events(identity, score.events,
-            metric_groups_by_measure={m.measure_index: m.group_intervals for m in metrics},
-            ordinary_only=True, protected_events=protected)
-        score = replace(score, events=grouped_events, relations=score.relations + ordinary_beams)
+            metric_groups_by_measure=bars,
+            ordinary_only=True, protected_events=protected,
+            syncopated_tail=syncopated_tails(intent['score_variation'], intent.get('grammar')))
+        from score_data_generator.core.music_types import BeamBreak
+        from score_data_generator.notation.metric_rhythm import secondary_partitions
+        actual = {event.event_id: event for event in grouped_events}
+        def subdivide(rel):
+            if rel.kind != 'beam' or len(rel.event_ids) < 4 or rel.breaks or rel.value:
+                return rel
+            members = [actual[eid] for eid in rel.event_ids]
+            if any(e.tuplet_group_id or e.event_id in protected or not e.notes
+                   or e.semantic_staff_id != e.display_staff_id
+                   or e.measure_index != members[0].measure_index for e in members):
+                return rel
+            cuts = secondary_partitions(bars[members[0].measure_index],
+                [e.onset for e in members], rel.beam_levels)
+            return replace(rel, breaks=tuple(BeamBreak(rel.event_ids[j], 1) for j in cuts)) if cuts else rel
+        score = replace(score, events=grouped_events,
+            relations=tuple(subdivide(rel) for rel in score.relations + ordinary_beams))
     if 'ossia_plan' in intent:
         from score_data_generator.core.ossia import OssiaPlan
         from score_data_generator.notation.ossia import bind
         score=replace(score,ossia_plan=OssiaPlan.from_mapping(bind(score.as_mapping(),
             intent['ossia_plan'],intent.get('page_layout',{}).get('ossia'))))
+    if 'staff_clefs' in intent.get('page_layout', {}):
+        from score_data_generator.notation.register_reading import staff_readings
+        proposed = staff_readings(score.as_mapping())
+        rows = []
+        for state in score.state_timeline:
+            if (choice := proposed.get(state.staff_id)) is not None:
+                if (state.clef_shape, state.clef_line) != ('F', 4):
+                    raise ValueError('REGISTER_CLEF_ORIGIN')
+                state = replace(state, clef_shape=choice[0], clef_line=int(choice[1]))
+            rows.append(state)
+        score = replace(score, state_timeline=tuple(rows))
     score.validate()
     if rhythm_derivative is not None:
         from score_data_generator.notation.rhythm_slash import with_rhythmic_slashes, realize_rhythmic_slashes

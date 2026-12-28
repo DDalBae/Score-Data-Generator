@@ -60,6 +60,25 @@ def motif_domain(beat, bar_length, grade, held, response_onset=None):
     return tuple(motifs)
 
 
+def _upper_entries(atoms, beat, bar_length, grade):
+    """Keep both lower cycles and both upper gestures, including attack count."""
+    choices = {Fraction(): (atoms,)}
+    if bar_length >= beat * 3:
+        # Move the complete melody into the time previously silent at the end.
+        choices[beat] = (atoms,)
+    elif beat == Fraction(3, 8) and bar_length == 2 * beat:
+        # There is no trailing space in 6/8. The first gesture can instead
+        # approach the second pulse with shorter values on the grade's grid.
+        for rest in (Fraction(1, 8), Fraction(1, 16)):
+            if grade == 1 and rest.denominator > 8:
+                continue
+            figures = tuple(figure for figure, _ in motif_domain(beat-rest, bar_length, grade, False)
+                            if len(figure) == len(atoms) and all(a <= b for a, b in zip(figure, atoms)))
+            if figures:
+                choices[rest] = figures
+    return choices
+
+
 def bind(plan, voices):
     mode = requested(plan)
     if mode is None:
@@ -182,6 +201,21 @@ def bind(plan, voices):
             arrivals = dict(arrival_function=function)
         atoms, release = draw(law, address(plan, 'rhythm', 'dialogue_motif', sid),
             selected_domain, costs=[abs(len(a) - 3) for a, _ in selected_domain])
+        if mode == 'ostinato' and plan['policy']['sampling']['variety'].get('form_scope') == 'outline':
+            options = _upper_entries(atoms, beat, bar_length, grade)
+            last = rows[-1].get('donor_onset', [0, 1]) if rows else None
+            # Draw the attack phase first. A delay with more legal spellings
+            # must not gain extra probability simply because of its spelling.
+            start = draw(law, address(plan, 'activity', 'above_ostinato', sid, m), tuple(options),
+                         costs=[3 * (ratio(t) == last) for t in options])
+            if start:
+                arrivals['donor_onset'] = ratio(start)
+                if start == beat:
+                    release += start
+                else:
+                    first = draw(law, address(plan, 'rhythm', 'upper_approach', sid, m), options[start],
+                                 costs=[sum(a != b for a, b in zip(fig, atoms)) for fig in options[start]])
+                    arrivals['opening_atoms'] = [ratio(d) for d in first]
         transform = 'identity' if mode == 'ostinato' else draw(law,
             address(plan, 'motive', 'dialogue_rhythm_operation', sid), ('identity', 'retrograde'))
         rows.append(dict(section_id=sid, measure_index=m, mode=mode, donor=caller,
@@ -315,8 +349,11 @@ def voice_durations(row, voice, bar_length):
     release = Fraction(*row['release'])
     answer = answer_atoms(row)
     if voice == row['donor']:
-        lengths = [(v, False) for v in atoms[:-1]]
-        lengths.append((atoms[-1] + release - sum(atoms), False))
+        start = Fraction(*row.get('donor_onset', (0, 1)))
+        first = tuple(Fraction(*d) for d in row.get('opening_atoms', row['atom_lengths']))
+        lengths = [(start, True)] if start else []
+        lengths.extend((v, False) for v in first[:-1])
+        lengths.append((release - start - sum(first[:-1]), False))
         if row['mode'] == 'ostinato':
             # The caller can continue developing the line above the repeating pulse.
             lengths.extend((v, False) for v in reversed(atoms))

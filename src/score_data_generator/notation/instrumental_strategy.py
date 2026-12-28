@@ -9,6 +9,26 @@ VOICES = 'bounded-instrumental-voices-v1'
 STRATEGIES = ('functional', 'line_first', 'sonority_process_first')
 
 
+def measure_limit(strategy, independent):
+    """Only the independent linear planner can distribute a longer line.
+
+    The 32-bar ceiling per section and all event/page limits still apply.
+    """
+    return 48 if independent and strategy == 'line_first' else 32
+
+
+def print_page_limit(selection, family, measure_count):
+    """Long independent ensemble lines can use the full v3 document size."""
+    if (family == 'ensemble_score_bounded' and selection.get('policy_id') == POLICY
+            and 32 < measure_count <= frame_limit(selection)):
+        return 16
+    return 8
+
+
+def frame_limit(selection):
+    return measure_limit(selection.get('strategy'), selection.get('development_scope') == 'independent')
+
+
 def sample_organization(address, bars, mode, seed, *, lead_sheet=False):
     """Condition one section at a time; a lead sheet needs a reachable chord row."""
     from .selection_law import draw, laws_for

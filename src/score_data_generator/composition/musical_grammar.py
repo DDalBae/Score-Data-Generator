@@ -17,6 +17,25 @@ def _pc(step, alter=0):
 def make_harmonies(identity, seed, intent, staves, measures):
     tonic = {-2: ("b", -1), -1: ("f", 0), 0: ("c", 0), 1: ("g", 0), 2: ("d", 0)}[intent["concert_fifths"]]
     degree = "cdefgab".index(tonic[0])
+    if intent.get('rhythm_section', {}).get('selection_mode'):
+        from score_data_generator.notation.band_development import chord_slots
+        from score_data_generator.notation.rhythm_section import RhythmSectionPolicy
+        policy = RhythmSectionPolicy(**intent['rhythm_section'])
+        harmonies = []
+        for index, slot in enumerate(chord_slots(policy), 1):
+            root = degree + slot.degree - 1
+            step = 'cdefgab'[root % 7]
+            bass = 'cdefgab'[(root + 2) % 7] if slot.inversion else None
+            if (slot.quality not in intent['harmony'].get('qualities', ())
+                    or bass and not intent['harmony']['slash_bass']):
+                raise ValueError('BAND_HARMONIC_VOCABULARY_CONFLICT')
+            harmonies.append(Harmony(f"harm_{identity}_{index:03d}",
+                TimeAnchor(slot.bar, slot.onset, staves[0].part_id, staves[0].staff_id),
+                slot.duration, step, signature_alter(step, intent['concert_fifths']), slot.quality,
+                7 if slot.quality.endswith('7') else None, bass,
+                signature_alter(bass, intent['concert_fifths']) if bass else 0,
+                display=intent['harmony']['display']))
+        return tuple(harmonies)
     stream = _rng(seed, "musical-harmony-v1")
     root_offsets = (0, stream.choice((1, 3, 5)), stream.choice((1, 3, 5)), 4)
     sketches = ()
@@ -65,7 +84,7 @@ def make_harmonies(identity, seed, intent, staves, measures):
     return tuple(result)
 
 
-def phrase_plan(identity, seed, intent, parts, staves, voices, states, harmonies):
+def phrase_plan(identity, seed, intent, parts, staves, voices, states, harmonies, *, density=None):
     stream = _rng(seed, 'musical-role-phrase-v1')
     motive = (0, stream.randrange(-2, 3), stream.randrange(-2, 3), stream.randrange(-2, 3))
     direction = {'normal': 'none', 'low': 'lower', 'high': 'upper'}[intent['register_profile']]
@@ -79,6 +98,10 @@ def phrase_plan(identity, seed, intent, parts, staves, voices, states, harmonies
                 break
         if target is None:
             raise ValueError('COMPOSITION_REGISTER_CONSTRAINT_RANGE_CONFLICT')
+    band = None
+    if 'rhythm_section' in intent:
+        from score_data_generator.notation.rhythm_section import RhythmSectionPolicy, phrase_section, entry_offset
+        band = RhythmSectionPolicy(**intent['rhythm_section'])
     rows = []
     for i, voice in enumerate(voices):
         part = next((p for p in parts if p.part_id == voice.part_id))
@@ -87,15 +110,19 @@ def phrase_plan(identity, seed, intent, parts, staves, voices, states, harmonies
             ordinal = next((n for n, p in enumerate(parts, 1) if p.part_id == part.part_id)) if 'instrumentation' in intent else int(part.part_id.split('_')[-1])
             start = 2 if ordinal % 2 else 4 if intent['measure_count'] >= 6 else 1
             rest = (start, start + 1)
-        if 'rhythm_section' in intent and part.instrument_id in {'guitar', 'electric_bass', 'drumset'}:
-            rest = ()
-            from score_data_generator.notation.rhythm_section import RhythmSectionPolicy, phrase_section
-            band = RhythmSectionPolicy(**intent['rhythm_section'])
+        if band and part.instrument_id in {'guitar', 'electric_bass', 'drumset'}:
             rest = tuple((n for n in range(1, intent['measure_count'] + 1) if phrase_section(band, n) == 'break'))
         entry = next((n for n in range(1, intent['measure_count'] + 1) if n not in rest))
         reentry = tuple((n for n in range(2, intent['measure_count'] + 1) if n - 1 in rest and n not in rest))
         rhythm = 'diminution' if intent['texture'] == 'imitative' and i % 2 else 'original'
-        rows.append(PhraseVoice(voice.voice_id, voice.role, 'motive_' + identity, entry, rest, reentry, rhythm, direction if voice.voice_id == target else 'none', 4 if voice.voice_id == target else 0, Fraction(1, 8) * (i % 3) if intent['texture'] == 'imitative' else Fraction(0)))
+        entrance = Fraction(i % 3, 8) if intent['texture'] == 'imitative' else Fraction()
+        if band and band.selection_mode and band.form == 'auto' and band.melody_strategy == 'line_first':
+            if density is None:
+                raise ValueError('BAND_ENTRY_DENSITY_REQUIRED')
+            entrance = entry_offset(band, density, part.instrument_id, voice.role, voice.number, entry)
+        rows.append(PhraseVoice(voice.voice_id, voice.role, 'motive_' + identity, entry, rest, reentry,
+                                rhythm, direction if voice.voice_id == target else 'none',
+                                4 if voice.voice_id == target else 0, entrance))
     return PhrasePlan(seed, intent['texture'], 'motive_' + identity, motive, tuple((h.harmony_id for h in harmonies)), tuple(rows))
 
 
@@ -244,6 +271,10 @@ def musical_events(identity, seed, intent, parts, staves, voices, measures, stat
             if tab_technique:
                 unit = Fraction(1, 8) if intent["meter_unit"] == 8 else Fraction(1, 4)
             segments = [(Fraction(0), measure.duration)] if independent else [(h.anchor.onset, h.duration) for h in harmonies_here]
+            developed = band_policy is not None and band_policy.selection_mode is not None
+            if developed and voice.role == 'bass' and part.instrument_id == 'piano':
+                from score_data_generator.notation.band_development import keyboard_slots
+                segments = keyboard_slots(band_policy, measure.number)
             if tab_bend:
                 unit = measure.duration
                 segments = [(Fraction(0), measure.duration)]
@@ -256,7 +287,16 @@ def musical_events(identity, seed, intent, parts, staves, voices, measures, stat
                     raise ValueError('BAND_LINE_DUPLICATE_EVENT_AUTHORITY')
                 by_pitch = {p.midi: p for p in _pitches(part, state)}
                 center = (part.declared_range.written_min + part.declared_range.written_max) // 2
-                line_keys = line_pitch_ranks(atoms, by_pitch, center)
+                if developed:
+                    from score_data_generator.notation.band_development import line_keys as place_line
+                    initial = harmonies_here[0]
+                    chord = {(_pc(initial.root_step, initial.root_alter) + k) % 12
+                             for k in QUALITY_INTERVALS[initial.quality]}
+                    line_keys = place_line(band_policy, measure.number, atoms, by_pitch,
+                                           67 if part.instrument_id == 'piano' else center, chord,
+                                           keyboard=part.instrument_id == 'piano')
+                else:
+                    line_keys = line_pitch_ranks(atoms, by_pitch, center)
                 slots = []
                 cursor = Fraction()
                 for atom in atoms:
@@ -323,7 +363,14 @@ def musical_events(identity, seed, intent, parts, staves, voices, measures, stat
                         elif voice.role == "bass":
                             bass_pc = _pc(harmony.bass_step or harmony.root_step, harmony.bass_alter if harmony.bass_step else harmony.root_alter)
                             roots = [p for p in ordered if (p.midi + part.transposition_semitones) % 12 == bass_pc]
-                            selected = [(roots or ordered)[0]]
+                            if developed and part.instrument_id == 'piano':
+                                from score_data_generator.notation.band_development import bass_keys
+                                pool = {p.midi: p for p in _harmonic_pitches(part, state, harmony)}
+                                key = bass_keys(band_policy, measure.number, cursor, 'piano',
+                                                pool, 48, bass_pc, cursor == harmony.anchor.onset)
+                                selected = [pool[key]]
+                            else:
+                                selected = [(roots or ordered)[0]]
                         else:
                             selected = [sorted(ordered[:min(5, len(ordered))], key=lambda p: p.midi)[motive_index % min(5, len(ordered))]]
                         if atoms:

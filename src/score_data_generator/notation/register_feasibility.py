@@ -19,15 +19,30 @@ def selected(instrumentation, voicing, grammar, harmony_policy):
 
     This applicability choice precedes all window/domain construction. It is
     never a retry after a failed filter, and omitted context makes no joint
-    feasibility claim for passing notes, explicit ties or no-chord intervals.
+    feasibility claim for passing notes, tied inner/bass lanes or no-chord
+    intervals. A tie on a separate single-note melody never changes the
+    independent bass/support timing or their vertical order.
     """
     from .instrument_profiles import RESOURCE_PROFILE
     return (instrumentation or {}).get('range_profile') == RESOURCE_PROFILE and (
         voicing or {}).get('arrangement_order') == 'instrumental_roles' and not (
         voicing.get('passing', {}).get('windows')
-        or (grammar or {}).get('state_context', {}).get('ties')
+        or _touches_ordered_lane(instrumentation, grammar)
         or 'relation:tie' in (grammar or {}).get('rhythm_targets', ())
         or any(row.get('bass') is None for row in (harmony_policy or {}).get('events', ())))
+
+
+def _touches_ordered_lane(instrumentation, grammar):
+    ties = (grammar or {}).get('state_context', {}).get('ties')
+    if not ties:
+        return False
+    from .score_variation import voice_rows
+    parts = instrumentation.get('parts', ())
+    if not parts or any(p.get('voice_count', 1) != 1 for p in parts):
+        return True
+    roles = dict(voice_rows('ensemble_score_bounded', {'instrumentation': instrumentation}))
+    return any(roles.get(t.get('voice_id')) != 'melody' or t.get('leaf_index') != 0
+               for t in ties)
 
 
 def ratio(value):
@@ -116,86 +131,300 @@ def topology(context, instrumentation, policy, measures):
     return parts, voices
 
 
-def support_domains(context, selection, harmony_policy, harmonies, voicing, parts, voices,
-                    measures, phrases, bass_windows, *, guides=None):
-    """Necessary local order domains; the full voice-leading graph stays final."""
-    from .constrained_voicing import candidates, slot_for, requires_melody_ceiling
+def _intervals(harmonies, policy):
+    by_bar = {}
+    for h, decl in zip(harmonies, policy['events'], strict=True):
+        a = h['anchor']
+        begin = ratio(a['onset'])
+        by_bar.setdefault(a['measure_index'], []).append((begin, begin + ratio(h['duration']), h, decl))
+    return by_bar
+
+
+def _at(intervals, number, onset):
+    return next((h, decl) for a, b, h, decl in intervals[number] if a <= onset < b)
+
+
+def _bass_choices(cells, roles, selection, intervals, windows, cadences, lengths):
+    """Exact sounding options per cell, with original fixed pitches intact."""
     from .developed_bass import selected as developed, joint_member_domain
     from .voicing import pitch
     from .register_plan import window_for
-    starts, cursor = {}, Fraction(0)
-    lengths = {}
-    for measure in measures:
-        number = measure['number']; starts[number] = cursor
-        lengths[number] = ratio(measure['duration']); cursor += lengths[number]
-    declarations = {h['harmony_id']: d for h, d in zip(harmonies, harmony_policy['events'], strict=True)}
+    counts = {}
+    for cell in cells:
+        voice = cell['voice_id']
+        if cell['rest'] or roles[voice] != 'bass':
+            continue
+        bar, t = cell['measure_index'], ratio(cell['onset'])
+        end = t + ratio(cell['duration'])
+        harmony, declaration = _at(intervals, bar, t)
+        window = window_for({'windows': windows}, voice, bar)
+        if developed(selection):
+            key = voice, harmony['harmony_id']
+            members = joint_member_domain(selection, voice, bar, counts.get(key, 0),
+                harmony, declaration, window, cadence=(voice, bar) in cadences and end == lengths[bar])
+            values = tuple(p[0] for _, p in members)
+            counts[key] = counts.get(key, 0) + 1
+        else:
+            spec = declaration['bass']
+            require(spec is not None and 'octave' in spec, 'FIXED_BASS_AUTHORITY')
+            values = (pitch(harmony['bass_step'] or harmony['root_step'], spec['octave'],
+                harmony['bass_alter'] if harmony['bass_step'] else harmony['root_alter'])[0],)
+        offset = window['sounding_min'] - window['written_min']
+        candidates = [v for v in values if window['sounding_min'] <= v <= window['sounding_max']
+                      and window['written_min'] <= v - offset <= window['written_max']]
+        require(bool(candidates), 'BASS_DOMAIN_EMPTY')
+        yield window, bar, t, end, candidates
+
+
+def _bass_clock(cells, roles, selection, intervals, windows, cadences, lengths):
+    """Lower envelope on half-open cells. A release at onset does not overlap."""
+    result = {}
+    for _, bar, t, end, pitches in _bass_choices(
+            cells, roles, selection, intervals, windows, cadences, lengths):
+        result.setdefault(bar, []).append((t, end, min(pitches)))
+    return result
+
+
+def _reserve_background(windows, regions, limits, cells, roles, selection, intervals, cadences, lengths):
+    """Condition only a blocked bass register on the other parts' ceilings.
+
+    The union below is a search domain for existing legal centers. Intersect
+    those centers over the entire region before choosing one. Never enlarge
+    the selected width, reassign degrees or bypass the final voice graph.
+    """
+    from .register_plan import choose_center
+    search = []
+    domains = {}
+    for index, (centers, *_) in regions.items():
+        w = windows[index]
+        shift = w['sounding_min'] - w['written_min']
+        radius = w['center_midi'] - w['written_min']
+        low, high = min(centers)-radius, max(centers)+radius
+        search.append(dict(w, written_min=low, written_max=high,
+                           sounding_min=low+shift, sounding_max=high+shift))
+        domains[w['voice_id'], w['start_measure']] = (index, list(centers), radius, shift)
+    for w, number, t, end, pitches in _bass_choices(
+            cells, roles, selection, intervals, search, cadences, lengths):
+        _, centers, radius, shift = domains[w['voice_id'], w['start_measure']]
+        ceiling = min((cap for a,b,cap in limits.get(number, ()) if a < end and t < b),
+                      default=None)
+        legal = [p-shift for p in pitches if ceiling is None or p < ceiling]
+        centers[:] = [c for c in centers if any(abs(c-x) <= radius for x in legal)]
+        require(centers, 'SUPPORT_WINDOW_EMPTY')
+    for index, centers, _, _ in domains.values():
+        w = windows[index]
+        if w['center_midi'] not in centers:
+            _, lo, hi, band, seed = regions[index]
+            center = choose_center(centers, lo, hi, band, seed, w['part_id'],
+                                   w['voice_id'], w['start_measure'])
+            _shift(w, center-w['center_midi'])
+
+
+def _floor(bass, number, start, end):
+    return max((m for a, b, m in bass.get(number, ()) if a < end and start < b), default=None)
+
+
+def _auto_tonal(selection):
+    return (selection.get('theory') and selection.get('policy', selection)
+            .get('sampling', {}).get('harmony_mode') == 'auto')
+
+
+def reserve_bass_room(rows, register, selection, harmony_policy, contexts, cadences, lengths):
+    """Constrain pitches before ornament and motion selection in both readers."""
+    if not (register or {}).get('joint_context') or not _auto_tonal(selection):
+        return
+    context = register['joint_context']
+    roles = {v['voice_id']: v['role'] for v in context['owners']}
+    where = {h['harmony_ref']: h for h in contexts.values()}
+    intervals = _intervals([where[d['event_id']] for d in harmony_policy['events']], harmony_policy)
+    bass = _bass_clock(context['cells'], roles, selection, intervals,
+                       register['windows'], set(cadences), lengths)
+    for row in rows:
+        t = row['onset']
+        floor = _floor(bass, row['harmony']['measure_index'], t, t + row['duration'])
+        if floor is not None:
+            row['low'] = max(row['low'], floor + 1)
+
+
+def support_domains(context, selection, harmony_policy, harmonies, voicing, parts, voices,
+                    measures, phrases, bass_windows, *, guides=None, tracks=None, bass_regions=None):
+    """Necessary local order domains; the full voice-leading graph stays final."""
+    from .constrained_voicing import (attack_slot, candidates, displaced_inner_turns,
+                                     slot_for, requires_melody_ceiling)
     owners = {v['voice_id']: v for v in voices}
     by_part = {p['part_id']: p for p in parts}
-    def harmony_at(cell):
-        return next(h for h in harmonies if h['anchor']['measure_index'] == cell['measure_index']
-            and ratio(h['anchor']['onset']) <= ratio(cell['onset'])
-            < ratio(h['anchor']['onset']) + ratio(h['duration']))
-    bass, support, counts = [], [], {}
+    lengths = {m['number']: ratio(m['duration']) for m in measures}
+    intervals = _intervals(harmonies, harmony_policy)
+    cadences = {(p['voice_id'], p['end_measure']) for p in phrases if p['cadence'] != 'continuation'}
+    roles = {voice: v['role'] for voice, v in owners.items()}
+    bass = _bass_clock(context['cells'], roles, selection, intervals, bass_windows, cadences, lengths)
     guide_pair = (guides is not None and sum(v['role'] == 'support' for v in voices) >= 2
         and selection.get('policy', selection).get('sampling', {}).get('harmony_mode') == 'auto')
+    clock = ((c['voice_id'], c['measure_index'], ratio(c['onset']), ratio(c['duration']), c['rest'])
+             for c in context['cells'] if roles[c['voice_id']] == 'support')
+    displaced = displaced_inner_turns(voicing, harmony_policy, clock)
+    result = {}
+    limits, domains, melody = {}, [], []
+    blocked = False
     for cell in context['cells']:
         if cell['rest']:
             continue
-        voice = owners[cell['voice_id']]; role = voice['role']
-        if role not in {'bass', 'support'}:
+        v = cell['voice_id']
+        role = roles[v]
+        if role not in {'melody', 'support'}:
             continue
-        number = cell['measure_index']; onset = ratio(cell['onset']); duration = ratio(cell['duration'])
-        harmony = harmony_at(cell)
-        declaration = declarations[harmony['harmony_id']]
-        start, end = starts[number] + onset, starts[number] + onset + duration
-        part = by_part[voice['part_id']]
-        if role == 'bass':
-            window = window_for({'windows': bass_windows}, voice['voice_id'], number)
-            count_key = voice['voice_id'], harmony['harmony_id']
-            if developed(selection):
-                phrase = next(p for p in phrases if p['voice_id'] == voice['voice_id']
-                    and p['start_measure'] <= number <= p['end_measure'])
-                members = joint_member_domain(selection, voice['voice_id'], number, counts.get(count_key, 0),
-                    harmony, declaration, window, cadence=phrase['cadence'] != 'continuation'
-                    and number == phrase['end_measure'] and onset + duration == lengths[number])
-                values = tuple(value for _, value in members)
-                counts[count_key] = counts.get(count_key, 0) + 1
-            else:
-                spec = declaration['bass']
-                require(spec is not None and 'octave' in spec, 'FIXED_BASS_AUTHORITY')
-                values = (pitch(harmony['bass_step'] or harmony['root_step'], spec['octave'],
-                    harmony['bass_alter'] if harmony['bass_step'] else harmony['root_alter']),)
-            bounds = part['declared_range']; offset = part['transposition_semitones']
-            values = [p[0] for p in values if window['sounding_min'] <= p[0] <= window['sounding_max']
-                and window['written_min'] <= p[0] - offset <= window['written_max']
-                and bounds['sounding_min'] <= p[0] <= bounds['sounding_max']
-                and bounds['written_min'] <= p[0] - offset <= bounds['written_max']]
-            require(bool(values), 'BASS_DOMAIN_EMPTY')
-            bass.append((start, end, min(values)))
-        else:
-            spec = slot_for(voicing, voice['voice_id'], declaration['event_id'])
-            recipe = harmony_policy['symbols'][declaration['recipe_ref']]
-            values = candidates(harmony['root_step'], harmony['root_alter'], recipe, harmony_policy['policy_id'], spec)
-            bounds = part['declared_range']; offset = part['transposition_semitones']
-            valid = tuple(candidate for candidate in values if all(
-                bounds['sounding_min'] <= p[0] <= bounds['sounding_max']
-                and bounds['written_min'] <= p[0] - offset <= bounds['written_max'] for p in candidate.pitches))
-            values = tuple(tuple(p[0] for p in candidate.pitches) for candidate in valid)
-            notes = ()
-            if (guide_pair and spec['placement'] == 'single'
-                    and not requires_melody_ceiling(voicing, role, part['instrument_id'])):
-                notes = tuple((degree, p[0]) for candidate in valid
-                    for _, degree, p in candidate.leaves if degree in (3, 7))
-            support.append((voice['voice_id'], number, start, end, values, harmony['harmony_id'], notes))
-    result = {}
-    for voice, number, start, end, values, harmony_id, notes in support:
-        floor = max((minimum for a, b, minimum in bass if a < end and start < b), default=None)
-        eligible = tuple(value for value in values if floor is None or min(value) > floor)
-        if notes and floor is not None:
-            lane = guides.setdefault((number, harmony_id), {}).setdefault(voice, set())
-            lane.update((degree, midi) for degree, midi in notes if midi > floor)
-        result.setdefault(voice, []).append((number, eligible))
+        number, t, duration = cell['measure_index'], ratio(cell['onset']), ratio(cell['duration'])
+        harmony, declaration = _at(intervals, number, t)
+        hid = harmony['harmony_id']
+        if role == 'melody':
+            melody.append((v, number, hid, t, t+duration))
+            continue
+        spec = slot_for(voicing, v, declaration['event_id'])
+        if 'interior_degrees' in spec:
+            spec = attack_slot(spec, declaration, t, duration, displaced=displaced)
+        part = by_part[owners[v]['part_id']]
+        recipe = harmony_policy['symbols'][declaration['recipe_ref']]
+        values = candidates(harmony['root_step'], harmony['root_alter'], recipe, harmony_policy['policy_id'], spec)
+        bounds, offset = part['declared_range'], part['transposition_semitones']
+        possible = tuple(candidate for candidate in values if all(
+            bounds['sounding_min'] <= p[0] <= bounds['sounding_max']
+            and bounds['written_min'] <= p[0] - offset <= bounds['written_max'] for p in candidate.pitches))
+        domains.append((v,number,hid,t,t+duration,possible,spec,part))
+        if bass_regions and possible and _auto_tonal(selection):
+            cap = max(min(p[0] for p in c.pitches) for c in possible)
+            limits.setdefault(number, []).append((t, t+duration, cap))
+            floor = _floor(bass, number, t, t+duration)
+            blocked |= floor is not None and floor >= cap
+    if blocked:
+        _reserve_background(bass_windows, bass_regions, limits, context['cells'], roles,
+                            selection, intervals, cadences, lengths)
+        bass = _bass_clock(context['cells'], roles, selection, intervals, bass_windows, cadences, lengths)
+    if tracks is not None:
+        for v, number, hid, t, end in melody:
+            tracks.setdefault(v, []).append((number, hid, t, _floor(bass, number, t, end)))
+    for v, number, hid, t, end, possible, spec, part in domains:
+        floor = _floor(bass, number, t, end)
+        valid = tuple(c for c in possible if floor is None or all(p[0] > floor for p in c.pitches))
+        eligible = tuple(tuple(p[0] for p in candidate.pitches) for candidate in valid)
+        result.setdefault(v, []).append((number, eligible))
+        if spec['placement'] == 'single':
+            if tracks is not None:
+                tracks.setdefault(v, []).append((number, hid, tuple(c.pitches[0] for c in valid)))
+            if (guide_pair and floor is not None
+                    and not requires_melody_ceiling(voicing, roles[v], part['instrument_id'])):
+                notes = {(degree, p[0]) for candidate in valid
+                         for _, degree, p in candidate.leaves if degree in (3, 7)}
+                if notes:
+                    guides.setdefault((number, hid), {}).setdefault(v, set()).update(notes)
     return result
+
+
+def _shift(w, delta):
+    for key in ('written_min', 'written_max', 'sounding_min', 'sounding_max', 'center_midi'):
+        w[key] += delta
+
+
+def _regions(windows, legal, voice):
+    return [(w, tuple(center-w['center_midi'] for center in legal[i]))
+            for i, w in enumerate(windows) if i in legal and w['voice_id'] == voice]
+
+
+def _melody_centers(regions, track, contexts, theory):
+    """An automatic register must leave space for an arrival above the bass."""
+    from .tonal_grammar import melody_domains
+    exposed = [(w, shifts) for w, shifts in regions if any(
+        w['start_measure'] <= bar <= w['end_measure'] and floor is not None and floor >= w['sounding_min']
+        for bar, _, _, floor in track)]
+    if not exposed:
+        return
+    # All chord spellings are considered. The actual written limits and
+    # transposition remain those of each existing candidate in the region.
+    rows = [dict(harmony=contexts[hid], onset=onset, low=0, high=127, state={})
+            for _, hid, onset, _ in track]
+    domains = melody_domains(rows, theory)
+    for w, shifts in exposed:
+        active = [tuple(p[0] for p in notes if floor is None or p[0] > floor)
+                  for (bar, _, _, floor), notes in zip(track, domains, strict=True)
+                  if w['start_measure'] <= bar <= w['end_measure']]
+        def fits(shift):
+            return all(any(w['sounding_min']+shift <= midi <= w['sounding_max']+shift
+                           for midi in pitches) for pitches in active)
+        if not fits(0):
+            choices = [s for s in shifts if fits(s)]
+            # Unreserved surface tones need not be chord members. Leave an
+            # unresolved region to the exact melody graph if this stronger
+            # look-ahead finds no witness.
+            if choices:
+                _shift(w, min(choices, key=lambda s: (abs(s), -s)))
+
+
+def _connected_centers(regions, track, contexts):
+    """Nearest register path with a spelled, reachable single support line.
+
+    The frontier is only (center, last spelled pitch). Keep the center through
+    every attack of its phrase and carry the last pitch across silence. This
+    optimization changes no sampling mass within a pitch domain. It precedes
+    the independent joint pitch draw and cannot certify its coverage or order.
+    """
+    from .constrained_voicing import transition_cost
+    from .tonal_grammar import resolution_valid
+
+    def connect(pinned):
+        # Prefix order minimizes changed windows, then total displacement.
+        previous, before = {None: (0, 0, ())}, None
+        for w, shifts in regions:
+            current = {0: previous} if pinned else {s: previous for s in shifts}
+            for bar, hid, notes in track:
+                if not w['start_measure'] <= bar <= w['end_measure']:
+                    continue
+                after = contexts[hid]
+                old = {p for values in current.values() for p in values}
+                follows = {q: [p for p in old if p is None or (
+                    transition_cost({'x': p}, {'x': q}, {'x': 'accompaniment'}) is not None
+                    and resolution_valid(p, q, before, after))] for q in notes}
+                next_layer = {}
+                for shift, values in current.items():
+                    valid = {}
+                    for q in notes:
+                        if w['sounding_min']+shift <= q[0] <= w['sounding_max']+shift:
+                            best = min((values[p] for p in follows[q] if p in values), default=None)
+                            if best is not None:
+                                valid[q] = best
+                    if valid:
+                        next_layer[shift] = valid
+                if not next_layer:
+                    return None
+                current, before = next_layer, after
+            previous = {}
+            for shift, costs in current.items():
+                for p, (count, total, steps) in costs.items():
+                    key = count + int(bool(shift)), total + abs(shift), steps + (shift,)
+                    if p not in previous or key < previous[p]:
+                        previous[p] = key
+        return min(previous.values())[2]
+
+    if connect(True) is not None:
+        return
+    chosen = connect(False)
+    require(chosen is not None, 'SUPPORT_CONNECTION_EMPTY')
+    for (window, _), shift in zip(regions, chosen, strict=True):
+        _shift(window, shift)
+
+
+def connect_registers(joint, windows, support, melody, tracks):
+    """Condition auto windows on actual reserves, never on a failed sample."""
+    if not tracks:
+        return
+    from .tonal_grammar import harmonic_context
+    selection = joint['selection']
+    contexts = harmonic_context(selection['theory'], joint['harmonies'],
+                                joint['harmony_policy'], selection=selection)
+    for v, track in tracks.items():
+        regions = _regions(windows, melody, v)
+        if regions:
+            _melody_centers(regions, track, contexts, selection['theory'])
+        elif (regions := _regions(windows, support, v)):
+            _connected_centers(regions, track, contexts)
 
 
 def prefer_support_pairs(windows, legal, guides):
@@ -235,8 +464,7 @@ def prefer_support_pairs(windows, legal, guides):
                     moves.append((abs(delta), i, delta))
         if moves:
             _, index, delta = min(moves)
-            for key in ('written_min', 'written_max', 'sounding_min', 'sounding_max', 'center_midi'):
-                windows[index][key] += delta
+            _shift(windows[index], delta)
 
 
 def filter_centers(centers, width, offset, region, domains):

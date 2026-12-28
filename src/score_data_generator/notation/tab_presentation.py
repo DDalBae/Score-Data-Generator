@@ -47,6 +47,15 @@ def shared_guitar_tuplet_lanes(source):
             and any(group.get('kind') == 'tuplet' for group in source.get('relations', ())))
 
 
+def uses_tab_tuplet_lanes(source):
+    """The same printed scope for placement, independent clean and child replay."""
+    if (source.get('tablature') or {}).get('view_kind') != 'tablature':
+        return False
+    from .rule_sampling import POLICIES
+    return (((source.get('score_variation') or {}).get('policy') or {}).get('policy_id') in POLICIES
+            or shared_guitar_tuplet_lanes(source))
+
+
 def printed_tuplet_selection(source):
     """Recover the chosen printed ratio or the common MEI writer's count-and-bracket default."""
     selection = (source.get('grammar_plan') or {}).get('policy', {}).get('tuplet_presentation')

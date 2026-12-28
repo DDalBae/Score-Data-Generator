@@ -25,6 +25,7 @@ class VoicingSlot:
     register: tuple[int,int]
     lane_order: tuple[str, ...] | None = field(default=None, metadata={'omit_none': True})
     degree_options: tuple[int, ...] | None = field(default=None, metadata={'omit_none': True})
+    interior_degrees: tuple[int, ...] | None = field(default=None, metadata={'omit_none': True})
     degree_allocations: tuple[tuple[int, ...], ...] | None = field(default=None, metadata={'omit_none': True})
     placement_options: tuple[str, ...] | None = field(default=None, metadata={'omit_none': True})
     coverage_scope: str | None = field(default=None, metadata={'omit_none': True})

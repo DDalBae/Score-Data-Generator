@@ -152,8 +152,8 @@ def _assemble_content(request, binding, repairs, parents, *, corrected_state_dis
     from .harmony_request import algorithms_for_harmony
     algorithms = algorithms_for_harmony(algorithms, parents)
     if any((p['intent'].get('pattern_policy', {}).get('policy_id') == 'phrase-aware-drum-grooves-v1' for p in parents)):
-        from score_data_generator.notation.percussion_groove import ALGORITHM as GROOVE_ALGORITHM
-        algorithms['percussion_groove'] = GROOVE_ALGORITHM
+        from score_data_generator.notation.percussion_groove import algorithm_for
+        algorithms['percussion_groove'] = algorithm_for((p['intent'] for p in parents))
     if any(('measure_repeats' in p['intent'] for p in parents)):
         from score_data_generator.notation.measure_repeats import ALGORITHM, V2_ALGORITHM, selected_v2, V3_ALGORITHM, selected_v3
         algorithms['measure_repeats'] = V3_ALGORITHM if any((selected_v3(p['intent'].get('measure_repeats')) for p in parents)) else V2_ALGORITHM if any((selected_v2(p['intent'].get('measure_repeats')) for p in parents)) else ALGORITHM

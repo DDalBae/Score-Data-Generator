@@ -6,7 +6,7 @@ Start in the project root. Replace each output path with an unused directory out
 
 | Automatic request | What to inspect |
 | --- | --- |
-| [Piano](piano.json) · [D4](piano-d4.json) | Same seed, 3/4, two difficulty levels |
+| [Piano](piano.json) · [D4](piano-d4.json) | 3/4 piano at two difficulty levels, with fresh music on each run |
 | [Trio](trio.json) | Flute, B-flat clarinet and cello, with changing pitch fields |
 | [Trio with parts](trio-parts.json) | Per-player projections from a shared clock |
 | [Guitar](guitar.json) | Standard score and TAB with shared sounding pitches |
@@ -18,7 +18,7 @@ Start in the project root. Replace each output path with an unused directory out
 | [Evolving piano](piano-evolving.json) | Sixteen bars of 3/4 with a common-chord pivot and a handoff between voices |
 | [Independent wind quintet](quintet-independent.json) | A line-first score with independent development across parts |
 
-All 16 requests use `shared-music-request`. Start with [solo.json](solo.json) for a small editable input. Keep `root_seed` as an exact integer in the range 0 through 2⁶³ − 1. Some JavaScript JSON editors round large integers. A new seed can lead to a different piece or an infeasible request. Use `support` to inspect which choices are locked before generating events.
+All 16 requests use `shared-music-request`. Start with [solo.json](solo.json) for a small editable input. The examples leave random inputs to the local planner. Each invocation may choose different music. Keep your resolved request and output files private. For a repeatable comparison, reuse the locally resolved inputs. Use `support` to inspect which choices are locked before generating events.
 
 ```sh
 python -B tools/source_python.py support --explain --request examples/solo.json
@@ -40,10 +40,10 @@ The MIDI flag selects a specific performance scope. Use `ensemble` for this guit
 
 ## Advanced inputs
 
-[Kit and rhythmic handoff](advanced/kit.json), [piano fingering](advanced/fingering.json), [modulation](advanced/modulation.json) and [instrument changes](advanced/instrument-change.json) use the explicit `sdg_generation_request` schema. Use `plan` for these files.
+[Kit and rhythmic handoff](advanced/kit.json), [piano fingering](advanced/fingering.json), [modulation](advanced/modulation.json) and [instrument changes](advanced/instrument-change.json) use the explicit `sdg_generation_request` schema. Use `plan --example-template` for these four templates. The switch fills omitted random inputs locally before normal validation and preserves explicit choices. Save the resulting plan outside your checkout. A regular `plan` invocation still requires fully specified values.
 
 ```sh
-python -B tools/source_python.py plan --request examples/advanced/kit.json --output ../kit-plan.json
+python -B tools/source_python.py plan --example-template --request examples/advanced/kit.json --output ../kit-plan.json
 ```
 
 [Harmony chart](advanced/harmony-chart.json) is an eventless `sdg_harmony_chart`. Use `render-harmony-chart` with the [verified cache](../docs/RUNNING.md) on a matching locked host. A chord chart alone does not define note attacks or a complete MIDI performance.

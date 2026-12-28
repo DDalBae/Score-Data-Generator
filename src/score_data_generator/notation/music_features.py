@@ -44,6 +44,11 @@ def resolve_presentation(intent):
     if 'fingering' in intent.get('page_layout', {}):
         from .fingering_plan import print_policy
         result['fingering'] = print_policy({}, intent['page_layout']['fingering'])
+    if 'staff_clefs' in intent.get('page_layout', {}):
+        from .register_reading import STAFF_CLEFS
+        if intent['page_layout']['staff_clefs'] != STAFF_CLEFS:
+            raise ValueError('STAFF_CLEF_POLICY')
+        result['staff_clefs'] = STAFF_CLEFS
     if 'piano_engraving' in intent.get('page_layout', {}):
         from .piano_engraving import normalize
         result['piano_engraving'] = normalize(intent['page_layout']['piano_engraving'])
@@ -130,7 +135,11 @@ def piano_hand_source_identity(music_content_key, piano_hands=None):
 
 
 def check_scope(family, intent):
-    """Closed conjunction; never relax a legacy owner's guard globally."""
+    """Validate each explicit selection before allocating its owners."""
+    if 'staff_clefs' in intent.get('page_layout', {}):
+        if (family != 'ensemble_score_bounded' or not ('score_variation' in intent or 'composition_strategy' in intent)
+                or any(k in intent for k in ('ossia_plan','ensemble_context','rhythm_slash'))):
+            raise ValueError('STAFF_CLEF_CONTEXT')
     if 'composition_strategy' in intent:
         from .composition_strategy import validate_intent
         validate_intent(intent, family)
@@ -374,6 +383,25 @@ def resolved_music(intent, family):
         sentence = ['phrase_activity', 'rhythm_materials']
         stage('sentence_material', SENTENCE_ALGORITHM, 'notation.music_development',
             ['frame', 'topology', 'harmony_intervals', 'musical_selection_laws'] + section + controlled, sentence)
+        from .pulse_plan import selected as pulse_selected, ALGORITHM as PULSE_ALGORITHM
+        if pulse_selected(intent['score_variation']):
+            stage('phrase_pulses', PULSE_ALGORITHM, 'notation.pulse_plan',
+                ['phrase_activity', 'rhythm_materials', 'harmony_intervals'], ['group_intents'])
+            sentence = [*sentence, 'group_intents']
+            if intent['score_variation']['sampling']['logical_family'] in (
+                    'grouped_piano','wind_string_trio','string_quartet','solo_pitched_wind_brass'):
+                from .surface_motion import ALGORITHM as SURFACE_MOTION, ANCHOR_ALGORITHM
+                from .tonal_grammar import selected as tonal_selected
+                algorithm = ANCHOR_ALGORITHM if tonal_selected(intent['score_variation']) else SURFACE_MOTION
+                stage('surface_motion', algorithm, 'notation.surface_motion',
+                      ['group_intents','harmony_intervals'], ['surface_intervals'])
+                sentence = [*sentence,'surface_intervals']
+            from .accompaniment_patterns import local_texture_selected
+            if (intent['score_variation']['sampling']['logical_family'] == 'grouped_piano'
+                    and local_texture_selected(intent['score_variation'])):
+                stage('phrase_figures', 'timed-chord-lane-subdivisions', 'notation.phrase_figures',
+                      ['group_intents','harmony_intervals'], ['chord_lane_clocks'])
+                sentence = [*sentence,'chord_lane_clocks']
         sampling = intent['score_variation'].get('sampling', {})
         if (sampling.get('logical_family') == 'grouped_piano' and
                 sampling.get('variety', {}).get('phrase_interaction') in ('held_answer', 'handoff', 'auto')):
@@ -384,7 +412,10 @@ def resolved_music(intent, family):
         stage("phrase_distribution", intent["phrase_distribution"]["policy_id"], "notation.phrase_distribution",
             ["frame", "harmony_intervals"], ["role_section_plan"])
     if grammar and "phrase_variation" in grammar:
-        stage("phrase_variation", "phrase-variation-v1", "notation.phrase_variation",
+        from .rule_sampling import selected as sampled
+        plan_key = ("metered-rapid-gestures" if sampled(intent.get('score_variation'))
+                    else "phrase-variation-v1")
+        stage("phrase_variation", plan_key, "notation.phrase_variation",
             ["frame", "harmony_intervals"], ["phrase_sections", "variation_cells"])
     from .part_silence import selection as silence_selection, POLICY as SILENCE_POLICY
     silence=silence_selection(intent)
@@ -541,8 +572,14 @@ def source_music_projection(source):
     if 'piano_display_plan' in source:
         from .piano_display import origin_source
         source = origin_source(source)
-    presentation_for(source)
+    presentation = presentation_for(source)
     row = deepcopy(source)
+    if presentation and 'staff_clefs' in presentation:
+        from .register_reading import check_readings
+        chosen = check_readings(source)
+        for state in row['state_timeline']:
+            if state['staff_id'] in chosen:
+                state.update(clef_shape='F', clef_line=4)
     row.pop("input_plan_id", None)
     if "composition" in row:
         row["composition"].pop("resolved_presentation")
@@ -666,9 +703,17 @@ def selected_layout_algorithms(intent, views=()):
             from .view_page_components import ViewPageComponents
             pages.extend(row['components'] for row in ViewPageComponents.from_mapping(view['page_components']).rows)
     result = {}
-    from .accompaniment_patterns import metric_beaming_selected
+    from .accompaniment_patterns import metric_beaming_selected, syncopated_tails
+    from .phrase_texture import has_inner_staff_pair
+    if has_inner_staff_pair(intent.get('polyphony')):
+        result['piano_inner_rests'] = 'opposed-rest-lines'
     if metric_beaming_selected(intent.get('score_variation')):
-        result['ordinary_metric_beaming'] = 'phrase-event-metric-beaming-v1'
+        result['ordinary_metric_beaming'] = ('metric-phrases-with-syncopated-tail'
+            if syncopated_tails(intent['score_variation'],intent.get('grammar'))
+            else 'phrase-metric-runs-tuplets-and-pulse-cuts')
+    if 'staff_clefs' in pages[0]:
+        from .register_reading import STAFF_CLEFS
+        result['staff_clefs'] = STAFF_CLEFS
     if any(p.get('slur_placement', {}).get('policy_id') == STRING_POLICY for p in pages):
         result['guitar_string_slur'] = STRING_ALGORITHM
     if any(p.get('tab_harmonic_placement', {}).get('policy_id') == HARMONIC for p in pages):
@@ -679,8 +724,12 @@ def selected_layout_algorithms(intent, views=()):
         result['tab_rest_placement'] = TAB_REST_ALGORITHM
     if any('tab_presentation' in p for p in pages):
         result['tab_presentation'] = 'source-bound-tab-presentation-v1'
-    if any('sustain_notation' in p for p in pages):
-        result['sustain_notation'] = 'sequential-sustain-notation-v1'
+    from .sustain_carriers import MEASURE_RESTS, POLICY as SUSTAIN
+    print_policies = {p['sustain_notation']['policy_id'] for p in pages if 'sustain_notation' in p}
+    if SUSTAIN in print_policies:
+        result['sustain_notation'] = SUSTAIN
+    if MEASURE_RESTS in print_policies:
+        result['whole_measure_rests'] = MEASURE_RESTS
     return result
 
 
@@ -733,7 +782,7 @@ def presentation_for(source_or_score):
     if (slash or hands) and (type(plan['principal_music_content_key']) is not str or re.fullmatch('[0-9a-f]{64}', plan['principal_music_content_key']) is None):
         raise ValueError('COMPOSITION_PRINCIPAL_MUSIC_KEY')
     music, presentation = (plan['resolved_music'], plan['resolved_presentation'])
-    if type(music) is not dict or set(music) != {'stages', 'binding_sha256'} or type(music['stages']) is not list or (not music['stages']) or any((type(r) is not dict or set(r) != {'stage_id', 'algorithm', 'owner', 'requires', 'produces'} or any((type(r[k]) is not str or not r[k] for k in ('stage_id', 'algorithm', 'owner'))) or any((type(r[k]) is not list or any((type(v) is not str for v in r[k])) for k in ('requires', 'produces'))) for r in music['stages'])) or (type(presentation) is not dict) or (set(presentation) != {'policy_id', 'selection', 'harmony_display', 'harmony_display_selection'} | ({'piano_hands'} if 'piano_hands' in presentation else set()) | ({'fingering'} if 'fingering' in presentation else set()) | ({'piano_engraving'} if 'piano_engraving' in presentation else set()) | ({'adaptive_staff_gap'} if 'adaptive_staff_gap' in presentation else set()) | ({'ossia'} if 'ossia' in presentation else set()) | ({'piano_display'} if 'piano_display' in presentation else set()) | ({'guitar_chart'} if 'guitar_chart' in presentation else set())) or (type(presentation['harmony_display']) is not bool):
+    if type(music) is not dict or set(music) != {'stages', 'binding_sha256'} or type(music['stages']) is not list or (not music['stages']) or any((type(r) is not dict or set(r) != {'stage_id', 'algorithm', 'owner', 'requires', 'produces'} or any((type(r[k]) is not str or not r[k] for k in ('stage_id', 'algorithm', 'owner'))) or any((type(r[k]) is not list or any((type(v) is not str for v in r[k])) for k in ('requires', 'produces'))) for r in music['stages'])) or (type(presentation) is not dict) or (set(presentation) != {'policy_id', 'selection', 'harmony_display', 'harmony_display_selection'} | ({'piano_hands'} if 'piano_hands' in presentation else set()) | ({'fingering'} if 'fingering' in presentation else set()) | ({'piano_engraving'} if 'piano_engraving' in presentation else set()) | ({'adaptive_staff_gap'} if 'adaptive_staff_gap' in presentation else set()) | ({'ossia'} if 'ossia' in presentation else set()) | ({'piano_display'} if 'piano_display' in presentation else set()) | ({'staff_clefs'} if 'staff_clefs' in presentation else set()) | ({'guitar_chart'} if 'guitar_chart' in presentation else set())) or (type(presentation['harmony_display']) is not bool):
         raise ValueError('COMPOSITION_RESOLVED_FIELDS')
     if 'piano_hands' in presentation:
         from .piano_hand_plan import print_policy
@@ -749,6 +798,10 @@ def presentation_for(source_or_score):
         from .fingering_plan import print_policy
         if print_policy(source, presentation['fingering']) != presentation['fingering']:
             raise ValueError('COMPOSITION_FINGERING_PRESENTATION')
+    if 'staff_clefs' in presentation:
+        from .register_reading import STAFF_CLEFS
+        if presentation['staff_clefs'] != STAFF_CLEFS or source.get('family') != 'ensemble_score_bounded':
+            raise ValueError('STAFF_CLEF_CONTEXT')
     if 'piano_engraving' in presentation:
         from .piano_engraving import normalize
         normalize(presentation['piano_engraving'])

@@ -30,3 +30,40 @@ def realized_guitar_slur_policy(chart_selection, *, strategy=None):
     from score_data_generator.notation.guitar_realization import selected
     current = (strategy or {}).get("policy_id") == "instrumental-section-strategy-v1"
     return final_slur_policy("nearest_space") if selected(chart_selection) or current else None
+
+
+def realized_guitar_tab(graph):
+    """Actual source-owned two-voice guitar TAB, independent of pitch strategy."""
+    tab = graph.get("tablature") or {}
+    chart = tab.get("harmony_chart") or {}
+    strategy = (graph.get('composition_strategy') or {}).get('selection')
+    if realized_guitar_slur_policy(chart.get('policy'), strategy=strategy) is None:
+        return False
+    parts, staves, voices = (graph.get(key, ()) for key in ("parts", "staves", "voices"))
+    if (len(parts) != 1 or parts[0].get("instrument_id") != "guitar"
+            or len(staves) != 1 or len(voices) != 2):
+        return False
+    part_id = parts[0].get("part_id")
+    projection = graph.get("view_projection") or {}
+    return (staves[0].get("coordinate_policy") == "tablature_string_lines"
+        and staves[0].get("line_count") == 6
+        and tab.get("policy_id") == "modern-string-tab-v2"
+        and tab.get("view_kind") == "tablature"
+        and projection.get("kind") == "part_view"
+        and projection.get("selected_part_ids") == [part_id]
+        and projection.get("source_part_ids") == [part_id]
+        and (not chart or chart['policy'].get('part_id') == part_id))
+
+
+def tab_anchor_beams(relation, events):
+    """Only complete same-bar slurs can use the local beam-tip rule."""
+    ids = relation.get('event_ids', ())
+    if len(ids) < 2:
+        return ()
+    a, b = events[ids[0]], events[ids[-1]]
+    if (a.get('measure_index') != b.get('measure_index')
+            or a.get('voice_id') != b.get('voice_id')
+            or a.get('display_staff_id') != b.get('display_staff_id')):
+        return ()
+    pair = a.get('beam_group_id'), b.get('beam_group_id')
+    return pair if any(pair) else ()

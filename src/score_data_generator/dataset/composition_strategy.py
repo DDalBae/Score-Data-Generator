@@ -10,6 +10,9 @@ def validate_source(source, selection=None):
     from score_data_generator.notation.composition_strategy import plan, cells, normalize
     from score_data_generator.contracts.composition_strategy import plan_mapping
     from score_data_generator.notation.meter_timeline import group_intervals
+    if 'piano_display_plan' in source:
+        from .piano_display import music_source
+        source = music_source(source)
     actual = source.get('composition_strategy')
     require(type(actual) is dict, 'PROCEDURAL_SOURCE_PLAN')
     picked = normalize(actual.get('selection'))
@@ -256,9 +259,9 @@ def _validate_actual_continuations(source, actual, metric, boundary_ties=(), *, 
 def _single_fretted_tab_source(projected, selection):
     """Recover the unchanged sole-part source, then check the common view join.
 
-    v3's TAB sibling retains every event, state, control and source owner. Only
-    the staff surface and TAB view tag differ. Its recorded source digest must
-    bind that exact inverse; this is not admission of arbitrary part views.
+    The TAB view keeps the source notes, controls and owners. Check the
+    view-only harmonic spelling before recovering the standard staff. The
+    inverse must still match the recorded digest and project back exactly.
     """
     require(selection['policy_id'] == 'instrumental-section-strategy-v1', 'PROCEDURAL_SOURCE_VIEW_SCOPE')
     p = projected['view_projection']
@@ -269,6 +272,12 @@ def _single_fretted_tab_source(projected, selection):
     declaration = projected.get('instrumentation', {}).get('parts', [])
     require(part['instrument_id'] == 'guitar' and len(declaration) == 1 and (declaration[0]['part_id'] == part['part_id']) and (declaration[0]['instrument_id'] == 'guitar') and (declaration[0]['staff_type'] == 'standard') and (declaration[0]['line_count'] == 5) and (p.get('view_id') == 'tab_001') and (p.get('kind') == 'part_view') and (p.get('source_part_ids') == p.get('selected_part_ids') == [part['part_id']]) and (p.get('source_staff_numbers') == [[staff['staff_id'], 1]]) and (p.get('multi_rest_policy') == 'disabled') and (not p.get('cue_overlay')) and (not p.get('ossia_display')) and (not p.get('ensemble_display')), 'PROCEDURAL_TAB_COMPLETE_SOURCE_OWNER')
     original = {**projected, 'view_projection': None, 'staves': [{**staff, 'number': 1, 'line_count': 5, 'coordinate_policy': 'clef_diatonic_display_steps'}], 'tablature': {**tab, 'view_kind': 'standard'}}
+    from .harmony_display import validate_displays
+    validate_displays(projected)
+    if 'musical_notation' in projected:
+        # A sole-part score has no display overlays of its own. Its written
+        # TAB view carries one per harmony, even when the symbols are hidden.
+        original['harmony_displays'] = []
     from .contract import canonical_digest
     require(p.get('source_semantic_sha256') == canonical_digest(original), 'PROCEDURAL_TAB_SOURCE_SEMANTIC_BINDING')
     from .views_graph import validate_source_projection, validate_print_tokens
@@ -333,7 +342,9 @@ def _actual_material_index(source):
     from score_data_generator.notation.instrument_registry import MAX_ENSEMBLE_PARTS
     from score_data_generator.notation.instrument_resources import selected
     bound = MAX_ENSEMBLE_PARTS if selected(source.get('composition_strategy', {}).get('selection')) else 6
-    require(0 < len(measures) <= 32 and len(events) <= 65536 and (0 < len(voices) <= bound), 'STRATEGY_MATERIAL_ACTUAL_BOUND')
+    from score_data_generator.notation.instrumental_strategy import frame_limit
+    require(8 <= len(measures) <= frame_limit(source['composition_strategy']['selection'])
+            and len(events) <= 65536 and 0 < len(voices) <= bound, 'STRATEGY_MATERIAL_ACTUAL_BOUND')
     require([m['number'] for m in measures] == list(range(1, len(measures) + 1)), 'STRATEGY_MATERIAL_MEASURE_ORDER')
     starts = {}
     durations = {}
@@ -442,7 +453,7 @@ def _replay_actual_material(row, earlier, *, metric_context=None):
                 and sum(op['kind'] == kind for op in operations) == 1,
                 'STRATEGY_MATERIAL_METRIC_TRANSFORM_CONTEXT')
             before, before_groups, after, after_groups, minimum = metric_context
-            require(before_groups and all(g == 3 for g in before_groups)
+            require(before_groups and before_groups[0] == 3
                 and after_groups and all(g == 1 for g in after_groups)
                 and sum(before_groups) == before[0] and sum(after_groups) == after[0]
                 and Fraction(1, after[1]) / Fraction(3, before[1]) == Fraction(2, 3),
@@ -469,7 +480,22 @@ def _material_metric_context(actual, row, earlier, section_by):
                 break
             meter, groups = tuple(change['meter']), tuple(change['beat_groups'])
         return meter, groups
-    before, before_groups = at(section_by[earlier[origins[0]['material_id']]['section_id']])
+    origin = origins[0]
+    parent = earlier[origin['material_id']]
+    section = section_by[parent['section_id']]
+    before, before_groups = at(section)
+    if any(group != 3 for group in before_groups):
+        calls = [p for p in actual.get('placements', ())
+                 if p['material_id'] == parent['material_id']
+                 and p['placement_id'] == 'call_' + parent['section_id']]
+        require(len(calls) == 1 and calls[0]['measure_index'] == section['start_measure']
+                and before_groups[0] == 3 and type(origin['stop_atom']) is int
+                and 0 < origin['stop_atom'] <= len(parent['atoms']),
+                'STRATEGY_MATERIAL_METRIC_TRANSFORM_CONTEXT')
+        end = Fraction(**calls[0]['onset']) + sum(Fraction(**atom['duration'])
+                for atom in parent['atoms'][:origin['stop_atom']])
+        require(Fraction(**calls[0]['onset']) >= 0 and end <= Fraction(3, before[1]),
+                'STRATEGY_MATERIAL_METRIC_TRANSFORM_CONTEXT')
     after, after_groups = at(section_by[row['section_id']])
     from score_data_generator.notation.music_complexity import for_difficulty
     complexity = for_difficulty(actual['selection']['difficulty'])
@@ -521,8 +547,43 @@ def _actual_placement_domain(actual, placement):
     require(bool(domain), 'STRATEGY_MATERIAL_PLACEMENT_DOMAIN')
     return (domain, window, fields[0] if fields else None)
 
+def _validate_call_links(actual, occurrences):
+    """Compare the written section graph with heard directions across rosters.
+
+    Direct complete quotations in different register domains can have unequal
+    semitone sizes. Ascents, descents and repeats must still follow the
+    literal/inverted ranks. The occurrence check already joins every duration,
+    rest and untied highest leaf to its source event.
+    """
+    if actual['selection'].get('development_scope') != 'independent':
+        return
+    calls = {it['section_id']:it['call_placement_id'] for it in actual['interactions']}
+    for index, section in enumerate(actual['sections']):
+        ref = section['reference']
+        if ref is None:
+            continue
+        row, base = actual['materials'][index], actual['materials'][ref]
+        ops = row['operations']
+        require(ops and ops[0]['kind']==section['transformation'], 'STRATEGY_SECTION_OPERATION')
+        if (ops[0]['kind'] not in ('identity','inversion','retrograde')
+                or any(op['kind'] not in ('augment','diminish','compound_to_simple') for op in ops[1:])
+                or row['origins'] != [dict(material_id=base['material_id'], start_atom=0,
+                                            stop_atom=len(base['atoms']))]):
+            continue
+        before = occurrences[calls[base['section_id']]][3]
+        after = occurrences[calls[section['section_id']]][3]
+        if ops[0]['kind']=='retrograde':
+            before = before[::-1]
+        def contour(values):
+            pitches = [n for n in values if n is not None]
+            return [(b>a)-(b<a) for a,b in zip(pitches,pitches[1:])]
+        sign = -1 if ops[0]['kind']=='inversion' else 1
+        require([n is None for n in before] == [n is None for n in after]
+                and [sign*d for d in contour(before)] == contour(after), 'STRATEGY_SECTION_CALL_CONTOUR')
+
+
 def _validate_actual_materials(source, actual, *, projected=False):
-    """Verify v4 content without calling plan, cells or the motif producer.
+    """Verify content without calling plan, cells or the motif producer.
 
     Plan replay separately binds deterministic choices. These checks bind their
     algebra, references and exact occurrences to real notes/rests and time.
@@ -671,24 +732,41 @@ def _validate_actual_materials(source, actual, *, projected=False):
     if not projected:
         _validate_material_targets(source, actual, starts, durations, byvoice, arrivals)
         _validate_material_interactions(actual, occurrence_by, starts, durations, byvoice, arrivals)
+        _validate_call_links(actual, occurrence_by)
     for contact in actual['contacts']:
         bar = contact['measure_index']
         onset = q(contact['onset'])
         require(bar in starts and 0 <= onset < durations[bar] and (len(contact['sounding_pitches']) == len(actual['lines'])), 'STRATEGY_MATERIAL_CONTACT_OWNER_TIME')
         original_parts = (source.get('view_projection') or {}).get('source_part_ids', source['parts'])
+        reference = 0
+        if 'reference_voice' in contact:
+            owners = [line['voice_id'] for line in actual['lines']]
+            leaders = {w['material_voice_id'] for w in actual['windows']
+                       if w['start_measure'] <= bar <= w['end_measure']}
+            require(contact['reference_voice'] in owners and leaders == {contact['reference_voice']},
+                    'STRATEGY_CONTACT_LEADER')
+            reference = owners.index(contact['reference_voice'])
         _contact_pitch_obligations(actual['lines'], contact['sounding_pitches'], len(original_parts) == 1,
-                                   topology=actual.get('topology'))
-        for line, pitch in zip(actual['lines'], contact['sounding_pitches'], strict=True):
+                                   topology=actual.get('topology'), reference=reference)
+        if ('reference_voice' in contact and actual['selection']['form'] == 'auto'
+                and actual['selection']['strategy'] == 'line_first'):
+            _check_arrival_registers(actual, contact)
+        entries = contact.get('entry_onsets', [contact['onset']] * len(actual['lines']))
+        require(len(entries) == len(actual['lines']) and q(entries[reference]) == onset
+                and all(0 <= q(v) <= onset for v in entries), 'STRATEGY_CONTACT_ENTRY_TIME')
+        for line, pitch, entry in zip(actual['lines'], contact['sounding_pitches'], entries, strict=True):
             if projected and line['voice_id'] not in byvoice:
                 continue
-            event = bykey.get((line['voice_id'], bar, onset))
+            event = bykey.get((line['voice_id'], bar, q(entry)))
+            require(event is not None and q(entry) + q(event['duration']) == durations[bar],
+                    'STRATEGY_CONTACT_RELEASE')
             require(event is not None and event['notes'] and (max((n['sounding_midi'] for n in event['notes'])) == pitch), 'STRATEGY_MATERIAL_ACTUAL_CONTACT')
     if actual['selection'].get('selection_mode') is not None:
         _validate_pitch_episodes(actual, atoms_by, slot_by, bykey, arrivals, projected=projected)
     return dict(materials=len(materials), placements=len(placements), rhythm_slots=len(slots), actual_material_ids=sorted({p['material_id'] for p in placements}), printed_emphasis='NOT_COMPUTED_BY_MATERIAL_READER')
 
 
-def _contact_pitch_obligations(lines, pitches, single_part, *, topology=None):
+def _contact_pitch_obligations(lines, pitches, single_part, *, topology=None, reference=0):
     """Inspect the declared and actual arrival obligation without calling the sampler."""
     require(len(lines) == len(pitches) and bool(pitches), 'STRATEGY_CONTACT_VOICE_COUNT')
     for line, pitch in zip(lines, pitches, strict=True):
@@ -697,13 +775,13 @@ def _contact_pitch_obligations(lines, pitches, single_part, *, topology=None):
                 and (locked is None or pitch in locked), 'STRATEGY_CONTACT_PITCH_DOMAIN')
     if len(lines) <= 6:
         require(len(set(pitches)) == len(pitches)
-                and all((pitches[0]-n)%12 in (0,3,4,5,7,8,9) for n in pitches[1:]),
+                and all((pitches[reference]-n)%12 in (0,3,4,5,7,8,9) for n in pitches),
                 'STRATEGY_CONTACT_CHAMBER_INTERVALS')
         if single_part and len(lines) >= 3:
             require(pitches[-1] < min(pitches[:-1]), 'STRATEGY_CONTACT_BASS_ORDER')
     else:
         from score_data_generator.notation.instrument_registry import INSTRUMENTS
-        require(topology and all((pitches[0]-n)%12 in (0,3,4,5,7,8,9) for n in pitches[1:]),
+        require(topology and all((pitches[reference]-n)%12 in (0,3,4,5,7,8,9) for n in pitches),
                 'STRATEGY_CONTACT_ENSEMBLE_INTERVALS')
         families = {p['part_id']: INSTRUMENTS[p['instrument_id']][2] for p in topology['parts']}
         groups = {v['voice_id']: families[v['part_id']] for v in topology['voices']}
@@ -729,7 +807,7 @@ def _validate_field_clock(actual):
     intent = actual.get('field_intent')
     require(intent in ('static', 'developing') and fields, 'STRATEGY_FIELD_CLOCK_INTENT')
     tonal_fields = actual.get('selection', {}).get('surface_policy') == 'tonal_steps'
-    exceptions = {}
+    boundary_tones = {}
     if tonal_fields:
         from .authority_boundaries import tonal_context_at
         from score_data_generator.notation.tonal_grammar import scale_spell
@@ -738,12 +816,15 @@ def _validate_field_clock(actual):
             if {a, b} != {'functional', 'sonority_process_first'}:
                 continue
             into_field = b == 'sonority_process_first'
-            field_section = right if into_field else left
+            # A section can contain several independently timed fields. Only
+            # the field touching this particular change of pitch authority
+            # may carry this boundary's chromatic obligations.
+            field_bar = right['start_measure'] if into_field else left['end_measure']
             key_bar = left['end_measure'] if into_field else right['start_measure']
             fifths, mode, minor = tonal_context_at(actual, key_bar)
             tonic = (4*fifths + (5 if mode == 'minor' else 0)) % 7
             offsets = (0, 2) if into_field else (6, 3)
-            exceptions.setdefault(field_section['section_id'], set()).update(
+            boundary_tones.setdefault(field_bar, set()).update(
                 scale_spell(28+tonic+offset, fifths, mode, 'harmonic' if mode == 'minor' else minor)[0] % 12
                 for offset in offsets)
     observed = set()
@@ -763,8 +844,7 @@ def _validate_field_clock(actual):
             'STRATEGY_FIELD_CLOCK_DOMAIN')
         local = set(range(start, end+1))
         if tonal_fields:
-            mandatory = set().union(*(exceptions.get(s['section_id'], set()) for s in actual['sections']
-                if s['start_measure'] in local or s['end_measure'] in local))
+            mandatory = set().union(*(tones for bar, tones in boundary_tones.items() if bar in local))
             require(mandatory <= set(pcs), 'STRATEGY_TONAL_FIELD_OBLIGATION')
             for key in {tonal_context_at(actual, bar) for bar in local}:
                 for ascending in (False, True):
@@ -790,6 +870,18 @@ def _validate_field_clock(actual):
         require(run_changed, 'STRATEGY_FIELD_DEVELOPMENT_EFFECT')
 
 
+def _check_arrival_registers(plan, contact):
+    """Check each actual sounding arrival against its performing window."""
+    bar = contact['measure_index']
+    for line, pitch in zip(plan['lines'], contact['sounding_pitches'], strict=True):
+        if 'allowed_pitches' in line:
+            continue
+        owned = [w for w in plan['windows'] if w['voice_id'] == line['voice_id']
+                 and w['start_measure'] <= bar <= w['end_measure']]
+        require(len(owned) == 1 and abs(owned[0]['center'] - pitch) <= 12,
+                'STRATEGY_CONTACT_REGISTER_WINDOW')
+
+
 def _validate_pitch_episodes(actual, atoms_by, slot_by, bykey, arrivals, *, projected):
     """Reconstruct finite rank provenance and bind every member to real ink owners.
 
@@ -800,16 +892,19 @@ def _validate_pitch_episodes(actual, atoms_by, slot_by, bykey, arrivals, *, proj
     episodes = actual.get('episodes')
     require(type(episodes) is list and len(episodes) <= 8192, 'STRATEGY_EPISODE_CONTRACT')
     line_ids = {line['voice_id'] for line in actual['lines']}
-    contacts = {(c['measure_index'], q(c['onset'])) for c in actual['contacts']}
+    contacts = {(line['voice_id'], c['measure_index'], q(t)) for c in actual['contacts']
+                for line, t in zip(actual['lines'], c.get('entry_onsets',
+                    [c['onset']] * len(actual['lines'])), strict=True)}
+    windows = {(w['voice_id'], bar): w for w in actual['windows']
+               for bar in range(w['start_measure'], w['end_measure']+1)}
     eligible = set()
     for key, slot in slot_by.items():
         voice, bar, onset = key
-        window = next((w for w in actual['windows'] if w['voice_id'] == voice
-            and w['start_measure'] <= bar <= w['end_measure']), None)
+        window = windows.get((voice, bar))
         if (voice in line_ids and not slot['rest'] and window is not None
                 and window['activity'] not in ('sustain', 'rearticulate')
                 and not any(name in slot for name in ('placement_id', 'required_pitch_class',
-                    'required_sounding_pitch', 'source_voice_id')) and (bar, onset) not in contacts):
+                    'required_sounding_pitch', 'source_voice_id')) and key not in contacts):
             eligible.add(key)
     required = {'episode_id', 'voice_id', 'section_id', 'relation', 'material_id',
         'source_episode_id', 'atom_indices', 'operation', 'rank_offsets', 'anchor_rank',
@@ -979,7 +1074,8 @@ def _validate_material_interactions(actual, occurrences, starts, durations, byvo
             require(kind in ('handoff', 'held_answer', 'ostinato') and opening in ('auto', kind),
                 'PHRASE_INTERACTION_SOURCE_SELECTION')
         call_notes = intervals(leader, begin, end, fresh=True)
-        require(bool(call_notes), 'STRATEGY_MATERIAL_ACTUAL_CALL')
+        require(call_notes and call_notes[0][0] == begin and
+                (opening is not None or call_notes[-1][1] == end), 'STRATEGY_MATERIAL_ACTUAL_CALL')
         if 'return_placement_id' in row:
             returned = occurrences.get(row['return_placement_id'])
             reply = occurrences.get(row.get('response_placement_id'))
@@ -996,7 +1092,13 @@ def _validate_material_interactions(actual, occurrences, starts, durations, byvo
         replied, reply_begin, reply_end, _ = response
         require(replied['voice_id'] == answer and row['response_measure'] == replied['measure_index'] and (begin <= reply_begin < reply_end <= section_end) and descends(replied['material_id'], placed['material_id']), 'STRATEGY_MATERIAL_RESPONSE_MATERIAL_TIME')
         response_notes = intervals(answer, reply_begin, reply_end, fresh=True)
-        require(response_notes and response_notes[0][0] >= reply_begin, 'STRATEGY_MATERIAL_ACTUAL_RESPONSE')
+        require(response_notes and response_notes[0][0] == reply_begin and response_notes[-1][1] == reply_end,
+                'STRATEGY_MATERIAL_ACTUAL_RESPONSE')
+        if opening is None and replied['material_id'] == placed['material_id']:
+            steps = directions(call[3])
+            if replied.get('contour_transform') == 'inversion':
+                steps = tuple(-step for step in steps)
+            require(directions(response[3]) == steps, 'STRATEGY_MATERIAL_RESPONSE_CONTOUR')
         if opening is not None:
             call_pitches, reply_pitches = call[3], response[3]
             require(placed['material_id'] == replied['material_id'], 'PHRASE_INTERACTION_MOTIF')
@@ -1117,6 +1219,7 @@ def q(value):
 
 def request_intent(music, family):
     """Rebuild canonical request axes without importing planning/composition."""
+    from score_data_generator.notation.instrumental_strategy import frame_limit
     from .harmony_source_authority import _MUSIC_FIELDS, _controls
     from .page_policy import validate_page_policy
     from score_data_generator.notation.composition_strategy import validate_intent
@@ -1126,7 +1229,7 @@ def request_intent(music, family):
     if 'tempo_timeline' in music:
         allowed |= {'tempo_timeline'}
     require(set(music) == allowed, 'STRATEGY_REQUEST_CANONICAL_FIELDS')
-    require(music['densities'] in (['sparse'], ['medium'], ['dense']) and music['register_profiles'] == ['normal'] and (len(music['concert_fifths']) == 1 and type(music['concert_fifths'][0]) is int and (-4 <= music['concert_fifths'][0] <= 4)) and (len(music['meters']) == 1) and (music['page_counts'] == [1]) and (len(music['measure_counts']) == 1) and (type(music['measure_counts'][0]) is int) and (8 <= music['measure_counts'][0] <= 32) and (len(music['part_counts']) == 1) and (len(music['textures']) == 1) and (music['harmony'] is None) and (music['rest_plan'] == 'none') and (music['continuity_spans'] == []) and (music['tie_at_page_boundary'] is False) and (music['continuity_policy'] == 'all_selected_pages'), 'STRATEGY_REQUEST_AXES')
+    require(music['densities'] in (['sparse'], ['medium'], ['dense']) and music['register_profiles'] == ['normal'] and (len(music['concert_fifths']) == 1 and type(music['concert_fifths'][0]) is int and (-4 <= music['concert_fifths'][0] <= 4)) and (len(music['meters']) == 1) and (music['page_counts'] == [1]) and (len(music['measure_counts']) == 1) and (type(music['measure_counts'][0]) is int) and (8 <= music['measure_counts'][0] <= frame_limit(music['composition_strategy'])) and (len(music['part_counts']) == 1) and (len(music['textures']) == 1) and (music['harmony'] is None) and (music['rest_plan'] == 'none') and (music['continuity_spans'] == []) and (music['tie_at_page_boundary'] is False) and (music['continuity_policy'] == 'all_selected_pages'), 'STRATEGY_REQUEST_AXES')
     grade = music['composition_strategy']['difficulty']
     require(music['densities'] == [{'D1': 'sparse', 'D2': 'medium', 'D3': 'medium', 'D4': 'dense', 'D5': 'dense'}[grade]], 'PROCEDURAL_GRADE_DENSITY_AUTHORITY')
     expected_views = dict(part_indices=[], page_count=1, compress_rests=False, written_policy='written', parent_count=None)
@@ -1213,7 +1316,9 @@ def _validate_requested_states(source, intent):
 
 def validate_requested(source, intent, frozen):
     from score_data_generator.notation.music_features import presentation_for
-    validate_source(source, intent['composition_strategy'])
+    from .piano_display import music_source
+    original = music_source(source)
+    validate_source(original, intent['composition_strategy'])
     require(source['score_id'] == frozen['score_id'] and source['seed'] == frozen['seed'] and (source['family'] == frozen['family']) and (len(source['measures']) == intent['measure_count']) and (source['composition'] == frozen['composition']), 'STRATEGY_REQUEST_SOURCE_IDENTITY')
     presentation_for(source)
     require(source.get('instrumentation') == intent.get('instrumentation'), 'STRATEGY_REQUEST_INSTRUMENTATION')
@@ -1226,7 +1331,9 @@ def validate_requested(source, intent, frozen):
             count = sum(s['part_id'] == part['part_id'] for s in source['staves'])
             require(count == (2 if part['instrument_id'] == 'piano' else 1),
                     'STRATEGY_FIXED_SCORE_STAFF_OWNERS')
-    _validate_requested_states(source,intent)
+    # Clef-only changes belong to the selected projection. The requested
+    # musical timeline still has exactly the original meter and key states.
+    _validate_requested_states(original, intent)
     time_controls = source['time_controls']
     if 'ensemble_context' in intent:
         time_controls = [c for c in time_controls if not c['control_id'].startswith('ensemble_')]

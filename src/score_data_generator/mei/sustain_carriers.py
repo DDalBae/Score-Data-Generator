@@ -30,10 +30,24 @@ def apply(root, score, engraving):
         identity = row['carrier_id']
         node = ids[identity + '_tab_group' if tab else identity]
         notation = row['notated_duration']
-        node.set('dur', str(notation['base']))
-        node.attrib.pop('dots', None)
-        node.attrib.pop('breaksec', None)
-        if notation['dots']:node.set('dots', str(notation['dots']))
+        if row['mode'] == 'whole_measure_rest':
+            # Do not absorb any grouping, directive or layer change into
+            # the measure rest, even if the parent event IDs look valid.
+            members = [ids[i] for i in row['event_ids']]
+            parent = parents[node]
+            start = list(parent).index(node)
+            if (parent.tag != 'layer' or list(parent)[start:start+len(members)] != members
+                    or any(e.tag != 'rest' or len(e) or set(e.attrib) - {'xml:id', 'dur', 'dots'}
+                           for e in members)):
+                raise ValueError('MEASURE_REST_UNCLAIMED_CARRIERS_REQUIRED')
+            node.tag = 'mRest'
+            node.attrib.pop('dur')
+            node.attrib.pop('dots', None)
+        else:
+            node.set('dur', str(notation['base']))
+            node.attrib.pop('dots', None)
+            node.attrib.pop('breaksec', None)
+            if notation['dots']:node.set('dots', str(notation['dots']))
         node.set('corresp', ' '.join('#'+i for i in row['event_ids']))
         for leaf in row['notes']:
             ids[leaf['carrier_id']].set('corresp', ' '.join('#'+i for i in leaf['note_ids']))

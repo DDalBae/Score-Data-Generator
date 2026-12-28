@@ -9,17 +9,79 @@ from math import isfinite
 from .contract import require
 
 
+def _upper_tab_beams(source, events, slurs):
+    """Reconstruct vacant upper-string spans from the package's own attacks."""
+    from fractions import Fraction
+    from score_data_generator.notation.expression_plan import CONTEXT_POLICIES
+    tab = source.get('tablature') or {}
+    expression = (source.get('musical_notation') or {}).get('expression_plan') or {}
+    if tab.get('view_kind') != 'tablature' or expression.get('policy_id') not in CONTEXT_POLICIES:
+        return {}
+    # The dynamic at an entry can carry a slur without any wedge.
+    # Source validation already checks which anchors produced a phrase.
+    # Here intersect both possible owners with real, validated relations.
+    selected = {c['control_id'] + '_slur' for c in source.get('notation_controls', ())
+                if c['kind'] in ('hairpin', 'dynamic')}
+    staves = {s['staff_id'] for s in source['staves']
+              if s['coordinate_policy'] == 'tablature_string_lines' and s['line_count'] == 6}
+    down = {v['voice_id'] for v in source['voices'] if v['stem_direction'] == 'down'}
+    upper = {a['note_id'] for a in tab['assignments'] if a['string_number'] == 1}
+    result = {}
+    for identity in selected.intersection(slurs):
+        r = slurs[identity]
+        if r.get('value') is not None or r['voice_id'] not in down:
+            continue
+        first, last = (events[k] for k in (r['event_ids'][0], r['event_ids'][-1]))
+        beam, staff = first['beam_group_id'], first['display_staff_id']
+        if (not beam or staff not in staves or last['display_staff_id'] != staff
+                or first['measure_index'] != last['measure_index']
+                or not all(len(e['notes']) == 1 and e['notes'][0]['note_id'] in upper for e in (first, last))):
+            continue
+        start = Fraction(**first['onset'])
+        end = Fraction(**last['onset']) + Fraction(**last['duration'])
+        local = (e for e in events.values() if e['measure_index'] == first['measure_index']
+                 and e['display_staff_id'] == staff and e['notes']
+                 and Fraction(**e['onset']) < end
+                 and Fraction(**e['onset']) + Fraction(**e['duration']) > start)
+        if all(e['voice_id'] == r['voice_id'] and e['beam_group_id'] == beam for e in local):
+            result[identity] = beam
+    return result
+
+
+def _tab_strips(visual, fragment, anchors):
+    """Derive the obstacle polygons from the printed page, not an SVG receipt."""
+    strips = {key: [] for key in anchors if key}
+    for obj in visual['objects']:
+        if (obj['class_key'] != 'beam'
+                or obj['engraving_system_id'] != fragment['engraving_system_id']):
+            continue
+        for key in strips.keys() & set(obj['relation_ids']):
+            points = obj['geometry'].get('points')
+            require(type(points) is list and len(points) >= 3 and all(
+                type(p) is list and len(p) == 2
+                and all(type(t) in (float, int) and isfinite(t) for t in p) for p in points),
+                'SLUR_CONTOUR_TAB_BEAM_POLYGON')
+            strips[key].append(tuple(tuple(p) for p in points))
+    require(all(strips.values()), 'SLUR_CONTOUR_TAB_ANCHOR_BEAM')
+    return strips
+
+
 def validate_links(source, visual, alignment):
     from score_data_generator.geometry.affine import Affine2D
     from score_data_generator.geometry.slur_ribbon import arc_shape_checks, cubic_bounds
     from score_data_generator.geometry.readability_paths import path_segments
     from score_data_generator.notation.ensemble_display import carrier_maps
+    from score_data_generator.notation.final_slur import realized_guitar_tab, tab_anchor_beams
+    from score_data_generator.geometry.slur_ribbon import beam_crossings
     emap, nmap, rmap = carrier_maps(source)
     events = {e['event_id']: e for e in source.get('events', ())}
     slurs = {r['relation_id']: r for r in source.get('relations', ()) if r['kind'] == 'slur'}
+    upper_beams = _upper_tab_beams(source, events, slurs) if slurs else {}
+    check_beams = slurs and realized_guitar_tab(source) and visual.get('coordinate_space') == 'CLEAN_PX'
+    beams = {r['relation_id']: r for r in source.get('relations', ()) if r['kind'] == 'beam'} if slurs else {}
     aligned = {r['relation_id']: r for r in alignment['relations']}
-    dots = {c['control_id']: c for c in source.get('notation_controls', ())
-            if c['kind'] == 'articulation' and c['value'] == 'staccato'}
+    marks = {c['control_id']: c for c in source.get('notation_controls', ())
+             if c['kind'] == 'articulation' and c['value'] in ('staccato', 'accent')}
     # Source endpoints on this page require a printed carrier. Intermediate
     # systems/pages remain the existing document-continuity owner's scope.
     # Sequential sustain can represent ties/beams, never a source slur.
@@ -66,22 +128,59 @@ def validate_links(source, visual, alignment):
                     matrix = Affine2D(*values)
                     matrix.inverse()
                     arc_shape_checks(data, matrix, ordinary=len(staffs) == 1)
+                    if graph is visual and check_beams:
+                        anchors = tab_anchor_beams(relation, events)
+                        if anchors:
+                            strips = _tab_strips(visual, fragment, anchors)
+                            require(not beam_crossings(data, matrix, strips), 'SLUR_CONTOUR_TAB_BEAM_CROSSING')
                     if graph.get('coordinate_space') != 'DEGRADED_PX':
                         box = fragment.get('geometry', {}).get('bbox_xyxy')
                         require(type(box) is list and len(box) == 4, 'SLUR_CONTOUR_FRAME')
                         contours = [tuple(tuple(matrix.apply(*p) for p in c) for c in contour)
                             for contour in path_segments(data)]
                         bounds=[cubic_bounds(c) for contour in contours for c in contour]
+                        beam = upper_beams.get(row['relation_id'])
+                        if beam and visual.get('coordinate_space') != 'DEGRADED_PX':
+                            strips = [f['geometry']['bbox_xyxy'] for b in graph['relations']
+                                      if b['relation_id'] == beam and b['kind'] == 'beam'
+                                      for f in b['fragments']
+                                      if f['engraving_system_id'] == fragment['engraving_system_id']]
+                            require(strips and max(b[3] for b in bounds) < min(b[1] for b in strips),
+                                    'SLUR_CONTOUR_TAB_BEAM_SEPARATION')
                         require(all(box[0]-1e-5<=b[0]<=b[2]<=box[2]+1e-5
                             and box[1]-1e-5<=b[1]<=b[3]<=box[3]+1e-5 for b in bounds),
                             'SLUR_CONTOUR_ACTUAL_GEOMETRY')
                         contour=contours[0]
                         endpoints=(contour[0][0],contour[len(contour)//2-1][-1])
                         for ordinal, point in enumerate(endpoints):
-                            _anchor_zone(graph, fragment, relation, ordinal, point, dots)
+                            owner = events.get(relation['event_ids'][0 if ordinal == 0 else -1], {})
+                            _anchor_zone(graph, fragment, relation, ordinal, point, marks,
+                                         beam=beams.get(owner.get('beam_group_id')))
 
 
-def _anchor_zone(graph, fragment, relation, ordinal, point, dots):
+def _accent_owner(graph, obj, identity, event, note, beam):
+    # An accent nested in a beamed note inherits both ancestor IDs. The beam's
+    # strokes do not become accent ink. Resolve that second ancestor against
+    # the event's own source group and its actual local fragment.
+    if (obj.get('notation_role') != 'unspecified' or obj.get('semantic_event_ids') != [event]
+            or note and note not in obj.get('tone_ids', ())):
+        return False
+    owners = obj.get('relation_ids')
+    if owners == [identity]:
+        return True
+    if (not beam or owners != [identity, beam['relation_id']] or event not in beam['event_ids']
+            or obj.get('voice_id') != beam['voice_id']
+            or obj.get('semantic_staff_id') != beam['staff_id']):
+        return False
+    return any(r.get('kind') == 'beam' and r.get('relation_id') == beam['relation_id']
+               and r.get('voice_id') == beam['voice_id'] and r.get('event_ids') == beam['event_ids']
+               and r.get('semantic_staff_id') == beam['staff_id']
+               and any(f.get('engraving_system_id') == obj.get('engraving_system_id')
+                       and f.get('shape_numbers') for f in r.get('fragments', ()))
+               for r in graph.get('relations', ()))
+
+
+def _anchor_zone(graph, fragment, relation, ordinal, point, marks, *, beam=None):
     """Check endpoint-near-owner where that source endpoint is on this system.
 
     Native slurs can attach above a head, fret or its stem. The bounded zone is
@@ -109,22 +208,30 @@ def _anchor_zone(graph, fragment, relation, ordinal, point, dots):
     if top-margin <= y <= bottom+margin:
         return
     # An articulation between a slur and its own note can displace the tip.
-    # Require the actual, source-owned dot to bridge both vertical gaps and
+    # Require the actual, source-owned mark to bridge both vertical gaps and
     # overlap the horizontal column. Neither gap has a larger tolerance.
     for obj in owned:
         if obj.get('owner_kind') != 'event_anchored_notation_control':
             continue
         for identity in obj.get('relation_ids', ()):
-            control = dots.get(identity)
-            if (not control or control['event_ids'] != [event]
+            control = marks.get(identity)
+            if (not control or control['kind'] != 'articulation' or control['event_ids'] != [event]
                     or note and control['note_ids'] and note not in control['note_ids']
                     or control['staff_id'] != obj.get('display_staff_id')
-                    or control['voice_id'] != obj.get('voice_id')
-                    or obj.get('notation_role') != 'staccato'
-                    or 'articulation:staccato' not in obj.get('notation_feature_keys', ())):
+                    or control['voice_id'] != obj.get('voice_id')):
+                continue
+            value = control['value']
+            # Extraction assigns a special dot role only to staccato. An
+            # accent must match its own typed glyph AND the anchor note.
+            if value == 'accent':
+                if not _accent_owner(graph, obj, identity, event, note, beam):
+                    continue
+            elif value != 'staccato' or obj.get('notation_role') != 'staccato':
+                continue
+            if 'articulation:' + value not in obj.get('notation_feature_keys', ()):
                 continue
             side = control['placement']
-            if side not in ('above', 'below') or obj.get('class_key') != 'articulation_staccato_' + side:
+            if side not in ('above', 'below') or obj.get('class_key') != f'articulation_{value}_{side}':
                 continue
             box = obj.get('geometry', {}).get('bbox_xyxy')
             if type(box) is not list or len(box) != 4 or not all(type(v) in (int,float) and isfinite(v) for v in box):

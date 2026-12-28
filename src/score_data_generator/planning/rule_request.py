@@ -1,11 +1,13 @@
 """Public rule-sampling request builder; all musical realization stays shared."""
 from copy import deepcopy
-from score_data_generator.notation.capability_routing import policy_for, MIXED_POLICY, resolve
+from score_data_generator.notation.capability_routing import policy_for, MIXED_POLICY, NUMBERED_PART_FAMILIES, resolve
 from score_data_generator.notation.rule_sampling import POLICY, LONG_POLICY, TONAL_POLICY, DEVELOPMENT_POLICY, ADVANCED_POLICY, VARIED_POLICY, PHRASE_POLICY, ROLE_POLICY, FUNCTIONAL_POLICY
 from .capability_request import build_request as routed_request
 
 
-def build_request(logical_family, difficulty, *, root_seed, seed_index=0, candidate_index=0, meter=None, parts=None, all_parts=False, capture=None, budgets=None, policy_id=POLICY, body_measures=None, primary_pages=None, music_style=None, concert_fifths=0, mode='major', minor_policy='natural', advanced_harmony=None, variety=None):
+def build_request(logical_family, difficulty, *, root_seed, seed_index=0, candidate_index=0, meter=None, parts=None, all_parts=False, capture=None, budgets=None, policy_id=POLICY, body_measures=None, primary_pages=None, music_style=None, concert_fifths=0, mode='major', minor_policy='natural', advanced_harmony=None, variety=None, expression=None, stream_offsets=None, declared_harmony=None, selection_mode=None):
+    if expression is not None and (type(expression) is not bool or logical_family != 'sustained_piano'):
+        raise ValueError('RULE_REQUEST_SUSTAINED_EXPRESSION')
     selection = {'policy_id': policy_for(logical_family), 'logical_family': logical_family}
     if parts is not None:
         selection['parts'] = deepcopy(parts)
@@ -42,15 +44,23 @@ def build_request(logical_family, difficulty, *, root_seed, seed_index=0, candid
         page['exact_breaks'] = []
     elif policy_id != POLICY or body_measures is not None or primary_pages is not None:
         raise ValueError('RULE_REQUEST_EXPLICIT_LONG_SELECTION_REQUIRED')
+    if selection_mode is not None:
+        from score_data_generator.notation.selection_law import normalize_mode
+        if policy_id != POLICY or logical_family not in ('sustained_piano', 'two_voice_drum_kit'):
+            raise ValueError('RULE_REQUEST_RHYTHMIC_MODE_AUTHORITY')
+        music['score_variation']['selection_mode'] = normalize_mode(selection_mode)
+    if stream_offsets is not None:
+        music['score_variation']['stream_offsets'] = deepcopy(stream_offsets)
     if logical_family == 'two_voice_drum_kit':
         music['percussion'] = dict(policy_id='phrase-aware-drum-grooves-v1', sticking=False, measured_roll=False, toms=True)
         if difficulty in ('D3', 'D4', 'D5'):
             from score_data_generator.notation.rule_music import normalize
             from score_data_generator.notation.rule_sampling import address, choose
+            from score_data_generator.notation.percussion_groove import sample_gestures, EXCHANGE
             selected = normalize(music['score_variation'], root_seed=root_seed, canonical=False)
-            bar = choose(address(selected, 'expression', 'technique', 'snare'), (2, 3, 4))
-            music['percussion']['technique_plan'] = dict(policy_id='unpitched-technique-plan-v1', occurrences=[dict(id='snare_color', measure_index=bar, voice_id='voice_1_1', instrument_id='snare', attack_index=0, technique=choose(address(selected, 'expression', 'technique', 'snare_color'), ('ghost', 'rimshot')))])
-            music['percussion']['grace_plan'] = dict(policy_id='unpitched-grace-plan-v1', occurrences=[dict(measure_index=6, snare_attack_index=0, kind='flam'), dict(measure_index=7, snare_attack_index=0, kind='drag')])
+            music['percussion'].update(sample_gestures(selected))
+            if choose(address(selected,'activity','kit_exchange'), (True,False), weights=(3,1)):
+                music['percussion']['phrase_response'] = EXCHANGE
     else:
         music.update(composition={'policy_id': 'composable-music-v1'}, concert_fifths=[concert_fifths], navigation='none', register_profiles=['normal'], rest_plan='none', textures=['broken_chord_bass' if logical_family.endswith('_piano') else 'roles'], harmony={'display': False}, part_counts=[len(route.parts)], views=dict(part_indices=[], page_count=1, compress_rests=False, written_policy='written', parent_count=None))
         music['grammar'] = dict(policy_id='planned-tonal-rhythm-v1', beat_groups=[3, 3] if meter == [6, 8] else [1] * meter[0], key_changes=[], meter_timeline={'policy_id': 'bar-meter-timeline-v3', 'changes': []}, state_context={'policy_id': 'pitched-state-context-v1', 'clef_changes': [], 'ties': []}, tonal_context={'policy_id': 'tonal-sections-v2', 'modulations': []})
@@ -65,6 +75,14 @@ def build_request(logical_family, difficulty, *, root_seed, seed_index=0, candid
                 music['polyphony'] = dict(policy_id=PIANO_POLICY, piano_voice_count=4 if variety['piano_inner_voice'] else 3)
             music['grammar']['continuity'] = dict(policy_id='role-aware-phrase-continuity-v3', phrase_measures=2, register_radius=12)
         elif logical_family == 'sustained_piano':
+            from score_data_generator.notation.rule_music import normalize
+            from score_data_generator.notation.rule_sampling import address, choose
+            from score_data_generator.notation.phrase_expression import sustained_marks
+            selected = normalize(music['score_variation'], root_seed=root_seed, canonical=False)
+            if expression is None:
+                expression = choose(address(selected,'expression','line_shape'), (True,False), weights=(4,1))
+            if expression:
+                music['notation'] = sustained_marks(selected)
             music['polyphony'] = {'policy_id': 'sustained-piano-polyphony-v3'}
             music['grammar'] = dict(policy_id='planned-tonal-rhythm-v1', mode='major', style='naturalistic', tuplet_presentation={'number_format': 'ratio', 'bracket': 'visible', 'beam_subdivision': 0})
             music['harmony'] = {'display': False, 'qualities': ['major', 'minor', 'dominant7'], 'slash_bass': True}
@@ -90,24 +108,17 @@ def build_request(logical_family, difficulty, *, root_seed, seed_index=0, candid
                 music['tablature']['chord_diagrams'] = False
                 music['tablature']['instructions'] = dict(policy_id='fretted-instructions-v1', part_id=part, occurrences=[dict(id='finger_' + str(bar), kind='finger', value=choose(address(selected, 'expression', 'technique', 'finger', bar), tuple('pima')), start=dict(measure_index=bar, voice_number=1, event_index=0, note_index=0)) for bar in (1, 3, 5) if policy_id not in (LONG_POLICY, TONAL_POLICY, DEVELOPMENT_POLICY, ADVANCED_POLICY, VARIED_POLICY, PHRASE_POLICY, ROLE_POLICY, FUNCTIONAL_POLICY) or bar <= body_measures])
                 music['techniques'] = dict(policy_id='instrument-techniques-v2', harmonics=[dict(part_id=part, kind='natural_octave', measure_index=fretted_harmonic_measure(selected), event_index=0, note_index=0)])
-        if logical_family == 'mixed_chamber_eight':
-            music['page_layout']['part_labels'] = dict(policy_id='mixed-instrument-part-labels-v1', parts=[dict(part_id=p.part_id, ordinal=i + 1, label='Violin ' + ('I', 'II')[i], abbreviation='Vln. ' + ('I', 'II')[i]) for i, p in enumerate(route.parts[3:5])])
-        if logical_family == 'string_quartet':
-            from score_data_generator.notation.part_labels import repeated_string_labels
-            labels = repeated_string_labels([dict(part_id=p.part_id, instrument_id=p.instrument_id)
-                for p in route.parts])
+        if logical_family in NUMBERED_PART_FAMILIES:
+            from score_data_generator.notation.part_labels import repeated_instrument_labels
+            labels = repeated_instrument_labels([dict(part_id=p.part_id, instrument_id=p.instrument_id)
+                                                for p in route.parts])
             if labels is not None:
                 music['page_layout']['part_labels'] = labels
-            if difficulty in ('D3', 'D4', 'D5'):
-                from score_data_generator.notation.rule_music import normalize
-                from score_data_generator.notation.rule_sampling import address, choose
-                selected = normalize(music['score_variation'], root_seed=root_seed, canonical=False)
-                from score_data_generator.notation.instrument_techniques import BOWED_STRINGS
-                playable = [p.part_id for p in route.parts if p.instrument_id in BOWED_STRINGS]
-                if not playable:
-                    raise ValueError('QUARTET_BOWING_RESOURCE_REQUIRED')
-                part = choose(address(selected, 'expression', 'technique', 'string_part'), playable)
-                music['techniques'] = dict(policy_id='instrument-techniques-v2', states=[dict(part_id=part, measure_index=2, axis='bowing_mode', value='pizzicato'), dict(part_id=part, measure_index=4, axis='bowing_mode', value='arco')], bowings=[dict(part_id=part, measure_index=1 if policy_id in (LONG_POLICY, TONAL_POLICY, DEVELOPMENT_POLICY, ADVANCED_POLICY, VARIED_POLICY, PHRASE_POLICY, ROLE_POLICY, FUNCTIONAL_POLICY) and body_measures == 4 else 5, direction=choose(address(selected, 'expression', 'technique', 'bow'), ('up', 'down')))])
+    if declared_harmony is not None:
+        if type(declared_harmony) is not dict or 'harmony' not in music:
+            raise ValueError('AUTOMATIC_MUSIC_REQUIRED_HARMONY_CANNOT_BE_OFF')
+        music['harmony'] = deepcopy(declared_harmony)
+        music['score_variation']['harmony_mode'] = 'explicit'
     if (policy_id == FUNCTIONAL_POLICY and variety.get('selection_mode') is not None
             and route.wire_family == 'ensemble_score_bounded' and len(route.parts) > 1
             and music_style != 'strict-four-part-v1'):
@@ -116,23 +127,16 @@ def build_request(logical_family, difficulty, *, root_seed, seed_index=0, candid
             range_profile=RESOURCE_PROFILE,
             parts=[dict(part_id=p.part_id, instrument_id=p.instrument_id, role=p.role) for p in route.parts])
     result = routed_request(selection, root_seed=root_seed, music=music, fonts={'mode': 'one', 'ids': ['bravura']}, capture=capture or {'mode': 'none'}, budgets=budgets or dict(max_parents=1, max_clean_pages=16, max_images=32, max_pages_per_parent=4, max_workers=1, max_attempts=1, max_retries=0, max_layout_attempts=6, max_payload_bytes=134217728, max_worker_buffer_bytes=768000000, max_image_pixels=4500000, max_total_score_pixels=144000000 if route.policy_id == MIXED_POLICY else 72000000))
-    if policy_id in (ROLE_POLICY, FUNCTIONAL_POLICY) and logical_family == 'string_quartet' and ('techniques' in music):
+    if logical_family == 'string_quartet' and difficulty in ('D3', 'D4', 'D5'):
         from score_data_generator.notation.rule_music import normalize, plan
         from score_data_generator.notation.score_variation import voice_rows
+        from score_data_generator.notation.instrument_techniques import phrase_bowing
         family = result['families'][0]
         concrete = family['music']
         resolved = normalize(concrete['score_variation'], root_seed=root_seed, canonical=False)
-        rows = plan(resolved, 'wind', body_measures, meter, voice_rows(family['family'], concrete),
-                    music_context=concrete)['bars']
-        declarations = concrete['instrumentation']['parts']
-        for bow in concrete['techniques']['bowings']:
-            voice = 'voice_' + str(next((i for i, p in enumerate(declarations, 1) if p['part_id'] == bow['part_id']))) + '_1'
-            eligible = {r['measure_index'] for r in rows if r['voice_id'] == voice and r['activity'] != 'silence' and (r['measure_index'] == 1 or r['measure_index'] >= 4)}
-            candidates = [bow['measure_index']] + [m for m in range(4, body_measures + 1) if m != bow['measure_index']]
-            target = next((m for m in candidates if m in eligible), None)
-            if target is None:
-                raise ValueError('NO_FEASIBLE_DOMAIN:automatic_bowing_planned_attack')
-            bow['measure_index'] = target
+        timed = plan(resolved, 'wind', concrete['measure_counts'][0], meter,
+                     voice_rows(family['family'], concrete), music_context=concrete)
+        concrete['techniques'] = phrase_bowing(timed, concrete['instrumentation']['parts'])
     return result
 
 

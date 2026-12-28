@@ -336,9 +336,8 @@ def decode_score(value):
     from .music_features import decode_tempo_policy
     from .structured_harmony import decode_harmonies
     from score_data_generator.notation.tempo_timeline import curve_selected
-    from score_data_generator.notation.sectional_form import selected_v2 as form_v2
-    from score_data_generator.notation.beat_repeats import selected_v2 as beat_v2
-    notation_measures = len(payload.get('measures', ())) if 'composition_strategy' in payload or form_v2(payload) or beat_v2(payload.get('beat_repeats', {}).get('policy')) else 8
+    from score_data_generator.notation.composable_expressions import source_notation_bars
+    notation_measures = source_notation_bars(payload)
     if profile.expanded_notation and type(payload["notation_controls"]) is not list:
         raise ValueError("NOTATION_CONTROLS_ARRAY_REQUIRED")
     decoded = {name: tuple(decode_control(c, f"score.notation_controls[{i}]") for i, c in enumerate(item))

@@ -14,16 +14,15 @@ def estimated_systems(family, policy, music, *, display_staves=None):
     if display_staves is None:
         parts = music.get('instrumentation', {}).get('parts')
         display_staves = sum((2 if p['instrument_id'] == 'piano' else 1 for p in parts)) if parts else {'piano_grand_staff': 2, 'piano_vocal': 3, 'choir_satb_open': 4, 'chamber_score': 3, 'ensemble_score_bounded': max(music.get('part_counts', [6]))}.get(family, 1)
-    return body_system_estimate(display_staves, page_format=policy.page_format, vocal=bool(max([0])), string_score='tablature' in music, sticking=bool(music.get('percussion', {}).get('sticking')), polyphony='polyphony' in music)
+    return body_system_estimate(display_staves, page_format=policy.page_format, string_score='tablature' in music, sticking=bool(music.get('percussion', {}).get('sticking')), polyphony='polyphony' in music)
 
 
 def measures_per_system(music, density, *, family=None):
     if 'polyphony' in music:
         return 1
-    lyrical = bool(max([0]))
     if family == 'vocal_solo':
         return 2 if density == 'sparse' else 1
-    return ({'sparse': 3, 'medium': 2, 'dense': 1} if lyrical else {'sparse': 4, 'medium': 3, 'dense': 2})[density]
+    return {'sparse': 4, 'medium': 3, 'dense': 2}[density]
 
 
 def planned_length(family, music, pages, density, fixed_count):

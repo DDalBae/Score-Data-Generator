@@ -70,9 +70,8 @@ def prepared_schedule(policy,voices,parts,measures,states,harmonies,instrument_c
                         tied = any(t.voice_id == voice.voice_id and measure.number in (t.from_measure,t.from_measure+1) for t in ties)
                         cells = metric_cells(grammar_policy.metric_rhythm,voice,measure.number,start,duration,
                             _state(states,voice.semantic_staff_id,measure.number,start),
-                            section_form=grammar_policy.section_form,source_seed=source_seed,force_attacks=tied or any(
-                                s.voice_id==voice.voice_id and s.measure_index==measure.number
-                                for s in grammar_policy.metric_rhythm.slurs or ()),controlled=controlled,
+                            section_form=grammar_policy.section_form,source_seed=source_seed,
+                            force_attacks=tied,controlled=controlled,
                             **({'metric_phase': measure.nominal_duration - measure.duration}
                                 if pickup_selected(grammar_policy) else {}))
                     else:
@@ -190,13 +189,32 @@ class Allocation:
             tuple(realizations),tuple(passing),receipt, tuple(texture_groups) if self.texture_keys else None)
 
 
+def _timed_cells(span, cells):
+    cursor = span.start
+    for cell in cells:
+        for j, d in enumerate(cell.durations):
+            yield cursor, d.effective, j in cell.rest_indices
+            cursor += d.effective
+    if cursor != span.start + span.duration:
+        raise ValueError('PLANNED_TEXTURE_TIME_CLOSURE')
+
+
+def _sounding_cells(span, cells):
+    """The chord begins on the first note, never on a notated opening rest."""
+    return [(t, d) for t, d, rest in _timed_cells(span, cells) if not rest]
+
+
 def _arpeggio_cells(texture, span, voice, lane_count):
     from score_data_generator.notation.musical_variety import selected as varied, texture_order
     cells = texture.cells(voice, span.measure_index, span.start, span.duration, None, span.state, None)
-    count = sum(len(c.durations) for c in cells)
-    order = (texture_order(texture.controlled, voice.voice_id, span.measure_index, lane_count, count)
+    sounding = _sounding_cells(span,cells)
+    count = len(sounding)
+    if not sounding or sum(d for _,d in sounding)!=span.start+span.duration-sounding[0][0]:
+        raise ValueError('PLANNED_TEXTURE_DISCONNECTED_ARPEGGIO')
+    order = (texture_order(texture.controlled, voice.voice_id, span.measure_index, lane_count, count,
+             durations=tuple(d for _,d in sounding), start=sounding[0][0])
              if varied(texture.controlled) else tuple(i % lane_count for i in range(count)))
-    return cells, order
+    return cells, order, sounding
 
 
 def realize_texture_cells(allocation, schedule, texture, voices):
@@ -214,19 +232,17 @@ voicing. No completed event or pitch is replaced.
         changed = voice.role == 'broken_chord' and texture.pattern_at(span.measure_index, span.start) == 'voiced_arpeggio'
         cells=span.cells
         if changed and any(j not in c.rest_indices for c in cells for j in range(len(c.durations))):
-            key=span.voice_id,span.measure_index,span.start
-            if key not in candidates or len(cells)!=1 or len(cells[0].durations)!=1:
+            reserved = _sounding_cells(span,cells)
+            key=span.voice_id,span.measure_index,reserved[0][0]
+            if key not in candidates or len(reserved)!=1:
                 raise ValueError('PLANNED_TEXTURE_VOICING_CELL_PARTITION')
             row,candidate=candidates[key];keys.append(key)
-            cells, order = _arpeggio_cells(texture, span, voice, len(candidate.pitches))
+            cells, order, sounding = _arpeggio_cells(texture, span, voice, len(candidate.pitches))
+            if sounding[0][0]!=key[2] or sum(d for _,d in sounding)!=reserved[0][1]:
+                raise ValueError('PLANNED_TEXTURE_AUDIBLE_WINDOW')
             orders.append((key,order))
-            cursor=span.start; ordinal=0
-            for cell in cells:
-                for d in cell.durations:
-                    pitches[span.voice_id,span.measure_index,cursor]=(_written(candidate.pitches[order[ordinal]],row.part),)
-                    cursor+=d.effective;ordinal+=1
-            if cursor!=span.start+span.duration:
-                raise ValueError('PLANNED_TEXTURE_TIME_CLOSURE')
+            for (cursor,_), lane in zip(sounding,order,strict=True):
+                pitches[span.voice_id,span.measure_index,cursor]=(_written(candidate.pitches[lane],row.part),)
         ordinal,cell_index=counts.get(span.voice_id,(0,0))
         if span.start==0:cell_index=0
         rows.append(replace(span,cells=cells,ordinal_before=ordinal,cell_index_before=cell_index))
@@ -267,7 +283,7 @@ def allocate(policy,harmony_policy,continuity,voices,parts,measures,states,harmo
         from .tonal_melody import allocate as melodic_allocate
         from score_data_generator.notation.tonal_grammar import harmonic_context,resolution_valid
         from score_data_generator.core.wire import json_value
-        frozen={} if strict else melodic_allocate(controlled,harmony_policy,voices,parts,measures,harmonies,schedule,register_plan,phrases)
+        frozen={} if strict else melodic_allocate(controlled,harmony_policy,voices,parts,measures,harmonies,schedule,register_plan,phrases, voicing=policy, texture=texture)
         contexts=harmonic_context(controlled['theory'],json_value(harmonies),harmony_policy,selection=controlled)
     else:
         frozen=freeze_prepared_melody(continuity,voices,parts,measures,harmonies,phrases,schedule,
@@ -289,6 +305,12 @@ def allocate(policy,harmony_policy,continuity,voices,parts,measures,states,harmo
             k:getattr(state,k) for k in ('concert_key_fifths','key_mode','minor_policy')})
         for t,value in zip(window['interior_onsets'],values,strict=True):
             bridges[window['voice_id'],a.anchor.measure_index,Fraction(*t)]=value
+    from score_data_generator.notation.constrained_voicing import attack_slot, displaced_inner_turns
+
+    cells = ((span.voice_id, span.measure_index, t, d, rest) for span in schedule
+             if voice_by[span.voice_id].role == 'support'
+             for t, d, rest in _timed_cells(span, span.cells))
+    displaced = displaced_inner_turns(policy, harmony_policy, cells)
     for span in schedule:
         voice=voice_by[span.voice_id];part=part_by[voice.part_id]
         if development and part.sound_kind=='unpitched':continue
@@ -334,8 +356,10 @@ def allocate(policy,harmony_policy,continuity,voices,parts,measures,states,harmo
                             low,high=spec['register']
                             if register_plan is None and part.instrument_id=='piano' and not 48<=low<=high<=79:
                                 raise ValueError('CONSTRAINED_ACCOMPANIMENT_REGISTER')
-                            recipe=harmony_policy['symbols'][harmony_policy['events'][index[h.harmony_id]]['recipe_ref']]
-                            domain=candidates(h.root_step,h.root_alter,recipe,harmony_policy['policy_id'],spec)
+                            declaration = harmony_policy['events'][index[h.harmony_id]]
+                            recipe = harmony_policy['symbols'][declaration['recipe_ref']]
+                            actual_slot = attack_slot(spec, declaration, onset, d.effective, displaced=displaced)
+                            domain=candidates(h.root_step,h.root_alter,recipe,harmony_policy['policy_id'],actual_slot)
                             domain=tuple(c for c in domain if all(part.declared_range.sounding_min<=p[0]<=part.declared_range.sounding_max
                                 and part.declared_range.written_min<=p[0]-part.transposition_semitones<=part.declared_range.written_max for p in c.pitches))
                             role='melody' if voice.role=='melody' else 'accompaniment'
@@ -409,7 +433,9 @@ def allocate(policy,harmony_policy,continuity,voices,parts,measures,states,harmo
     from score_data_generator.notation.accompaniment_patterns import piano_spacing, occupancy_key
     use_spacing = getattr(texture,'planned_textures',False) and mobile_register(controlled)
     piano_costs, occupancy = {}, {}
-    spans = {(span.voice_id,span.measure_index,span.start):span for span in schedule} if use_spacing else {}
+    spans = {(span.voice_id,span.measure_index,at):span for span in schedule
+             if span.voice_id==texture.accompaniment_voice
+             for at,_ in _sounding_cells(span,span.cells)} if use_spacing else {}
     from score_data_generator.notation.role_motion import future_history_domains,canonical_history
     if role_motion:
         history_layers=[{
@@ -430,9 +456,8 @@ def allocate(policy,harmony_policy,continuity,voices,parts,measures,states,harmo
                     continue
                 if use_spacing and row.voice.role == 'broken_chord':
                     if texture.pattern_at(row.key[1],row.key[2]) == 'voiced_arpeggio':
-                        cells, order = _arpeggio_cells(texture, spans[row.key], row.voice, len(row.domain[0].pitches))
-                        occupancy[row.key] = tuple(zip(order,
-                            (d.effective for c in cells for d in c.durations), strict=True))
+                        _, order, sounding = _arpeggio_cells(texture, spans[row.key], row.voice, len(row.domain[0].pitches))
+                        occupancy[row.key] = tuple(zip(order,(d for _,d in sounding),strict=True))
                     melody_allowed[row.key], piano_costs[row.key] = piano_spacing(
                         tuple(tuple(p[0] for p in c.pitches) for c in row.domain),
                         row.start, row.end, melody, occupancy.get(row.key, ()))
@@ -477,10 +502,10 @@ def allocate(policy,harmony_policy,continuity,voices,parts,measures,states,harmo
     def solve_observed(*args,**kwargs):
         try:
             if selection_mode is not None:
-                from score_data_generator.notation.path_sampling import sample_paths, instrumental_edge_storage
+                from score_data_generator.notation.path_sampling import sample_paths, role_edge_storage
                 kwargs.pop('dominance',None)
                 return sample_paths(*args,law=sampling_laws[0],layer_laws=sampling_laws,
-                    address=sampling_address,storage_profile=instrumental_edge_storage(policy),**kwargs)
+                    address=sampling_address,storage_profile=role_edge_storage(policy),**kwargs)
             return solve(*args,**kwargs)
         except ValueError as error:
             if str(error) in ('CANDIDATE_GRAPH_NO_PATH','PATH_SAMPLING_NO_PATH') and observer is not None and rejected_layer is not None:
@@ -693,6 +718,11 @@ def allocate(policy,harmony_policy,continuity,voices,parts,measures,states,harmo
             return None if value is None else ((value[0],covered),value[1])
         initial=((),coverage)
         instrumental = policy.get('arrangement_order') == 'instrumental_roles'
+        if role_motion and search_profile and selection_mode and not instrumental and not strict:
+            from score_data_generator.notation.role_motion import factor_timed_attacks
+            advance = factor_timed_attacks(advance,
+                (((row.voice.voice_id, row.domain) for row in group) for group in groups),
+                times, roles, future_history)
         if role_motion and search_profile and selection_mode and (instrumental or 'free' in sampling_laws):
             from score_data_generator.notation.role_motion import factor_repetition_memory
             advance=factor_repetition_memory(advance, (

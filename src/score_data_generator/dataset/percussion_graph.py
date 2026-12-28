@@ -37,6 +37,19 @@ def _fraction(value):
     return result
 
 
+def validate_beam_marks(visual):
+    """Independently read actual clean primitives, before any capture warp."""
+    if visual['coordinate_space'] != 'CLEAN_PX':
+        return
+    from score_data_generator.geometry.beam_marks import intersects
+    beams = [o['geometry'] for o in visual['objects'] if o['class_key'] == 'beam']
+    for obj in visual['objects']:
+        if obj['class_key'] in ('articulation_accent_above', 'articulation_accent_below',
+                                'percussion_closed', 'percussion_open'):
+            require(not any(intersects(obj['geometry']['bbox_xyxy'], beam) for beam in beams),
+                    'PERCUSSION_MARK_BEAM_OVERLAP')
+
+
 def validate_metered_percussion(semantic, visual, alignment):
     if semantic.get("kit_map_id") != METERED_KIT_MAP_ID:
         return

@@ -89,6 +89,10 @@ class Score:
                 snapshot = canonical_json_bytes(self.as_mapping())
             return json.loads(snapshot)
 
+        if (self.musical is not None and self.musical.composition is not None
+                and self.musical.composition.resolved_presentation.staff_clefs is not None):
+            from score_data_generator.notation.register_reading import check_readings
+            check_readings(mapping())
         if self.composition_strategy is not None:
             if type(self.composition_strategy) is not ProceduralStrategyPlan or self.profile is not ScoreProfile.MUSICAL:
                 raise ValueError('COMPOSITION_STRATEGY_TYPED_SCORE')
@@ -263,11 +267,8 @@ class Score:
                 from .musical_notation import MusicalNotation
                 if type(self.musical.notation) is not MusicalNotation:
                     raise ValueError("MUSICAL_NOTATION_COMPONENT_TYPE")
-                from score_data_generator.notation.sectional_form import selected_v2
-                self.musical.notation.validate(measure_count=len(self.measures) if self.composition_strategy is not None or selected_v2(
-                    self.musical.grammar_plan.policy if self.musical.grammar_plan else None)
-                    or (self.musical.beat_repeats is not None
-                        and self.musical.beat_repeats.policy.policy_id == 'previous-beat-repeat-v2') else 8)
+                from score_data_generator.notation.composable_expressions import source_notation_bars
+                self.musical.notation.validate(measure_count=source_notation_bars(mapping()))
                 from score_data_generator.notation.spans import validate_span_requests
                 validate_span_requests(self)
             from .musical_validation import validate_musical_score

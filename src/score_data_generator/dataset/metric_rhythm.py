@@ -39,6 +39,8 @@ def validate_states(source):
         else policy['meter_timeline']['changes'])
     meters={(c['measure_index'],Fraction(*c.get('onset',[0,1]))):c for c in meter_changes}
     context = policy["state_context"]
+    from score_data_generator.notation.register_reading import check_readings
+    readings = check_readings(source)
     for staff, declaration in staves.items():
         part = parts[declaration["part_id"]]
         rows = sorted((s for s in states if s["staff_id"] == staff),
@@ -52,6 +54,8 @@ def validate_states(source):
             from score_data_generator.notation.capability_routing import mixed_selected
             clef = initial_clef(part['instrument_id'], one_line_unpitched=(
                 mixed_selected(source.get('score_variation')) and part['instrument_id'] == 'snare'))
+            if staff in readings:
+                clef = (readings[staff][0], int(readings[staff][1]))
         offset = 7 * part["transposition_semitones"] - 12 * part["transposition_diatonic"]
         unpitched = staff in neutral
         require((current["clef_shape"], current["clef_line"]) == clef
@@ -132,9 +136,25 @@ def validate_windows(source):
     from score_data_generator.notation.guitar_realization import selected as event_selected
     chart_events=bool(policy['windows'] and event_selected(chart_policy))
     event_rows={r['event_id']:r for r in chart.get('event_realizations',())} if chart_events else {}
+    # Chart positions describe the stopped/open base. Check the harmonic's
+    # owner, touch and sounding interval before using that base on the grid.
+    bases = {}
+    if chart_events and source.get('instrument_techniques', {}).get('harmonics'):
+        from .harmonics import validate_harmonics
+        validate_harmonics(source)
+        bases = {h['note_id']: h['base_sounding_midi']
+                 for h in source['instrument_techniques']['harmonics']}
     if chart_chords or chart_events:
         from score_data_generator.notation.guitar_chart import validate_source as validate_chart
         validate_chart(source)
+    from score_data_generator.notation.pulse_plan import selected as phrase_pulses
+    local_beams = phrase_pulses(source.get('score_variation'))
+    beam_members = {}
+    for beam in source['relations']:
+        if beam['kind'] == 'beam':
+            for member in beam['event_ids']:
+                require(member not in beam_members, 'METRIC_BEAM_MULTIPLE_OWNERS')
+                beam_members[member] = beam
     seen, owned = set(), {}
     for window in policy["windows"]:
         voice = window["voice_id"]
@@ -167,18 +187,33 @@ def validate_windows(source):
             require(child["ratio"] == local and child["event_ids"] == root["event_ids"][lo:hi]
                 and "parent_tuplet_id" in root, "METRIC_WINDOW_INNER_LOCAL_MEMBERSHIP")
         require(len(rows) == len(expected), "METRIC_WINDOW_WEIGHTED_LEAVES")
+        beam_size = len(expected) - int(expected[-1][2])
+        if not (local_beams and not nested and beam_size >= 2
+                and all(base >= 8 and not rest for base, _, rest in expected[:beam_size])):
+            beam_size = 0
+        if beam_size:
+            beam = beam_members.get(rows[0]['event_id'])
+            require(beam is not None
+                and beam['voice_id'] == voice and beam['staff_id'] == root['staff_id']
+                and beam['event_ids'] == root['event_ids'][:beam_size]
+                and beam['beam_levels'] == [v[0].bit_length() - 3 for v in expected[:beam_size]]
+                and not beam['breaks'] and not beam['note_ids'] and beam['value'] is None,
+                'METRIC_WINDOW_BEAM_PARTITION')
         cursor = start
         for index, (event, (leaf_base, ratio, rest)) in enumerate(zip(rows, expected, strict=True)):
             owner = children[0] if nested and lo <= index < hi else root
             duration = Fraction(ratio[1], leaf_base * ratio[0])
-            require(event["event_id"] not in owned and event["beam_group_id"] is None
+            require(event["event_id"] not in owned
+                and event["beam_group_id"] == (beam['relation_id'] if index < beam_size else None)
+                and (event['event_id'] in beam_members) == (index < beam_size)
                 and event["notated_duration"] == {"base": leaf_base, "dots": 0, "tuplet_ratio": ratio}
                 and _ratio(event["duration"]) == duration and _ratio(event["onset"]) == cursor
                 and event["tuplet_group_id"] == owner["relation_id"]
                 and event["semantic_staff_id"] == owner["staff_id"] and event["voice_id"] == owner["voice_id"]
                 and (event['kind'] == 'rest' and not event['notes'] if rest else
                     event['event_id'] in event_rows and event['kind']==('chord' if len(event_rows[event['event_id']]['sounding_midi'])>1 else 'note')
-                        and [n['sounding_midi'] for n in event['notes']]==event_rows[event['event_id']]['sounding_midi'] if chart_events else
+                        and [bases.get(n['note_id'],n['sounding_midi']) for n in event['notes']]
+                            == event_rows[event['event_id']]['sounding_midi'] if chart_events else
                     event['kind'] == 'chord' and len(event['notes']) >= 2 if chart_chords else
                     event['kind'] == 'note' and len(event['notes']) == 1),
                 "METRIC_WINDOW_LEAF_REALIZATION")
@@ -198,6 +233,11 @@ def validate_windows(source):
         if event["event_id"] not in owned:
             require(event["notated_duration"]["base"] in ordinary_bases
                 and 0 <= event["notated_duration"]["dots"] <= 1, "METRIC_ORDINARY_DURATION_SCOPE")
+    if any('group' in slur for slur in policy.get('slurs',())):
+        from score_data_generator.notation.metric_rhythm import metric_context_from_grammar
+        state = source['state_timeline'][0]
+        metrics = metric_context_from_grammar(source['grammar_plan']['policy'],
+            (state['meter_count'],state['meter_unit']),state['beat_groups'],len(source['measures']))
     for slur in policy.get("slurs", []):
         if slur["voice_id"] not in voices:
             require(source.get("view_projection") is not None, "METRIC_SLUR_VOICE")
@@ -205,6 +245,17 @@ def validate_windows(source):
         local = sorted((e for e in events.values() if e["voice_id"] == slur["voice_id"]
             and e["measure_index"] == slur["measure_index"] and e["notes"] and e["tuplet_group_id"] is None),
             key=lambda e: _ratio(e["onset"]))
+        if 'group' in slur:
+            groups = metrics[slur['measure_index']-1].group_intervals
+            require(slur['group'] < len(groups), 'METRIC_SLUR_ACTUAL_GROUP')
+            a,b = groups[slur['group']]
+            local = [e for e in local if a <= _ratio(e['onset']) and
+                _ratio(e['onset'])+_ratio(e['duration']) <= b]
+            cursor = a
+            for e in local:
+                require(_ratio(e['onset'])==cursor,'METRIC_SLUR_CONTINUOUS')
+                cursor += _ratio(e['duration'])
+            require(cursor == b, 'METRIC_SLUR_DURATION')
         require(len(local) >= 2, "METRIC_SLUR_ORDINARY_ENDPOINTS")
         expected = [local[0]["event_id"], local[-1]["event_id"]]
         matches = [r for r in source["relations"] if r["kind"] == "slur" and r["event_ids"] == expected

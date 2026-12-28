@@ -381,7 +381,12 @@ def extract_visual(index, score, engraving, page_no: int) -> dict:
         if graph.get('percussion_groove') is not None:
             from .grouped import grouped_fragments
             groups, times = grouped_fragments(index, score, owner, truth['text_regions'], engraving=engraving, objects=objects)
-            if groups:
+            if 'part_label_display' in engraving.get('page_layout', {}):
+                if len(groups) != 1:
+                    raise ValueError('GROOVE_LABEL_DISPLAY_GROUP')
+                truth['staff_groups'] = groups
+                alignment['staff_groups'] = groups
+            elif groups:
                 raise ValueError('GROOVE_UNREQUESTED_GROUPS')
             truth['time_controls'] = times
             alignment['time_controls'] = times

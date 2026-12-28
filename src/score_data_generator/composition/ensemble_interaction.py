@@ -289,21 +289,35 @@ def plan_interaction(identity, seed, intent, parts, staves, voices, measures, st
 
 
 def beam_interaction_events(identity, events, *, metric_groups=None, metric_groups_by_measure=None,
-                            separate_tuplets=False, ordinary_only=False, protected_events=()):
+                            separate_tuplets=False, ordinary_only=False, protected_events=(),
+                            syncopated_tail=False, beam_identity=None):
     """Bind consecutive stems in one metric group after event IDs are fixed."""
     if metric_groups is not None and metric_groups_by_measure is not None:
         raise ValueError('BEAM_METRIC_GROUPS_DUAL_AUTHORITY')
     if ordinary_only and metric_groups is None and metric_groups_by_measure is None:
         raise ValueError('ORDINARY_BEAM_METRIC_GROUPS_REQUIRED')
     replacements, relations = {}, []
-    def group(event):
+    if syncopated_tail and not ordinary_only:
+        raise ValueError('SYNCOPATED_TAIL_NEEDS_ORDINARY_RUN')
+    def group(event, prior=None):
         intervals = (metric_groups_by_measure[event.measure_index]
             if metric_groups_by_measure is not None else metric_groups)
         if intervals is None:
             return int(event.onset * 4)
         for index, (start, end) in enumerate(intervals):
             if start <= event.onset < end:
-                return None if ordinary_only and event.onset + event.duration > end else index
+                release = event.onset + event.duration
+                if not ordinary_only or release <= end:
+                    return index
+                # No attack crosses the accent. A short, late-starting
+                # figure may release after it, within half a pulse, when
+                # the entire figure fits one beat. Never open a new group
+                # on this overhang or carry it into the following attack.
+                if (syncopated_tail and prior and prior[0].measure_index == event.measure_index
+                        and start < prior[0].onset and release-prior[0].onset <= end-start
+                        and 2*(release-end) <= end-start):
+                    return index
+                return None
         raise ValueError('BEAM_ONSET_OUTSIDE_METRIC_GROUPS')
     protected = set(protected_events)
     for voice in sorted({event.voice_id for event in events}):
@@ -312,6 +326,8 @@ def beam_interaction_events(identity, events, *, metric_groups=None, metric_grou
             if len(run) >= 2:
                 beam_id = (f"metric_beam_{run[0].event_id}" if ordinary_only
                     else f"beam_{identity}_interaction_{voice}_{len(relations):03d}")
+                if beam_identity is not None:
+                    beam_id = beam_identity(run[0],len(relations))
                 relations.append(Relation(beam_id, "beam", tuple(e.event_id for e in run),
                     staff_id=run[0].semantic_staff_id, voice_id=voice,
                     beam_levels=tuple(e.notated_duration.beam_level for e in run)))
@@ -321,10 +337,10 @@ def beam_interaction_events(identity, events, *, metric_groups=None, metric_grou
             if ordinary_only:
                 eligible = (eligible and not event.beam_group_id and not event.tuplet_group_id
                     and event.semantic_staff_id == event.display_staff_id and event.event_id not in protected
-                    and group(event) is not None)
+                    and group(event, run) is not None)
             if run and (not eligible
                         or event.measure_index != run[-1].measure_index
-                        or group(event) != group(run[-1])
+                        or group(event, run) != group(run[-1], run)
                         or ordinary_only and event.display_staff_id != run[-1].display_staff_id
                         or separate_tuplets and event.tuplet_group_id != run[-1].tuplet_group_id
                         or event.onset != run[-1].onset + run[-1].duration):

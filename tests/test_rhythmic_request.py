@@ -11,11 +11,14 @@ from score_data_generator.planning.rule_request import build_request
     ('sustained_piano','D4',[4,4]),
     ('sustained_piano','D5',[6,8]),
 ])
-def test_shared_route_matches_original_rule_request(family,grade,meter):
+def test_shared_route_matches_rule_request_with_its_exact_law(family,grade,meter):
     value = dict(family=family, root_seed=26101601, body_measures=8, difficulty=grade,
                  beat_groups=[3,3] if meter==[6,8] else [1]*4)
-    original = build_request(family,grade,root_seed=value['root_seed'],meter=meter)
     resolved = resolve_request(value)
+    mode = resolved.request['families'][0]['music']['score_variation']['selection_mode']
+    assert mode in ('free','context_weighted','mixed')
+    original = build_request(family,grade,root_seed=value['root_seed'],meter=meter,
+                             selection_mode=mode)
     assert resolved.request == original
     restyled = resolve_request(dict(value, meter=meter, primary_pages=2,
                                     presentation={'labels':'none'}, presentation_seed=9))
@@ -53,7 +56,7 @@ def test_registered_short_document_uses_shared_presentation_and_source_reader(fa
 @pytest.mark.parametrize('overrides', [
     dict(difficulty='D3'),dict(body_measures=16),dict(meter=[3,4]),
     dict(beat_groups=[3,3]),dict(instrument='viola'),dict(all_parts=True),
-    dict(selection_mode='free'),dict(composition_strategy='line_first'),
+    dict(selection_mode='arbitrary'),dict(composition_strategy='line_first'),
     dict(primary_pages=2,budgets={'max_clean_pages':1}),
     dict(family='two_voice_drum_kit', primary_pages=4),
 ])

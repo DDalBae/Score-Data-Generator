@@ -83,6 +83,29 @@ def voice_bindings(graph):
         for v in graph["voices"]}
 
 
+def piano_rest_lines(graph):
+    """Place rests of the reversed pair on opposite staff lines, keeping layer IDs.
+
+    MEI numbers a five-line staff from 0 at the bottom to 8 at the top.
+    Lower piano bass is layer one with stems down. Native default lanes
+    assume layer one points up and put layer two rests in the bass flags.
+    """
+    from .phrase_texture import has_inner_staff_pair
+    if not has_inner_staff_pair((graph.get('polyphony') or {}).get('policy')):
+        return {}
+    paired = {v['role']: v for v in graph['voices'] if v['role'] in {'support', 'bass'}}
+    if set(paired) != {'bass', 'support'}:
+        raise ValueError('PIANO_INNER_REST_VOICES')
+    bass, inner = paired['bass'], paired['support']
+    staff_id = bass['semantic_staff_id']
+    if (inner['semantic_staff_id'] != staff_id or
+            (bass['number'], bass['stem_direction'], inner['number'], inner['stem_direction'])
+            != (1, 'down', 2, 'up')):
+        raise ValueError('PIANO_INNER_REST_VOICES')
+    staff = next(s for s in graph['staves'] if s['staff_id'] == staff_id)
+    return {bass['voice_id']: 0, inner['voice_id']: 2 * (staff['line_count'] - 1)}
+
+
 def compact_staff_labels(graph):
     """Pair the four source parts on their two declared physical staff surfaces."""
     if not compact(graph):
@@ -114,6 +137,19 @@ def compact_staff_labels(graph):
 
 
 def display_groups(graph, *, part_label_display=None):
+    if (part_label_display is not None and graph.get('percussion_groove') is not None
+            and not graph.get('staff_groups')):
+        # Solo kit scores have no semantic group. The enclosing staffGrp
+        # already required by MEI is their sole display-level label owner.
+        parts, staves = graph['parts'], graph['staves']
+        if (len(parts) != 1 or len(staves) != 1
+                or staves[0]['part_id'] != parts[0]['part_id']):
+            raise ValueError('GROOVE_LABEL_DISPLAY_OWNERSHIP')
+        part = parts[0]
+        return [dict(group_id=f"staffgrp_{graph['score_id']}_{part['part_id']}",
+                     parent_group_id=None, staff_ids=[staves[0]['staff_id']],
+                     child_group_ids=[], symbol='none', bar_thru=False, role='part',
+                     label=part['label'], abbreviation=part['abbreviation'])]
     if not compact(graph):
         return graph["staff_groups"]
     root = next(g for g in graph["staff_groups"] if g["parent_group_id"] is None)

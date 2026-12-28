@@ -2,6 +2,7 @@
 from math import hypot
 from xml.etree import ElementTree as ET
 
+from score_data_generator.geometry.beam_sections import beam_levels_at
 from .svg_index import SvgIndex, local_name
 
 
@@ -39,7 +40,7 @@ def _at_tip(points, stem):
     return section is not None and section[0] <= stem[-1] <= section[1]
 
 
-def _clip(index, element, owner, neighbor, owner_id, neighbor_id):
+def _clip(index, element, owner, neighbor, owner_id, neighbor_id, *, split=False):
     # A straight-sided, non-primary polygon starts within the painted owner stem
     # and reaches the adjacent stem. Keep its anchor and both original slopes.
     points = index.shape_by_element[element].points
@@ -63,10 +64,13 @@ def _clip(index, element, owner, neighbor, owner_id, neighbor_id):
     at_anchor = [p for p in points if p[0] == anchor]
     if not all(oy0 <= y <= oy1 for _, y in at_anchor):
         return
-    midpoint = (ox + nx) / 2
+    # A declared subdivision is independently measured at the midpoint.
+    # Keep the entire painted end on the owner's side of that section.
+    midpoint = ox + (nx - ox) * (0.4 if split else 0.5)
     matrix = index.matrices[element]
     outline = float(element.get('stroke-width', '1')) * hypot(matrix.a, matrix.c) / 2
-    if abs(nx - midpoint) <= nw + outline or abs(ox - midpoint) <= ow:
+    if (abs(nx - midpoint) <= nw + outline or abs(ox - midpoint) <= ow
+            or (split and abs(nx - ox) * 0.1 <= outline)):
         return
     moved = []
     inverse = matrix.inverse()
@@ -89,13 +93,12 @@ def _restore_tab_endpoint(index, relation, carriers, stems, shapes):
     """Follow a displaced duration stem only when two native levels still
     terminate at its original fret column. Never move a fret or stem.
     """
-    from score_data_generator.visual.beams import _levels_at
 
     polygons = [shape.points for shape in shapes]
     if len(stems) < 3 or any(len(p) != 4 or len(set(p)) != 4 or
             len({x for x,_ in p}) != 2 or len({y for _,y in p}) != 2 for p in polygons):
         return False
-    observed = [_levels_at(polygons, s[0]) for s in stems]
+    observed = [beam_levels_at(polygons, s[0]) for s in stems]
     missing = [i for i,n in enumerate(relation.beam_levels) if n != observed[i]]
     if len(missing) != 1 or missing[0] not in (0, len(stems)-1):
         return False
@@ -134,7 +137,7 @@ def _restore_tab_endpoint(index, relation, carriers, stems, shapes):
     target = x + side*half
     proposed = [tuple((target if u == edge else u,v) for u,v in p) for p in polygons]
     primary = [p for p in proposed if all(_at_tip(p, s) for s in stems)]
-    if len(primary) != 1 or [_levels_at(proposed,s[0]) for s in stems] != list(relation.beam_levels):
+    if len(primary) != 1 or [beam_levels_at(proposed,s[0]) for s in stems] != list(relation.beam_levels):
         return False
     secondary = next(p for p in proposed if p is not primary[0])
     if not all(low <= v <= high for _,v in secondary):
@@ -157,28 +160,114 @@ def _restore_tab_endpoint(index, relation, carriers, stems, shapes):
     return True
 
 
-def _join_tab_secondary(index, group, relation):
-    """Close a short under-run of an existing hook or a two-sixteenth beam."""
-    from score_data_generator.visual.beams import _levels_at
-
-    doubled = [i for i, level in enumerate(relation.beam_levels) if level == 2]
-    singleton = len(doubled) == 1 and doubled[0] in (0, len(relation.event_ids)-1)
-    if not singleton and (len(doubled) != 2 or doubled[1] != doubled[0] + 1):
-        return False
+def _tab_carriers(index, group, relation):
     carriers = [node for node in group if node.get('class') == 'tabGrp' and not index.hidden[node]]
     if len(carriers) != len(relation.event_ids):
-        return False
+        return (), ()
     stems = []
     for node, identity, level in zip(carriers, relation.event_ids, relation.beam_levels, strict=True):
         duration = [child for child in node if child.get('class') == 'tabDurSym' and not index.hidden[child]]
         if (node.get('data-id') != identity+'_tab_group' or node.get('data-corresp') != '#'+identity
                 or node.get('data-dur') != str(4 << level) or len(duration) != 1
                 or duration[0].get('data-id') != identity+'_tab_duration'):
-            return False
+            return (), ()
         stem = _stem(index, duration[0])
         if stem is None or stems and stems[-1][0] >= stem[0]:
-            return False
+            return (), ()
         stems.append(stem)
+    return carriers, stems
+
+
+def _split_tab_bridges(index, group, relation):
+    """Partition an observed full TAB bridge only at the requested pulse.
+
+    A provider can expose a continuous secondary tier as one rectangle per
+    adjacent pair. Keep the primary and unbroken tiers intact. Trim only the
+    extra bridges; if either end would lose a level, retain a short flag at
+    that end, using its original thickness and stem. Never add a missing tier.
+    """
+    _, stems = _tab_carriers(index, group, relation)
+    if not stems or len(relation.breaks) != 1:
+        return False
+    split, = relation.breaks
+    j = relation.event_ids.index(split.after_event_id)
+    if not 0 < j < len(stems) - 2 or split.remaining_levels != 1:
+        return False
+    left, right = (stems[n][0] for n in (j, j + 1))
+    mid = (left + right) / 2
+    shapes = [index.shape_by_element[e] for e in group if local_name(e) == 'polygon'
+              and index.shape_by_element[e].visible]
+    primary = [s for s in shapes if all(_at_tip(s.points, t) for t in stems)]
+    if len(primary) != 1:
+        return False
+    cuts = [s for s in shapes if s is not primary[0] and _section(s.points, mid)]
+    if not cuts:
+        return False
+    observed = [s.points for s in shapes]
+    levels = list(relation.beam_levels)
+    if [beam_levels_at(observed, s[0]) for s in stems] != levels:
+        return False
+    fixed = [s.points for s in shapes if s not in cuts]
+    proposed = list(fixed)
+    edits = []
+    for shape in cuts:
+        points = shape.points
+        # The normal SVG finalizer resolves the provider stylesheet first.
+        if (set(shape.element.attrib) - {'points', 'stroke'}
+                or shape.element.get('stroke', 'currentColor') != 'currentColor'
+                or len(points) != 4
+                or sorted(x for x,y in points) != [left, left, right, right]
+                or len({y for _, y in points}) != 2):
+            return False
+        low, high = _section(points, mid)
+        pieces = []
+        for k, sign in ((j, -1), (j + 1, 1)):
+            x, half, top, bottom, _ = stems[k]
+            if not top <= low < high <= bottom:
+                return False
+            # A still-connected neighbor already supports this tier.
+            if any(section and section[0] <= low and section[1] >= high
+                   for section in (_section(q, x) for q in fixed)):
+                continue
+            # Keep a singleton hook on its own side of the secondary gap.
+            # Avoid entering another stem or another native flag on this tier.
+            distance = abs(stems[k+sign][0] - x)
+            length = min(1.8 * (high-low), 0.35 * distance)
+            if length <= half + (high-low) / 2:
+                return False
+            lo, hi = sorted((x - sign*half, x + sign*length))
+            if any(max(u for u,v in q) > lo + half and min(u for u,v in q) < hi - half
+                   and max(v for u,v in q) > low and min(v for u,v in q) < high for q in fixed):
+                return False
+            hook = [(lo if u == left else hi, v) for u,v in points]
+            pieces.append(hook)
+            proposed.append(hook)
+        edits.append((shape.element, pieces))
+    if ([beam_levels_at(proposed, s[0]) for s in stems] != levels
+            or beam_levels_at(proposed, mid) != split.remaining_levels):
+        return False
+    for element, pieces in edits:
+        pos = list(group).index(element)
+        inverse = index.matrices[element].inverse()
+        group.remove(element)
+        for offset, piece in enumerate(pieces):
+            node = ET.Element(element.tag, {**element.attrib,
+                'points': ' '.join(f'{u:.17g},{v:.17g}' for u,v in (inverse.apply(*p) for p in piece)),
+                'data-omr-tab-split': split.after_event_id})
+            group.insert(pos + offset, node)
+    return True
+
+
+def _join_tab_secondary(index, group, relation):
+    """Close a short under-run of an existing hook or a two-sixteenth beam."""
+
+    doubled = [i for i, level in enumerate(relation.beam_levels) if level == 2]
+    singleton = len(doubled) == 1 and doubled[0] in (0, len(relation.event_ids)-1)
+    if not singleton and (len(doubled) != 2 or doubled[1] != doubled[0] + 1):
+        return False
+    carriers, stems = _tab_carriers(index, group, relation)
+    if not stems:
+        return False
     shapes = [index.shape_by_element[e] for e in group if local_name(e) == 'polygon'
               and index.shape_by_element[e].visible]
     if len(shapes) != 2:
@@ -188,7 +277,7 @@ def _join_tab_secondary(index, group, relation):
         return _restore_tab_endpoint(index, relation, carriers, stems, shapes)
     secondary = next(s for s in shapes if s is not primary[0])
     polygons = [s.points for s in shapes]
-    observed = [_levels_at(polygons, stem[0]) for stem in stems]
+    observed = [beam_levels_at(polygons, stem[0]) for stem in stems]
     wrong = [i for i, level in enumerate(relation.beam_levels) if observed[i] != level]
     if len(wrong) != 1 or wrong[0] not in doubled or observed[wrong[0]] != 1:
         return False
@@ -230,7 +319,7 @@ def _join_tab_secondary(index, group, relation):
     reach = _section(points, x)
     if reach is None or reach[0] < bottom or reach[1] > top:
         return False
-    if [_levels_at([primary[0].points,points], stem[0]) for stem in stems] != list(relation.beam_levels):
+    if [beam_levels_at([primary[0].points,points], stem[0]) for stem in stems] != list(relation.beam_levels):
         return False
     element = secondary.element
     inverse = index.matrices[element].inverse()
@@ -239,21 +328,64 @@ def _join_tab_secondary(index, group, relation):
     return True
 
 
+def _hook_owners(index, polygons, stems, relation):
+    """Identify *isolated* painted bands, from the actual primary to the head.
+
+    A sixteenth and a thirty-second can share two bands. The third may
+    overshoot its owner even when the second is a legitimate connection.
+    Measure at the owner stem, not at a common y across a sloping beam.
+    """
+    levels = relation.beam_levels
+    limits = {relation.event_ids.index(b.after_event_id): b.remaining_levels
+              for b in relation.breaks}
+    shapes = [index.shape_by_element[p].points for p in polygons]
+    for i, stem in enumerate(stems):
+        x, half, _, _, tip = stem
+        connected = max((min(levels[j], limits.get(min(i, j), levels[j]))
+                         for j in (i - 1, i + 1) if 0 <= j < len(stems)), default=0)
+        if levels[i] <= max(1, connected) or beam_levels_at(shapes, x) != levels[i]:
+            continue
+        for delta in (-1, 1):
+            j = i + delta
+            if not 0 <= j < len(stems) or levels[i] <= levels[j]:
+                continue
+            for element, points in zip(polygons, shapes):
+                edge = (min if delta > 0 else max)(p[0] for p in points)
+                if abs(edge - x) > half + 1e-7:
+                    continue
+                cut = _section(points, x)
+                if not cut or cut[0] <= tip <= cut[1]:
+                    continue
+                nearer = [other for other in shapes if (band := _section(other, x))
+                          and (band[1] < cut[0] if tip < cut[0] else band[0] > cut[1])]
+                depth = 1 + beam_levels_at(nearer, x)
+                if max(connected, levels[j]) < depth <= levels[i]:
+                    yield element, i, j, min(i, j) in limits
+
+
 def finalize_beam_hooks(payload, score, raster_size):
-    simple = [r for r in score.relations if r.kind == 'beam' and set(r.beam_levels) == {1, 2}
-              and not r.breaks and not getattr(r, 'fragment_policy', None)]
-    if not simple:
+    tab = getattr(getattr(score, 'musical', None), 'tablature', None)
+    tablature = tab is not None and tab.view_kind == 'tablature'
+    mixed = [r for r in score.relations if r.kind == 'beam' and not getattr(r, 'fragment_policy', None)
+              and (set(r.beam_levels) == {1, 2} and not r.breaks if tablature
+                   else len(set(r.beam_levels)) > 1)]
+    breaks = [r for r in score.relations if r.kind == 'beam' and r.breaks
+              and not getattr(r, 'fragment_policy', None)] if tablature else []
+    if not mixed and not breaks:
         return payload
     # Extract the same visible primitive frame as the beam-level reader.
     index = SvgIndex(payload, raster_size)
     changed = False
-    for rel in simple:
+    for rel in breaks:
+        groups = index.source_instances(rel.relation_id)
+        if len(groups) == 1:
+            changed = _split_tab_bridges(index, groups[0], rel) or changed
+    for rel in mixed:
         groups = index.source_instances(rel.relation_id)
         if len(groups) != 1:
             continue
         group, = groups
-        tab = getattr(getattr(score, 'musical', None), 'tablature', None)
-        if tab is not None and tab.view_kind == 'tablature':
+        if tablature:
             changed = _join_tab_secondary(index, group, rel) or changed
         events = [child for child in group if {'note', 'chord'}.intersection(child.get('class', '').split())
                   and not index.hidden[child]]
@@ -266,18 +398,8 @@ def finalize_beam_hooks(payload, score, raster_size):
         primary = [e for e in polygons if all(_at_tip(index.shape_by_element[e].points, s) for s in stems)]
         if len(primary) != 1:
             continue
-        for element in polygons:
-            if element is primary[0]:
-                continue
-            xs = [p[0] for p in index.shape_by_element[element].points]
-            covered = [i for i, s in enumerate(stems) if min(xs) < s[0] + s[1] and s[0] - s[1] < max(xs)]
-            if len(covered) != 2 or covered[1] != covered[0] + 1:
-                continue
-            if {rel.beam_levels[i] for i in covered} != {1, 2}:
-                continue
-            i, j = sorted(covered, key=lambda n: -rel.beam_levels[n])
-            if any(rel.beam_levels[k] == 2 for k in (i - 1, i + 1) if 0 <= k < len(events)):
-                continue
-            changed = _clip(index, element, stems[i], stems[j], rel.event_ids[i], rel.event_ids[j]) or changed
+        for element, i, j, split in _hook_owners(index, polygons, stems, rel):
+            changed = _clip(index, element, stems[i], stems[j], rel.event_ids[i],
+                            rel.event_ids[j], split=split) or changed
     return ET.tostring(index.root, encoding='utf-8', xml_declaration=True) if changed else payload
 

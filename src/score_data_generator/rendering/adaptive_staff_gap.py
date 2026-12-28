@@ -26,6 +26,28 @@ def _context(payload, score, engraving, raster_size):
     return source, mapping, index, page
 
 
+def _initial_reservation(index, source, mapping, page):
+    record = json.loads(index.root.get(EARLY, 'null'))
+    if (not isinstance(record, dict) or record.get('policy_id') != POLICY
+            or record.get('page_id') != f"{source['score_id']}_p{page:03d}"
+            or record.get('source_sha256') != canonical_sha256(source)
+            or record.get('engraving_sha256') != canonical_sha256(mapping)
+            or not isinstance(record.get('decision'), dict)
+            or record['decision'].get('scope') != 'PRELIMINARY_SHARED_STEM_RESERVATION'):
+        raise ValueError('ADAPTIVE_STAFF_GAP_PREPARATION_BINDING')
+    return record
+
+
+def pending_system_pack(index, source, mapping):
+    """Only between a bound expanding pass and the final content-height check."""
+    if not selected(mapping) or index.root.get(RECEIPT) is not None or index.root.get(EARLY) is None:
+        return False
+    from .page_centering import _page
+    validate_binding(source, mapping)
+    _initial_reservation(index, source, mapping, _page(index, mapping, source=source))
+    return True
+
+
 def prepare(payload, score, engraving, raster_size=None):
     if not selected(engraving):
         return payload
@@ -103,10 +125,7 @@ def finalize(payload, score, engraving, raster_size=None):
         # A final output is never treated as a new baseline: fail closed rather
         # than accumulating spacing or trusting a receipt from another run.
         raise ValueError('ADAPTIVE_STAFF_GAP_REQUIRES_PRISTINE_STAGE')
-    early = json.loads(index.root.get(EARLY, 'null'))
-    if (not isinstance(early, dict) or early.get('source_sha256') != canonical_sha256(source)
-            or early.get('engraving_sha256') != canonical_sha256(mapping)):
-        raise ValueError('ADAPTIVE_STAFF_GAP_PREPARATION_BINDING')
+    early = _initial_reservation(index, source, mapping, page)
     baseline = extract(index, source, mapping, page)
     decision = select_gaps(baseline)
     result, applied = remap(payload, source, mapping, page, decision['gaps'],

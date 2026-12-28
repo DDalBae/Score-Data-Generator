@@ -9,8 +9,8 @@ from collections import defaultdict
 from fractions import Fraction
 from itertools import pairwise
 
-from .music_development import evolving
-from .rule_sampling import address
+from .music_development import interlocking
+from .rule_sampling import address, integer
 from .selection_law import draw, laws_for, mode_for
 from .tonal_coverage import required
 from .tonal_grammar import resolution_valid
@@ -20,9 +20,11 @@ def _steps(pitches, axis):
     return tuple(b[axis] - a[axis] for a, b in pairwise(pitches))
 
 
-def _profile(keys, length):
+def _profile(keys, length, *, backward=False):
     starts = [m * length + onset for _, m, onset in keys]
     gaps = [b - a for a, b in pairwise(starts)]
+    if backward:
+        gaps.reverse()
     return tuple(dt / gaps[0] for dt in gaps[1:])
 
 
@@ -92,7 +94,7 @@ def reserve_transfer(plan, contexts, heard, melody, decisions, masks):
     Inputs are complete legal domains, never observed support pitches. Both
     the writer and reader derive them from their respective authorities.
     """
-    if (not evolving(plan) or plan['policy']['sampling']['logical_family'] not in
+    if (not interlocking(plan) or plan['policy']['sampling']['logical_family'] not in
             ('wind_string_trio', 'string_quartet') or not melody):
         return None
     if len({k[0] for k in melody}) != 1:
@@ -125,7 +127,10 @@ def reserve_transfer(plan, contexts, heard, melody, decisions, masks):
     options = {}
     # Keep work independent of the sampled path graph. These are optional,
     # fixed-size phrases, without a whole-score history dimension.
-    work = 0
+    # Reserve bounded work per length and answering voice. A long legal
+    # quotation must not exclude every shorter or later-voice answer.
+    strata = max(1, 3 * len(lanes))
+    capacity, probes = 384 // strata, 2048 // strata
     for size in (5, 4, 3):
         sources = defaultdict(list)
         for i in range(len(keys) - size + 1):
@@ -136,10 +141,23 @@ def reserve_transfer(plan, contexts, heard, melody, decisions, masks):
             pitches = tuple(melody[k] for k in group)
             if not all(1 <= abs(d) <= 7 for d in _steps(pitches, 0)):
                 continue
-            sources[origin, _profile(group, length)].append((group, pitches))
+            # Reverse the complete attack rhythm together with its contour.
+            # The original source identities stay in chronological order.
+            for backward in (False,True):
+                sources[origin, _profile(group, length, backward=backward)].append(
+                    (group, pitches[::-1] if backward else pitches, backward))
         for voice in sorted(lanes):
+            limit = len(options) + capacity
+            work = 0
             rows = lanes[voice]
-            for j in range(len(rows) - size + 1):
+            count = len(rows) - size + 1
+            if count <= 0:
+                continue
+            # When the bounded probe budget fills, later replies must still
+            # be reachable across seeds. Never wrap a phrase across the end.
+            first = integer(address(plan, 'motive', 'reply_start', voice, size), count)
+            for offset in range(count):
+                j = (first + offset) % count
                 reply = tuple(r[0] for r in rows[j:j+size])
                 target = bars[reply[0][:2]]
                 if target['phrase_role'] not in ('lead', 'counterline', 'moving_inner'):
@@ -148,7 +166,7 @@ def reserve_transfer(plan, contexts, heard, melody, decisions, masks):
                        or bars[k[:2]]['phrase_role'] != target['phrase_role'] for k in reply):
                     continue
                 origin = target['development']['material_section']
-                for group, pitches in sources[origin, _profile(reply, length)]:
+                for group, pitches, backward in sources[origin, _profile(reply, length)]:
                     if group[-1][1] >= reply[0][1]:
                         continue
                     work += 1
@@ -156,24 +174,43 @@ def reserve_transfer(plan, contexts, heard, melody, decisions, masks):
                         cost = (5 * (target['phrase_role'] != 'lead') + 4 * axis
                                 + 6 * (len(set(p[0] for p in pitches)) < 3)
                                 + max(0, 4 - (reply[0][1] - group[0][1])))
-                        options.setdefault((group, reply, indices), (sign, axis, cost))
-                        if len(options) >= 384:
+                        options.setdefault((group, reply, indices), (sign, axis, backward, cost))
+                        if len(options) >= limit:
                             break
-                    if len(options) >= 384 or work >= 2048:
+                    if len(options) >= limit or work >= probes:
                         break
-                if len(options) >= 384 or work >= 2048:
+                if len(options) >= limit or work >= probes:
                     break
-            if len(options) >= 384 or work >= 2048:
-                break
-        if options or work >= 2048:
-            break
     if not options:
         return None
     law, = laws_for(mode_for(plan), plan['policy']['root_seed'], 'motif', ('transfer',))
     selected = draw(law, address(plan, 'motive', 'answer_voice'), tuple(options),
                     costs=[v[-1] for v in options.values()])
-    group, reply, indices = selected
-    direction, axis, _ = options[selected]
-    for key, i in zip(reply, indices, strict=True):
-        masks[key] = frozenset((i,))
-    return dict(statement=group, answer=reply, axis=axis, direction=direction)
+    chosen = []
+    previous = set()
+    for index in range(3):
+        group, reply, indices = selected
+        direction, axis, backward, _ = options[selected]
+        for key, i in zip(reply, indices, strict=True):
+            masks[key] = frozenset((i,))
+        chosen.append(dict(statement=group,answer=reply,axis=axis,direction=direction,
+                           **({'backward':True} if backward else {})))
+        if index == 2:
+            break
+        # One answer per destination section. Each answer was tested
+        # against every neighbour in the original domains. Separate
+        # sections also keep their harmonic coverage obligations disjoint.
+        previous.add(reply[0][0])
+        section = bars[reply[0][:2]]['section_id']
+        options = {k:v for k,v in options.items()
+                   if bars[k[1][0][:2]]['section_id'] != section}
+        if not options:
+            break
+        law, = laws_for(mode_for(plan),plan['policy']['root_seed'],'motif',
+                        ('transfer_'+str(index+2),))
+        selected = draw(law,address(plan,'motive','answer_voice',index+2),
+                        (None,*options),costs=[10,*(v[-1]+5*int(k[1][0][0] in previous)
+                        for k,v in options.items())])
+        if selected is None:
+            break
+    return {**chosen[0], **({'echoes':chosen[1:]} if len(chosen)>1 else {})}

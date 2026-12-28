@@ -137,6 +137,7 @@ class ResolvedPresentation:
     fingering: FingeringDisplay | None = field(default=None, metadata={"omit_none": True})
     piano_engraving: PianoEngraving | None = field(default=None, metadata={"omit_none": True})
     piano_display: PianoDisplaySelection | None = field(default=None, metadata={"omit_none": True})
+    staff_clefs: str | None = field(default=None, metadata={"omit_none": True})
     adaptive_staff_gap: AdaptiveStaffGap | None = field(default=None, metadata={"omit_none": True})
     ossia: OssiaDisplay | None = field(default=None, metadata={"omit_none": True})
     guitar_chart: ChartPresentation | None = field(default=None, metadata={"omit_none": True})

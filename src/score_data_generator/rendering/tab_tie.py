@@ -44,7 +44,7 @@ def finalize_placement(payload, score, engraving, raster_size=None):
                     'FINAL_SLUR_OBSTACLE_AT_PRESERVED_ENDPOINT',
                     'FINAL_SLUR_INVALID_DISPLACEMENT_SUPPORT', 'FINAL_SLUR_DISPLACEMENT_BUDGET',
                     'FINAL_SLUR_PAGE_BOUNDARY', 'FINAL_SLUR_RIBBON_THICKNESS_ORIENTATION',
-                    'FINAL_SLUR_RIBBON_NORMAL_THICKNESS'}:
+                    'FINAL_SLUR_RIBBON_NORMAL_THICKNESS', 'TAB_TIE_SINGLE_CREST_REQUIRED'}:
                 raise
             actual, evidence = payload, {'status': 'REJECTED_GEOMETRY_LIMIT', 'reason': str(exc)}
         attempts.append({'direction': direction, 'status': evidence['status'],

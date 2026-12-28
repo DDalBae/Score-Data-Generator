@@ -29,22 +29,24 @@ def _validate_render(provenance, parent, view, render, view_id, source, semantic
     if semantic is not source:
         validate_fretted_request(semantic, parent.get('source_fretted_request'))
     validate_percussion_mei(semantic, mei)
-    validate_fretted_mei(semantic, mei)
     from .navigation import selected as navigation_selected, traversal as navigation_traversal
     if navigation_selected(semantic.get('navigation')):
         navigation_traversal(semantic)
     from .part_cue_overlay import validate_requested as validate_cue_requested
     validate_cue_requested(source, semantic, view.get('source_cue_overlay'))
     from .page_policy import selected_page_policy
-    from .piano_display import validate_requested as validate_display
+    from .piano_display import validate_requested as validate_display, validate_inner_rests
     validate_display(source, semantic, (selected_page_policy(parent, view_id) or {}).get('piano_display'))
+    validate_inner_rests(semantic, mei)
     from .state_display import algorithm_version, selected as state_display_selected
     from .harmony_source_authority import identity_for_parent
     state_algorithms = identity_for_parent(provenance, parent).get('algorithms', {})
     if algorithm_version(state_algorithms):
         require('engraving' in render, 'STATE_DISPLAY_ENGRAVING_REQUIRED')
     from .sustain_carriers import validate_mei as validate_sustain_mei
-    validate_sustain_mei(semantic, state_engraving, mei)
+    sustain_plan = validate_sustain_mei(semantic, state_engraving, mei)
+    validate_fretted_mei(semantic, mei,
+        represented=(sustain_plan or {}).get('represented_relation_ids', ()))
     corrected_state_display = state_display_selected(state_engraving, algorithms=state_algorithms)
     if any((k in actual for actual in (source, semantic) for k in ('composition', 'harmony_response', 'harmony_bass', 'tempo_timeline', 'voicing', 'pitch_motion'))) or any((k in parent for k in ('source_composition', 'source_harmony_response', 'source_harmony_bass', 'source_tempo_timeline', 'source_voicing', 'source_pitch_motion'))):
         from .harmony_source_authority import identity_for_parent

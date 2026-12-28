@@ -28,8 +28,8 @@ def validate(source):
     voices={v['voice_id']:v for v in source['voices']}
     from score_data_generator.notation.phrase_texture import support_motives
     support = support_motives(plan,form)
-    from score_data_generator.notation.music_development import answering_dynamic
-    reply=answering_dynamic(plan)
+    from score_data_generator.notation.music_development import answering_dynamics
+    replies = answering_dynamics(plan)
     held={n for r in source['relations'] if r['kind']=='tie' for n in r.get('note_ids',[])[1:]}
     cursor=1;observations=[]
     for sec,p in zip(sections,purposes,strict=True):
@@ -134,7 +134,8 @@ def validate(source):
         expression_enabled=not varied(variation) or options(variation)['expression']
         response_mark = None
         if expression_enabled:
-            if reply and reply['section_id'] == sec['section_id']:
+            reply = replies.get(sec['section_id'])
+            if reply:
                 from .expression_plan_graph import require_response_dynamic
                 response_mark = require_response_dynamic(events, controls, held, reply['responder'],
                     reply['measure_index'], Fraction(*reply['response_onset']), p['dynamic'])
@@ -164,9 +165,11 @@ def _validate_phrases(source):
     phrases=development.get('phrases')
     require(type(phrases) is list and phrases,'DEVELOPMENT_PHRASE_PLAN')
     required={'phrase_id','voice_id','section_id','start_measure','end_measure','minimum_attack_bars'}
-    from score_data_generator.notation.music_development import evolving
+    from score_data_generator.notation.music_development import interlocking
     from score_data_generator.notation.phrase_texture import MOTIVE_TRANSFORMS
-    support = {v['voice_id'] for v in source['voices'] if v['role']=='support'} if evolving(variation) else set()
+    from score_data_generator.notation.pulse_plan import selected as pulse_selected
+    pulses = pulse_selected(variation)
+    support = {v['voice_id'] for v in source['voices'] if v['role']=='support'} if interlocking(variation) else set()
     for p in phrases:
         require(type(p) is dict and type(p.get('voice_id')) is str,'DEVELOPMENT_PHRASE_FIELDS')
         if p['voice_id'] in support:
@@ -186,7 +189,7 @@ def _validate_phrases(source):
         start,end=phrase['start_measure'],phrase['end_measure'];minimum=phrase['minimum_attack_bars']
         require(voice in voices and sec is not None and type(start) is int and type(end) is int
             and sec['start_measure']<=start<=end<sec['start_measure']+sec['measure_count']
-            and end-start<4 and type(minimum) is int and 0<=minimum<=min(2,end-start+1),
+            and end-start<(6 if pulses else 4) and type(minimum) is int and 0<=minimum<=min(2,end-start+1),
             'DEVELOPMENT_PHRASE_FRAME')
         actual=[e for e in source['events'] if e['voice_id']==voice and start<=e['measure_index']<=end]
         attack_bars={e['measure_index'] for e in actual if any(n['note_id'] not in incoming for n in e['notes'])}
@@ -195,6 +198,16 @@ def _validate_phrases(source):
         for number in range(start,end+1):
             key=voice,number;require(key in rows and key not in covered,'DEVELOPMENT_PHRASE_PARTITION')
             covered.add(key);row=rows[key];d=row['development']
+            require(('pulse_contour' in d)==pulses,'DEVELOPMENT_PULSE_CONTEXT')
+            if pulses:
+                from score_data_generator.notation.tonal_grammar import metric_groups
+                from score_data_generator.notation.rule_sampling import RHYTHM_LIMITS
+                groups = metric_groups(variation['meter'])
+                limit = RHYTHM_LIMITS[int(variation['policy']['difficulty'][1])-1]
+                require(type(d['pulse_contour']) is list and len(d['pulse_contour'])==len(groups)
+                    and all(type(n) is int and 0 < n <= limit*span
+                            for n,span in zip(d['pulse_contour'],groups)),
+                    'DEVELOPMENT_PULSE_DOMAIN')
             require(d.get('phrase_id')==phrase['phrase_id'] and row['section_id']==phrase['section_id'],
                 'DEVELOPMENT_PHRASE_MEMBERSHIP')
             wanted={'identity':[1,1],'augment':[2,1],'diminish':[1,2]}.get(d['rhythm_transform'])
@@ -271,17 +284,17 @@ def _validate_phrase_packets(source,rows):
     theory=variation['theory'];selection=variation['policy']
     # A cadence can now land on beat one. Recover its preceding melody
     # obligation by reference, independently of the producer descriptor.
-    from score_data_generator.notation.music_development import evolving
+    from score_data_generator.notation.music_development import evolving, interlocking
     approaches = set()
-    if evolving(variation):
+    if interlocking(variation):
         origins = {c['from_harmony'] for c in theory['cadences']}
         approaches = {h['measure_index'] for h in theory['intervals']
                       if h['harmony_ref'] in origins}
-        arrivals = {c['to_harmony'] for c in theory['cadences']}
-        landings = {h['measure_index'] for h in theory['intervals']
-                    if h['harmony_ref'] in arrivals}
-    else:
-        landings = {s['start_measure']+s['measure_count']-1 for s in variation['sections']}
+    arrivals = {c['to_harmony'] for c in theory['cadences']}
+    landings = {h['measure_index'] for h in theory['intervals']
+                if h['harmony_ref'] in arrivals}
+    if not evolving(variation):
+        landings.update(s['start_measure']+s['measure_count']-1 for s in variation['sections'])
     voices={v['voice_id']:v for v in source['voices']}
     ties=(policy.get('state_context') or {}).get('ties',())
     for (voice,number),row in rows.items():
@@ -293,10 +306,11 @@ def _validate_phrase_packets(source,rows):
         state=_active(source['state_timeline'],voices[voice]['semantic_staff_id'],number,Fraction(0))
         if any(s['staff_id']==voices[voice]['semantic_staff_id'] and s['measure_index']==number
                 and _ratio(s['onset']) for s in source['state_timeline']):continue
-        force=(number in approaches
+        full_force=(number in approaches
             or number in landings
             or any(t['voice_id']==voice and number in (t['from_measure'],t['from_measure']+1) for t in ties)
-            or any(s['voice_id']==voice and s['measure_index']==number for s in metric.get('slurs') or ()))
+            or any(s['voice_id']==voice and s['measure_index']==number and 'group' not in s
+                   for s in metric.get('slurs') or ()))
         d=row['development'];factor=Fraction(*d['duration_factor'])
         reference={**row,'voice_id':d['material_voice'],'reference_section':d['material_section'],
             'measure_index':d['material_measure'],'activity':d['material_activity'],
@@ -304,8 +318,24 @@ def _validate_phrase_packets(source,rows):
         reference.pop('development')
         at=Fraction(0)
         for group,beats in enumerate(state['beat_groups']):
+            linked = any(s['voice_id']==voice and s['measure_index']==number and s.get('group')==group
+                         for s in metric.get('slurs') or ())
+            force = full_force or linked
+            if 'pulse_contour' in d:
+                reference['pulse_count']=d['pulse_contour'][group]
             span=Fraction(beats,state['meter_unit']);end=at+span
-            if group==0 and number==roll_measure(selection):at=end;continue
+            if 'pulse_join' in d and d['entry_plan'][group] in ('span_head','span_tail'):
+                # entry_audit reconstructed all attacks over *both* pulses.
+                # A cadence can forbid rests without requiring a new attack on
+                # each beat. Still reject any displaced mandatory local span.
+                require(not linked and not any(s['voice_id']==voice and s['measure_index']==number
+                    for s in metric.get('slurs') or ()) and not any(
+                    w['voice_id']==voice and w['measure_index']==number for w in metric['windows'])
+                    and not any(t['voice_id']==voice and number in (t['from_measure'],t['from_measure']+1)
+                    for t in ties),'DEVELOPMENT_JOIN_PROTECTED_WINDOW')
+                at=end
+                continue
+            if group==0 and number==roll_measure(selection, theory):at=end;continue
             windows=[w for w in metric['windows'] if w['voice_id']==voice and w['measure_index']==number
                 and max(at,Fraction(*w['onset']))<min(end,Fraction(*w['onset'])+Fraction(*w['span']))]
             if windows:at=end;continue
@@ -320,6 +350,8 @@ def _validate_phrase_packets(source,rows):
                        and h['harmony_ref'] in incomplete and Fraction(*h['onset']) == at
                        and Fraction(*h['duration']) == span for h in theory['intervals']):
                     minimum = 3
+            if linked:
+                minimum = max(2, minimum)
             if not force and minimum==1 and d.get('entry_plan') and d['entry_plan'][group]!='material':
                 # Both melodic and inner entries were checked above.
                 at=end
@@ -327,7 +359,7 @@ def _validate_phrase_packets(source,rows):
             material,rests,_=_expected_phrase_packet(selection,reference,span/factor,group,role='melody',
                 force_attacks=force,min_atoms=minimum,material_scale=factor,reserve_carrier=False)
             durations=tuple(Fraction(2**(dots+1)-1,2**dots)/base*factor for base,dots,_ in material)
-            if d.get('rhythm_relation')=='complementary' and len(durations)>1:
+            if 'pulse_contour' not in d and d.get('rhythm_relation')=='complementary' and len(durations)>1:
                 durations=durations[1:]+durations[:1]
                 rests=tuple(sorted((i-1)%len(durations) for i in rests))
             if not force and row['activity']=='silence':rests=tuple(range(len(durations)))

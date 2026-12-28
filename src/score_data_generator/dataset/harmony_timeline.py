@@ -199,6 +199,8 @@ def _guitar_bass_note(note, base, part, structural, declared, tones, *, interior
 def validate_developed_rhythm(source, voice):
     """Check actual held/pulsed/member cells at each immutable harmony interval."""
     from score_data_generator.notation.developed_bass import rhythm
+    from .accompaniment_patterns import ordinary_beam_ids
+    display_beams = ordinary_beam_ids(source)
     for declared in source['structured_harmony']['policy']['events']:
         number = declared['measure_index']
         onset = Fraction(*declared['onset'])
@@ -216,7 +218,10 @@ def validate_developed_rhythm(source, voice):
             if part_complexity(source.get('score_variation')):
                 require(bool(event['notes']) != rest, 'DEVELOPED_BASS_PLANNED_REST')
             actual_duration = Fraction(2 ** (dots + 1) - 1, base * 2 ** dots)
-            require(event['notated_duration'] == wire and _ratio(event['duration']) == actual_duration and (_ratio(event['onset']) == cursor) and (not event['beam_group_id']) and (not event['tuplet_group_id']), 'DEVELOPED_BASS_RHYTHM_ACTUAL')
+            require(event['notated_duration'] == wire and _ratio(event['duration']) == actual_duration
+                and _ratio(event['onset']) == cursor and (event['beam_group_id'] is None
+                    or event['beam_group_id'] in display_beams) and not event['tuplet_group_id'],
+                'DEVELOPED_BASS_RHYTHM_ACTUAL')
             cursor += actual_duration
         require(cursor == onset + duration, 'DEVELOPED_BASS_RHYTHM_CLOSURE')
 

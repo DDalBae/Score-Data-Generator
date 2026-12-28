@@ -605,6 +605,12 @@ def load_state_display(dataset, row, render, semantic, visual, alignment, transf
     cv=read_json(clean['roles']['visual']);cv=cv.get('visual_truth',cv)
     cs=read_json(clean['roles']['staff_truth']);cs=cs.get('staff_truth',cs)
     result=validate_state_display_clean(semantic,engraving,cv,alignment,cs)
+    if 'staff_clefs' in engraving.get('page_layout', {}):
+        from .register_alignment import validate_clean, validate_capture
+        selected_staves = validate_clean(semantic, engraving, cv, cs)
+        if transform is not None and selected_staves:
+            child = read_json(row['roles']['staff_truth'])
+            validate_capture(selected_staves, cs, cv, child.get('staff_truth', child), visual, transform, capture_map)
     if transform is None:
         require(visual.get('notation_states') == cv.get('notation_states'), 'STATE_DISPLAY_CAPTURE_RECEIPTS')
     else:

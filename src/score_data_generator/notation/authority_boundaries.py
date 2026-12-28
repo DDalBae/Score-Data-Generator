@@ -88,14 +88,17 @@ def pitch_classes(fifths, mode='major', minor='natural'):
     return tuple(scale_spell(28+tonic+i,fifths,mode,'harmonic' if mode=='minor' else minor)[0]%12 for i in range(7))
 
 
-def field_requirements(sections, fifths, selection=None):
+def field_requirements(sections, fifths, selection=None, *, interval=None):
+    """Reserve only the boundary tones whose actual bar lies in this field."""
     result={}
     for left,right in transitions(sections):
         context = tonal_at(selection or {}, fifths, left.end_measure if left.pitch_authority=='functional' else right.start_measure)
         scale=pitch_classes(*context)
-        if left.pitch_authority=='sonority_process_first':
+        if left.pitch_authority=='sonority_process_first' and (
+                interval is None or interval[0] <= left.end_measure <= interval[1]):
             result.setdefault(left.section_id,set()).update((scale[6],scale[3]))
-        if right.pitch_authority=='sonority_process_first':
+        if right.pitch_authority=='sonority_process_first' and (
+                interval is None or interval[0] <= right.start_measure <= interval[1]):
             result.setdefault(right.section_id,set()).update((scale[0],scale[2]))
     return result
 
@@ -133,8 +136,17 @@ def _functional_route(selection, seed, identity, length, *, incoming, outgoing, 
             # A two-slot incoming resolution may leave room for only one
             # closing degree. Keep the resolution and an admitted successor.
             pairs = [(d, (e,)) for d in starts for e in TRANSITIONS[d] if e in (1, 5)]
-        first, terminal = choose('functional_goals', identity, values=pairs,
-            costs=[int(d != 1) + int(end[-1] not in (1, 5)) for d,end in pairs])
+        # Multiplicity of an approach is not extra evidence for a starting
+        # degree. Choose first among feasible roots, then among their goals.
+        starts = tuple(dict.fromkeys(d for d,_ in pairs))
+        first = choose('functional_entry', identity, values=starts,
+                       costs=[3*int(d != 1) + 5*int(d == previous) for d in starts])
+        ends = tuple(dict.fromkeys(path for d,path in pairs if d==first))
+        arrivals = tuple(dict.fromkeys(path[-1] for path in ends))
+        goal = choose('functional_destination', identity, values=arrivals,
+                      costs=[2*int(d not in (1, 5)) for d in arrivals])
+        terminals = tuple(t for t in ends if t[-1]==goal)
+        terminal = choose('functional_approach', identity, values=terminals, costs=None)
     else:
         first = 1
         terminal = (5,) if outgoing else (5, 1) if length >= 3 else (1,)
@@ -147,6 +159,13 @@ def harmonic_intervals(sections, metric, seed, fifths, selection=None):
     from .composition_strategy import pick
     if type(fifths) is not int or not -7<=fifths<=7:
         raise ValueError('STRATEGY_FUNCTIONAL_KEY_CONTEXT')
+    from .tonal_grammar import harmonic_pace
+    changing = (selection or {}).get('development_scope') == 'independent'
+    if changing:
+        def rhythm(start,tag,choices,costs):
+            return _episode_pick(selection.get('selection_mode'),seed,('time',start),
+                                 'harmonic_clock',start,tag,values=choices,costs=costs)
+        clock = harmonic_pace(len(metric),int(selection.get('difficulty','D3')[1]),pick=rhythm)
     result=[]
     for index,section in enumerate(sections):
         if section.pitch_authority!='functional':continue
@@ -157,9 +176,18 @@ def harmonic_intervals(sections, metric, seed, fifths, selection=None):
         intervals=[]
         for bar in range(section.start_measure, section.end_measure+1):
             row=metric[bar-1]
-            split = (complexity.category != 'simple' and bar not in (section.start_measure, section.end_measure)
-                and len(row.group_intervals)>1 and pick(seed,'harmonic_rhythm',section.section_id,bar,values=(False,True)))
+            room = (complexity.category != 'simple' and bar not in (section.start_measure,section.end_measure)
+                    and len(row.group_intervals)>1)
+            split = room and (clock[bar-1][1] if changing else
+                pick(seed,'harmonic_rhythm',section.section_id,bar,values=(False,True)))
             midpoint = row.group_intervals[len(row.group_intervals)//2][0] if split else row.duration
+            if split and (selection or {}).get('development_scope') == 'independent':
+                # A harmonic turn may anticipate or trail the centre, but
+                # only at an actual group boundary of this particular bar.
+                onsets = tuple(a for a, _ in row.group_intervals[1:])
+                midpoint = _episode_pick(selection.get('selection_mode'), seed, ('time',clock[bar-1][0]),
+                    'turn_position', bar, values=onsets,
+                    costs=[int(8*abs(row.duration-2*t)) for t in onsets])
             intervals.append((bar,Fraction(0),midpoint))
             if split: intervals.append((bar,midpoint,row.duration-midpoint))
         outgoing=index+1<len(sections) and sections[index+1].pitch_authority!='functional'

@@ -1,6 +1,23 @@
 # Public preview scope
 
+## 0.1.0a3
+
+The English and Korean quick starts use the same commands. The gallery contains four original development pages. Each example makes new choices locally, so the screenshots and the counts below illustrate individual runs.
+
+In the public checkout on Windows x64 with CPython 3.13.9, all 263 portable tests passed. They cover the 16 automatic examples, explicit template handling, musical contracts, and links between the two guides. The independent wind quintet passed the selection explanation. All four explicit templates compiled into single-parent plans. These are planning checks.
+
+| Local command | Written notes | MIDI attacks | Views checked |
+| --- | ---: | ---: | --- |
+| Piano | 184 | 183 | Full score and two rendered pages |
+| Guitar | 92 | 79 | Staff and six-line TAB in MEI |
+
+Both compositions ran with site packages disabled. Their typed scores and engraving plans round-tripped, the saved file hashes matched, and the MIDI reader checked note timing. The two guitar views matched on events, measures, relations, and tempo controls. The piano preview passed the installed-wheel quality checks.
+
+This update did not run a new locked dataset export, a full historical regression, or a test on another machine. Keep local output directories private. See [running locally](RUNNING.md) for the separate requirements of dataset generation.
+
 ## 0.1.0a2
+
+The following observations describe the previous fixed examples.
 
 The public checkout passed 179 tests on Windows x64 with CPython 3.13.9. The [example index](../examples/README.md) includes 16 automatic requests and five advanced inputs. We checked selection and explanation for the automatic inputs and parsed the advanced requests.
 

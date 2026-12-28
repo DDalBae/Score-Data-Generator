@@ -15,7 +15,7 @@ def validate_fragment(actual, relation, fragment, *, clean=True, native_hint=Non
     from score_data_generator.notation.tab_tie_placement import POLICY
     from score_data_generator.notation.final_slur import FINAL_SLUR_MAX_SHIFT_SPACES, FINAL_SLUR_SWEEPS
     from score_data_generator.geometry.affine import Affine2D
-    from score_data_generator.geometry.slur_ribbon import native_ribbon, ribbon_path, ribbon_shape_checks
+    from score_data_generator.geometry.slur_ribbon import native_ribbon, ribbon_path, ribbon_shape_checks, tie_crest
     from score_data_generator.notation.tab_tie_placement import native_attributes
     printed = [(printed_endpoints or {}).get(note_id, note_id) for note_id in relation['note_ids']]
     require(type(actual) is dict and set(actual) == {'policy_id', 'relation_id', 'note_ids',
@@ -67,6 +67,7 @@ def validate_fragment(actual, relation, fragment, *, clean=True, native_hint=Non
             require(all(len(a) == len(b) and all(abs(x-y) <= 1e-6 for p, q in zip(a, b)
                 for x, y in zip(p, q)) for a, b in zip(before, after)), 'TAB_TIE_ACTUAL_CONTOUR_REPLAY')
         ribbon_shape_checks(curves, bumps)
+        tie_crest(curves, bumps)
 
 
 def validate_links(source, engraving, visual, alignment):

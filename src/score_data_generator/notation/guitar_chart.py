@@ -165,6 +165,7 @@ def realization_path(harmonies, setup, part, selection, register_plan=None, voic
     from .guitar_voicing import choose_path
     ranges=realization_ranges(harmonies,part,selection,register_plan,voice_id)
     return choose_path(harmonies,setup,optional_fifth=selection['optional_fifth'],sounding_ranges=ranges,
+        full_attack=rhythm_selected(selection),
         algorithm='guitar-harmony-voicing-v3' if selection['policy_id'] in (PROCEDURAL_POLICY, 'guitar-harmony-chart-v4') else
         'guitar-harmony-voicing-v2' if selection['policy_id'] == EXTENDED_POLICY else 'guitar-harmony-voicing-v1')
 

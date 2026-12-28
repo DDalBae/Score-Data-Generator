@@ -156,10 +156,8 @@ def _harmonies(identity, seed, intent, policy, staves, measures, states, phrases
         from .harmony_timeline import harmonies
         return harmonies(identity,intent,staves,measures,states)
     rng = random.Random(seed)
-    from score_data_generator.notation.rule_sampling import selected as rule_selected
-    sampled = (rule_selected(intent.get('score_variation'))
-        and intent['score_variation']['sampling']['logical_family'] == 'sustained_piano'
-        and intent['score_variation']['sampling']['harmony_mode'] == 'auto')
+    from score_data_generator.notation.phrase_variation import sustained_clock
+    sampled = sustained_clock(intent.get('score_variation'))
     if sampled:
         from score_data_generator.notation.rule_music import automatic_harmony
         sampled_harmony = automatic_harmony(intent['score_variation'], len(measures),
@@ -348,8 +346,7 @@ def _prepare_hand_schedule(texture, voices, measures, states, harmonies, *, exte
                         section_form=section_form, source_seed=source_seed, piano=True, controlled=controlled,
                         metrics=metric_context,
                         **({'metric_phase': metric_context[measure.number - 1].metric_phase} if metric_context is not None else {}),
-                        force_attacks=tied or measure.number == len(measures) or any(s.voice_id == voice.voice_id
-                            and s.measure_index == measure.number for s in metric_rhythm.slurs or ()))
+                        force_attacks=tied or measure.number == len(measures))
                 if (type(cells) is not tuple or not cells
                         or sum((d.effective for cell in cells for d in cell.durations), Fraction(0)) != duration):
                     raise ValueError("PIANO_LAYOUT_PREPARED_CELL_CLOSURE")
@@ -394,11 +391,12 @@ def compose_planned(identity, seed, intent, policy, parts, staves, voices, measu
         policy.beat_groups, len(measures)) if pickup or cross_tuplets else None)
     response = response_selected(intent)
     from .planned_piano_joint import allocate_joint
-    joint = allocate_joint(intent, parts, staves, voices, measures)
     texture = None
     if "polyphony" in intent:
         from .polyphony import allocate_piano_texture
         texture = allocate_piano_texture(intent, parts, staves, voices, measures, seed=seed)
+    joint = allocate_joint(intent.get("notation") or {}, parts, staves, voices, measures,
+                           texture.plan if texture is not None else None)
     phrase_seed, rhythm_seed, harmony_seed = (component_seed(seed, name) for name in ("phrases", "rhythm", "harmony"))
     plan = phrase_plan(identity, seed, intent, parts, staves, voices, states, ())
     packets = [t for t in policy.rhythm_targets if t != "relation:tie"]
@@ -554,6 +552,15 @@ def compose_planned(identity, seed, intent, policy, parts, staves, voices, measu
             joint_context=joint_register_context)
         if texture is not None and hasattr(texture,'register_plan'):
             texture.register_plan=register_plan
+    from score_data_generator.notation.phrase_variation import sustained_clock
+    sustained_chords = {}
+    if sustained_clock(intent.get('score_variation')):
+        for harmony in harmonies:
+            n = harmony.anchor.measure_index
+            if not texture or n in sustained_chords or harmony.anchor.onset or harmony.duration != measures[n-1].duration:
+                raise ValueError('SUSTAINED_HARMONIC_CLOCK')
+            sustained_chords[n] = tuple(_chord_pitches(texture.part, harmony))
+        texture.bind_arpeggio_domains(sustained_chords, harmonies, phrases)
     if rhythm_selected(chart_selection):
         path,_=realization_path(json_value(harmonies),json_value(setups_for_intent(intent)[0]),json_value(parts[0]),
             chart_selection,register_plan,voices[0].voice_id)
@@ -712,8 +719,7 @@ def compose_planned(identity, seed, intent, policy, parts, staves, voices, measu
                     entry_cells = metric_cells(policy.metric_rhythm, voice, measure.number, Fraction(0),
                         measure.duration, _state(states, voice.semantic_staff_id, measure.number), metrics=metrics,
                         section_form=section_form, source_seed=seed, controlled=controlled,
-                        force_attacks=tied or any(s.voice_id == voice.voice_id and s.measure_index == measure.number
-                            for s in policy.metric_rhythm.slurs or ()))
+                        force_attacks=tied)
                 else:
                     raise ValueError('ENSEMBLE_CONTEXT_ENTRY_RHYTHM_OWNER_REQUIRED')
                 for cell in entry_cells:
@@ -766,6 +772,8 @@ def compose_planned(identity, seed, intent, policy, parts, staves, voices, measu
             or sentence_selected(controlled)
             or texture is not None and getattr(texture, 'local_textures', False)
             and voice.voice_id == texture.accompaniment_voice)
+        if sustained_chords and voice.role == 'broken_chord':
+            texture.bind_melody(events)
         ordinal = 0
         for measure in measures:
             metric_phase = metrics[measure.number - 1].metric_phase if pickup else Fraction(0)
@@ -861,8 +869,7 @@ def compose_planned(identity, seed, intent, policy, parts, staves, voices, measu
                         for t in policy.state_context.ties)
                     cells = metric_cells(policy.metric_rhythm, voice, measure.number, start, duration, state,
                         metrics=metrics,
-                        section_form=section_form, source_seed=seed, controlled=controlled, force_attacks=tied or any(s.voice_id == voice.voice_id
-                            and s.measure_index == measure.number for s in policy.metric_rhythm.slurs or ()),
+                        section_form=section_form, source_seed=seed, controlled=controlled, force_attacks=tied,
                         **({'metric_phase': metric_phase} if pickup else {}))
                 else:
                     cells = joint.cells(voice.voice_id) if joint_bar and start == 0 else texture.cells(
@@ -917,6 +924,7 @@ def compose_planned(identity, seed, intent, policy, parts, staves, voices, measu
                 for cell in cells:
                     cell_index += 1
                     beam_id = f"beam_{prefix}_{cell_index:02d}" if cell.beam and len(cell.durations) > 1 else None
+                    beam_count = getattr(cell, "local_beam_size", None) or len(cell.durations)
                     ratio = getattr(cell, "outer_ratio", cell.durations[0].tuplet_ratio)
                     inner_range = getattr(cell, "inner_range", None)
                     rational_groups = getattr(cell, "rational_groups", ())
@@ -982,7 +990,8 @@ def compose_planned(identity, seed, intent, policy, parts, staves, voices, measu
                             if register_window is not None:
                                 center = register_window['center_midi']
                             nc_melody = response and no_chord(harmony) and voice.role == "melody"
-                            harmonic = [] if nc_melody else _chord_pitches(part, harmony)
+                            harmonic = (list(sustained_chords[measure.number]) if sustained_chords
+                                else [] if nc_melody else _chord_pitches(part, harmony))
                             if register_window is not None:
                                 harmonic = [p for p in harmonic if register_window['written_min'] <= p.midi <= register_window['written_max']]
                                 if not harmonic and not nc_melody:
@@ -1074,6 +1083,17 @@ def compose_planned(identity, seed, intent, policy, parts, staves, voices, measu
                                 selected=[independent_pitch(part,active,harmony,hs[-1],phrase,ordinal,
                                     measure.number,onset,notated.effective,measure.duration,phrase_voice.register_direction,
                                     register_window=register_window)]
+                            elif voice.role == 'broken_chord' and sustained_chords:
+                                midi = texture.arpeggio_path[measure.number, onset]
+                                selected = [p for p in harmonic if p.midi == midi]
+                                if len(selected) != 1:
+                                    raise ValueError('SUSTAINED_ARPEGGIO_HARMONY')
+                            elif (voice.role == 'bass' and sustained_chords and harmony.bass_step is None
+                                  and texture.bass_domains):
+                                midi = texture.bass_path[measure.number, onset]
+                                selected = [p for p in harmonic if p.midi == midi]
+                                if len(selected) != 1:
+                                    raise ValueError('SUSTAINED_BASS_HARMONY')
                             elif voice.role == "block_chord":
                                 selected = sorted(harmonic[:3], key=lambda p: p.midi)
                             elif voice.role == "bass":
@@ -1171,7 +1191,7 @@ def compose_planned(identity, seed, intent, policy, parts, staves, voices, measu
                         if ensemble is not None:
                             ensemble.record(voice,measure.number,onset,notated,kind,notes)
                         events.append(cls(event_id, event_id, measure.number, onset, notated.effective, notated, kind,
-                            notes, staff.staff_id, display, voice.voice_id, beam_id,
+                            notes, staff.staff_id, display, voice.voice_id, beam_id if j < beam_count else None,
                             tuplet_id + cell.rational_owners[j] if rational_groups else
                             tuplet_id + "_inner" if inner_range and inner_range[0] <= j < inner_range[1] else tuplet_id))
                         if boundary_allocation:
@@ -1183,12 +1203,13 @@ def compose_planned(identity, seed, intent, policy, parts, staves, voices, measu
                     if beam_id and not getattr(cell,'global_beam',False):
                         presentation = getattr(policy, "tuplet_presentation", None)
                         subdivision = presentation.beam_subdivision if presentation is not None and ratio else 0
-                        breaks = tuple(BeamBreak(members[i - 1], 1) for i in range(subdivision, len(members), subdivision)) if subdivision and min(d.beam_level for d in cell.durations) > 1 else ()
-                        relations.append(Relation(beam_id, "beam", tuple(members), staff_id=staff.staff_id,
+                        levels = tuple(d.beam_level for d in cell.durations[:beam_count])
+                        breaks = tuple(BeamBreak(members[i-1], 1) for i in range(subdivision,beam_count,subdivision)) if subdivision and min(levels)>1 else ()
+                        relations.append(Relation(beam_id, "beam", tuple(members[:beam_count]), staff_id=staff.staff_id,
                             voice_id=voice.voice_id, value="mixed" if (joint_bar and cell_onset == 0 and voice.voice_id == joint.beam_voice)
                             or texture and (len({e.display_staff_id for e in events[-len(members):]}) > 1
                                 or texture.meter_aware and any(e.display_staff_id!=e.semantic_staff_id for e in events[-len(members):])) else None,
-                            beam_levels=tuple(d.beam_level for d in cell.durations), breaks=breaks))
+                            beam_levels=levels, breaks=breaks))
                     if tuplet_id:
                         if getattr(cell,'global_fragments',()):
                             pass  # Bind the source group after every bar fragment exists.
@@ -1223,6 +1244,14 @@ def compose_planned(identity, seed, intent, policy, parts, staves, voices, measu
         for row in policy.metric_rhythm.slurs or ():
             members = [e for e in events if e.voice_id == row.voice_id and e.measure_index == row.measure_index
                 and e.notes and e.tuplet_group_id is None]
+            if getattr(row,'group',None) is not None:
+                if metrics is None:
+                    metrics = metric_context_from_grammar(policy,(intent['meter_count'],intent['meter_unit']),
+                        policy.beat_groups,len(measures))
+                left,right = metrics[row.measure_index-1].group_intervals[row.group]
+                members = [e for e in members if left <= e.onset and e.onset+e.duration <= right]
+                if sum((e.duration for e in members),Fraction()) != right-left:
+                    raise ValueError('METRIC_SLUR_MUST_SOUND_CONTINUOUSLY')
             if len(members) < 2:
                 raise ValueError("METRIC_SLUR_TWO_ORDINARY_ATTACKS_REQUIRED")
             first, last = members[0], members[-1]
@@ -1298,5 +1327,9 @@ def compose_planned(identity, seed, intent, policy, parts, staves, voices, measu
                 allocation = HandAllocation(EXTENSION_ALGORITHM, tuple(hand_candidate_rows))
             grammar_plan = hand_type(**{k: getattr(grammar_plan, k) for k in base.__dataclass_fields__},
                 hand_allocation=allocation)
+    polyphony = None
+    if texture is not None:
+        polyphony = (texture.bind(events, harmonies=harmonies, states=states)
+                     if hasattr(texture, "bind") else texture.plan)
     return (tuple(events), tuple(relations), states, harmonies, plan, grammar_plan,
-        voicing_allocation.bind(events) if voicing_allocation is not None else None, register_plan)
+        voicing_allocation.bind(events) if voicing_allocation is not None else None, register_plan, polyphony)

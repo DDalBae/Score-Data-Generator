@@ -178,8 +178,13 @@ def _proposal_for_control(index, source, engraving, policy, control, *, allow_hi
             minimum = tab_gap
         needed = bands[i-1][3] + shifts[-1] + minimum - bands[i][1]
         shifts.append(needed if tab_gap is not None else max(0., needed))
+    # The shared-stem reservation is allowed to grow only. A pre-pack
+    # vertical extent can still shrink once all the marks have been placed.
+    # The actual packed page must pass both _pack_systems and final extraction.
+    from .adaptive_staff_gap import pending_system_pack
     if reserve_systems and (tempo_box[0] + dx < 0 or tempo_box[2] + dx > width
-            or any(b[3] + shift > height - margin + 1e-6 for b, shift in zip(bands, shifts))):
+            or (any(b[3] + shift > height - margin + 1e-6 for b, shift in zip(bands, shifts))
+                and not pending_system_pack(index, source, engraving))):
         if 'fit_policy' in engraving['page_layout'] or 'document_context' in engraving['page_layout']:
             from .layout_capacity import PageCapacityRejected
             raise PageCapacityRejected()
@@ -582,7 +587,7 @@ def _grouped_harmony_clearance(index, source, engraving, presentation):
     return rows
 
 
-def _assert_composable_final(index, source, engraving, presentation):
+def _assert_composable_final(index, source, engraving, presentation, *, text_stage=False):
     """Every displayed chord stays above its actual source-owned staff."""
     from .compact_text_lanes import (_systems, _staff_metrics, _harmony_nodes, _layouts, _controls,
         _bar_tempo_selected, _assert_tempo_pair_clearance)
@@ -618,7 +623,10 @@ def _assert_composable_final(index, source, engraving, presentation):
             _assert_tempo_pair_clearance([_box(index, node) for node in tempos
                 if index.ancestor(node, 'system') is system], space)
         box = _box(index, system)
-        if box[0] < -1e-6 or box[2] > width + 1e-6 or box[1] < margin - 1e-6 or box[3] > height - margin + 1e-6:
+        from .adaptive_staff_gap import pending_system_pack
+        if (box[0] < -1e-6 or box[2] > width + 1e-6 or box[1] < margin - 1e-6
+                or (box[3] > height - margin + 1e-6
+                    and not (text_stage and pending_system_pack(index, source, engraving)))):
             raise ValueError("COMPOSABLE_PRESENTATION_PAGE_CAPACITY")
 
 
@@ -664,7 +672,7 @@ def _validate_composable_presentation(index, source, engraving, presentation):
         actual = _composable_proposal(_index(ET.tostring(restored.root), index.raster_size), source, engraving, presentation)
         if canonical_sha256(receipt) != canonical_sha256(actual):
             raise ValueError("COMPOSABLE_PRESENTATION_RECEIPT_RECOMPUTATION")
-        _assert_composable_final(index, source, engraving, presentation)
+        _assert_composable_final(index, source, engraving, presentation, text_stage=True)
         return None  # SVG-only receipt; existing public text-lanes wire stays exact.
     except (KeyError, TypeError, StopIteration, ValueError, OverflowError) as exc:
         raise ValueError("COMPOSABLE_PRESENTATION_INVALID_RECEIPT") from exc
